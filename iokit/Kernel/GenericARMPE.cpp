@@ -19,6 +19,7 @@ extern "C" {
 #include <IOKit/IOCPU.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <string.h>
 
 #include "MiniDrivers.h"
 
@@ -215,6 +216,12 @@ extern "C" void hakios_display_power(int on);
 
 static GenericARMCPU ** gCPUList;               /* GenericARMPE::start()'s cpus[], by cpu number */
 static uint32_t gPanelSleep, gSleepCores, gSleepCoresAfter = 10;
+/*
+ * sleep_cores_keep=MPIDR: a core of the cluster that stays (~0: none). The Galaxy Note9's default: 0x100, its first M3, as
+ * Samsung's hotplug takes only cpus 5-7 down (fast_hp_cpus) and Scion-Project/xnu#67 never cpu 4.
+ */
+static uint32_t gSleepKeepMpidr = ~0u;
+extern "C" uint32_t hakios_m3_power(void);      /* drivers/soc/exynos/hakios.exynos_m3.c: the M3s' PMU status (~0: none) */
 static thread_call_t gSleepCoresCall;
 static volatile int gDisplayOn = -1;            /* -1: not said yet */
 static uint32_t gParked;                        /* the cores taken off (only gSleepCoresCall touches it) */
@@ -225,7 +232,8 @@ sleepCoreWanted(unsigned int number)
 	const ml_topology_info_t * topology = ml_get_topology_info();
 
 	if (gCPUList == NULL || gCPUList[number] == NULL || number == (unsigned int)master_cpu ||
-	    psci_smp_cpu_is_loaders((int)number) || gCPUList[number]->getCPUState() != kIOCPUStateRunning) {
+	    psci_smp_cpu_is_loaders((int)number) || gCPUList[number]->getCPUState() != kIOCPUStateRunning ||
+	    (topology->cpus[number].phys_id & 0xffffu) == gSleepKeepMpidr) {
 		return false;
 	}
 	return gSleepCores >= 2 || topology->cpus[number].cluster_type == CLUSTER_TYPE_P;
@@ -253,8 +261,8 @@ sleepCoresWork(thread_call_param_t, thread_call_param_t)
 			}
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t0);
 			IOLog("GenericARMPE: sleep_cores: cpu %u %s (%d) in %llu us, %u of its interrupts to cpu %d first; "
-			    "%u processors running\n", number, kr == KERN_SUCCESS ? "taken off" : "NOT taken off", kr, t0 / 1000, moved,
-			    master_cpu, processor_avail_count);
+			    "%u processors running; M3 power %04x\n", number, kr == KERN_SUCCESS ? "taken off" : "NOT taken off", kr,
+			    t0 / 1000, moved, master_cpu, processor_avail_count, hakios_m3_power() & 0xffffu);
 		}
 	}
 	if (gDisplayOn != 0 && gParked != 0) {
@@ -269,8 +277,9 @@ sleepCoresWork(thread_call_param_t, thread_call_param_t)
 				gParked &= ~(1u << number);
 			}
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t0);
-			IOLog("GenericARMPE: sleep_cores: cpu %u %s (%d) in %llu us; %u processors running\n", number,
-			    kr == KERN_SUCCESS ? "started again" : "NOT started again", kr, t0 / 1000, processor_avail_count);
+			IOLog("GenericARMPE: sleep_cores: cpu %u %s (%d) in %llu us; %u processors running; M3 power %04x\n", number,
+			    kr == KERN_SUCCESS ? "started again" : "NOT started again", kr, t0 / 1000, processor_avail_count,
+			    hakios_m3_power() & 0xffffu);
 		}
 	}
 }
@@ -310,7 +319,18 @@ static void
 screenPowerInit(void)
 {
 	PE_parse_boot_argn("panel_sleep", &gPanelSleep, sizeof(gPanelSleep));
+	{
+		/* the Galaxy Note9: sleep_cores=1 and its first M3 kept, by default (its boot line has no room; sleep_cores=0 turns it off) */
+		char platform[24] = "";
+
+		(void)PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform));
+		if (strcmp(platform, "crownlte") == 0) {
+			gSleepCores = 1;
+			gSleepKeepMpidr = 0x100;
+		}
+	}
 	PE_parse_boot_argn("sleep_cores", &gSleepCores, sizeof(gSleepCores));
+	PE_parse_boot_argn("sleep_cores_keep", &gSleepKeepMpidr, sizeof(gSleepKeepMpidr));
 	PE_parse_boot_argn("sleep_cores_after", &gSleepCoresAfter, sizeof(gSleepCoresAfter));
 	if (gSleepCores != 0 && ml_get_cpu_count() > 1) {
 		gSleepCoresCall = thread_call_allocate_with_options(sleepCoresWork, NULL, THREAD_CALL_PRIORITY_KERNEL,

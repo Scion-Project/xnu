@@ -72,6 +72,14 @@ extern unsigned int processor_avail_count;      /* (kern/processor.h) */
  * left out, it is a stub that says go ahead (hakios.stubs.c).
  */
 extern int hakios_psci_cpu_on_prepare(int cpu, uint32_t mpidr);
+/*
+ * Scion (Note9, sleep_cores=): around a core's CPU_OFF and its coming back. off_prepare runs on the dying core, interrupts
+ * off, and returns the power_state CPU_OFF is to carry (0: none, as before); back runs on the core coming up, before it
+ * takes threads. The Exynos 9810's M3s need Samsung's PMU writes on both sides (drivers/soc/exynos/hakios.exynos_m3.c);
+ * elsewhere both are stubs that do nothing (hakios.stubs.c).
+ */
+extern uint64_t hakios_psci_cpu_off_prepare(int cpu, uint32_t mpidr);
+extern void hakios_psci_cpu_back(int cpu, uint32_t mpidr);
 
 /* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
 uint32_t psci_smp_hvc;
@@ -236,6 +244,7 @@ psci_smp_cpu_reached(uint32_t stage)
 void
 psci_smp_cpu_running(void)
 {
+	hakios_psci_cpu_back(cpu_number(), (uint32_t)getCpuDatap()->cpu_phys_id);
 	psci_smp_cpu_reached(PSCI_SMP_CPU_RUNNING);
 }
 
@@ -833,7 +842,7 @@ psci_smp_cpu_off(void)
 	if (cpu_number() == psci_smp_loader_cpu && loader_core_box.state == LOADER_CORE_GONE) {
 		psci_smp_loader_give_back();    /* patch 1513: not off, back to the loader (returns only if it cannot) */
 	}
-	(void) psci_call(PSCI_CPU_OFF, 0, 0, 0);
+	(void) psci_call(PSCI_CPU_OFF, hakios_psci_cpu_off_prepare(cpu_number(), (uint32_t)getCpuDatap()->cpu_phys_id), 0, 0);
 	for (;;) {
 		__builtin_arm_wfi();    /* the firmware refused: stay out of the way all the same */
 	}
