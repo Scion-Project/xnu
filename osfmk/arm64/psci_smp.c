@@ -80,6 +80,8 @@ extern int hakios_psci_cpu_on_prepare(int cpu, uint32_t mpidr);
  */
 extern uint64_t hakios_psci_cpu_off_prepare(int cpu, uint32_t mpidr);
 extern void hakios_psci_cpu_back(int cpu, uint32_t mpidr);
+/* true when the SoC's own power controller reads that core off (the Note9's M3s: their PMU status), false when it cannot tell */
+extern bool hakios_psci_cpu_is_off(int cpu, uint32_t mpidr);
 
 /* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
 uint32_t psci_smp_hvc;
@@ -551,14 +553,15 @@ psci_smp_start_cpu(int cpu)
 		/*
 		 * Scion (patch 1517): a start again, of a core taken off (sleep_cores=, GenericARMPE.cpp). It was let go as soon as
 		 * it said so (cpu_sleep()), before its own CPU_OFF: CPU_ON now would be "already on". Wait, at most 100 ms, for
-		 * the firmware to say it is off.
+		 * the firmware to say it is off. (The Note9's EL3 answers 0, on, for an M3 its PMU reads off, all the 100 ms:
+		 * round 28, three cores, 300 ms at every screen-on. The PMU's word is taken there: hakios_psci_cpu_is_off().)
 		 */
 		int64_t affinity = -1;
 		uint64_t until;
 
 		clock_interval_to_deadline(100, NSEC_PER_MSEC, &until);
 		while ((affinity = psci_call(PSCI_AFFINITY_INFO, phys_id, 0, 0)) != PSCI_AFFINITY_OFF && affinity >= 0 &&
-		    mach_absolute_time() < until) {
+		    !hakios_psci_cpu_is_off(cpu, phys_id) && mach_absolute_time() < until) {
 			delay_for_interval(1, NSEC_PER_MSEC);
 		}
 		psci_smp_step("psci: cpu %d: started again; AFFINITY_INFO %lld after %llu us\n", cpu, affinity,
