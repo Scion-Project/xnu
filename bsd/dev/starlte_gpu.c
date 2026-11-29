@@ -1592,6 +1592,17 @@ static uint32_t sgu_dump;
 #define SGU_PC_BLOCKS   33u             /* what one dump writes here (the base register moves on by 33 x 256 B) */
 #define SGU_PC_BINS     4u
 static uint32_t sgu_pc;
+/* fps60 diagnostic (not for a merge): boot-arg sbpv=N exposed as kern.hakios.sbpv (read-only) for PanVK's compile-time knobs
+ * (userland cannot read kern.bootargs on this build). */
+static int
+sweet_sbpv_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int v = 0;
+	(void)PE_parse_boot_argn("sbpv", &v, sizeof(v));
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sbpv, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sweet_sbpv_sysctl, "I", "PanVK compile knobs (boot-arg sbpv)");
 static bool sgu_pc_on;
 static uint64_t sgu_pc_until;
 static uint64_t sgu_pc_sum[SGU_PC_BINS][4][64];
