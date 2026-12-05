@@ -422,6 +422,8 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
  * Used when control goes back to the boot loader (see loader_return.c), and
  * by a processor that is about to be switched off for that (psci_smp.c).
  */
+static bool gic_cpu_parking(void);
+
 void
 gic_v3_irq_quiesce(void)
 {
@@ -431,8 +433,14 @@ gic_v3_irq_quiesce(void)
 		return;         /* as early as this there is no interrupt, nor a cpu number to ask for */
 	}
 	cpu = cpu_number();
-	/* (what drivers had of the shared interrupts goes with this kernel: none of them may fire under the loader) */
-	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+	/*
+	 * (what drivers had of the shared interrupts goes with this kernel: none of them may fire under the loader)
+	 * Not for a core that sleep_cores= parks (Scion, Note9 round 39): the kernel goes on, its SPIs were moved to the
+	 * boot processor before the park (gic_v3_spi_move()), and disabling them in the distributor left every driver's
+	 * interrupt off for the rest of the run after the first screen-off -- the Mali's job interrupt ("given up", since
+	 * round 28), the touch's (round 38: 803 interrupts, then none), the MFC's.
+	 */
+	for (unsigned i = 0; i < GIC_SPI_MOST && !gic_cpu_parking(); i++) {
 		uint32_t intid = gic_spi[i].intid;
 
 		if (intid != 0) {
@@ -460,18 +468,28 @@ gic_v3_irq_quiesce(void)
  * so would take no interrupt, not even the timer's or a signal). Its target bit gone, nobody signals it while it is
  * off. Any other core's shutdown is for the rest of the run, and is left as it was.
  */
+/* (Scion, patch 1517) this core is one sleep_cores= is taking off, to be started again in this run */
+static bool
+gic_cpu_parking(void)
+{
+#if defined(GENERIC_PSCI_SMP)
+	extern uint32_t hakios_cpu_exit_mask;   /* osfmk/arm/cpu_common.c: the cores sleep_cores= takes off */
+	int cpu = cpu_number();
+
+	return cpu >= 0 && cpu < 32 && (*(volatile uint32_t *)&hakios_cpu_exit_mask & (1u << cpu)) != 0;
+#else
+	return false;
+#endif
+}
+
 static void
 gic_v3_irq_cpu_forget(void)
 {
 	int cpu = cpu_number();
 
-#if defined(GENERIC_PSCI_SMP)
-	extern uint32_t hakios_cpu_exit_mask;   /* osfmk/arm/cpu_common.c: the cores sleep_cores= takes off */
-
-	if (cpu < 0 || cpu >= 32 || !(*(volatile uint32_t *)&hakios_cpu_exit_mask & (1u << cpu))) {
+	if (!gic_cpu_parking()) {
 		return;                         /* any other core's shutdown is for the rest of the run: as before */
 	}
-#endif
 	if (cpu >= 0 && cpu < MAX_CPUS) {
 		os_atomic_store(&gic_v2_target[cpu], 0, release);
 		gicr_cpu_base[cpu] = 0;
