@@ -119,11 +119,30 @@
 
 /* The iOS 27 series has no hakios.backlight.cpp (iOS 16.5's service that takes iOS's "brightness"): the framebuffer calls
  * hakios_panel_brightness() and _nits() below (SweetFramebuffer.cpp; boot-arg sweetspeed&512). */
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+/* FRANKEL (the Pixel 10): the S9's panel is not there; another panel driver (hakios.lga_panel.c, lga_panel=2) registers
+ * here and takes the framebuffer's brightness instead. The S9's boards compile the stub below, unchanged. */
+static const char *frankel_panel_name;
+static int (*frankel_panel_set)(int level);
+int hakios_panel_register(const char *name, int (*set)(int level));
+int
+hakios_panel_register(const char *name, int (*set)(int level))
+{
+	if (set == NULL || frankel_panel_set != NULL) {
+		return EBUSY;
+	}
+	frankel_panel_name = name;
+	frankel_panel_set = set;
+	printf("hakios: panel brightness: %s registered\n", name);
+	return 0;
+}
+#else
 static int
 hakios_panel_register(__unused const char *name, __unused int (*set)(int level))
 {
 	return 0;
 }
+#endif
 extern uint32_t sweet_speed_flags(void);       /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
 
 SYSCTL_DECL(_kern_hakios);
@@ -544,6 +563,11 @@ int hakios_panel_brightness(int level);
 int
 hakios_panel_brightness(int level)
 {
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	if (frankel_panel_set != NULL) {
+		return frankel_panel_set(level < 0 ? 0 : level > 255 ? 255 : level);
+	}
+#endif
 	return panel_set(level);
 }
 
@@ -554,6 +578,13 @@ hakios_panel_brightness_nits(uint32_t nits)
 {
 	int level = 255;
 
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	if (frankel_panel_set != NULL) {
+		/* the Pixel 10's panels: 1400 nits at the top of their normal range (hakios.gs_panels.h), taken as linear */
+		level = nits >= 1400 ? 255 : (int)(nits * 255 / 1400);
+		return frankel_panel_set(level) == 0 ? level : -1;
+	}
+#endif
 	if (gamma_ready && gamma_panel != NULL) {
 		for (int l = 0; l <= 255; l++) {
 			if (gamma_panel->rows[ha8_row_of_level(l)].nits >= nits) {
