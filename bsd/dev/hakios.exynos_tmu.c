@@ -15,6 +15,17 @@
  *   - No battery temperature (no battery driver in this tree): kern.hakios.temp.battery_c is not published.
  *   - No kern.hakios.thermal_* (the POCO's names; hakios.thermal_provider.c is not in this tree).
  *   - Started from IOKitBSDInit (just before the CPU governor, hakios_exynos_cpufreq_gov_start), not by STARTUP().
+ *   - The thermal governor (9 Dec 2026; thermgov=, on by default with tmu=; docs/ios27/THERMAL.md in scion-kernel): every
+ *     reading, the hottest zone and the battery's temperature (starlte_charger.c's thermistor, with sweetchg=1 or 2; read
+ *     only) step the state machine of bsd/sys/hakios.thermal_gov.h (scion-kernel's drivers/power/exynos/hakios.thermal_gov.h,
+ *     tested on the host by tools/thermal-gov-test.sh): levels 1-5 from 70, 75, 80, 85 and 95 C (the battery from 40, 42,
+ *     44, 46 C), each capping the M3s, then the A55s and the GPU, in the CPU governor (hakios_thermal_gov_caps(), read
+ *     every window) and starlte_gpu_thermal(). One line in the log for each change of level ("thermgov: level ..."), and
+ *     sysctl kern.hakios.thermgov.*. Without a usable SoC reading for 3 readings, or with this driver stopped for 5 s, the
+ *     level is at least 3: never nothing. The 110 C stop below is unchanged. NOT run on a phone.
+ *   - kern.hakios.thermal_max_mc (9 Dec 2026): the POCO's name for kern.hakios.temp.max_mc, the same value (the hottest
+ *     zone, millidegrees; -273000 none read), for user space that reads the POCO's name (the Metal frontend's compile
+ *     queue, scion-kernel PR 462).
  *   - The registers' facts and arithmetic: bsd/sys/hakios.exynos_tmu.h (Scion's, unchanged).
  *   The rest of Scion's notes follow, step 3 and the writes included, as they were.
  *
@@ -82,10 +93,12 @@
 #include <sys/systm.h>
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.exynos_tmu.h>
+#include <sys/hakios.thermal_gov.h>
 #include <sys/hakios.log.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern void starlte_gpu_thermal(int32_t g3d_mc);        /* bsd/dev/starlte_gpu.c: the GPU's clock down when its sensor is hot */
+extern void starlte_gpu_thermal(int32_t g3d_mc, unsigned at_least);    /* bsd/dev/starlte_gpu.c: the GPU's clock down when hot */
+extern int32_t starlte_charger_battery_dc(void);        /* bsd/dev/starlte_charger.c: the battery, 0.1 C; -2730 not known */
 extern void loader_return(void);                        /* bsd/dev/starlte_usbcon.c: the drivers quiesced, a reset into recovery */
 
 SYSCTL_DECL(_kern_hakios);
@@ -127,6 +140,10 @@ SYSCTL_STRING(_kern_hakios_temp, OID_AUTO, hottest, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_STRING(_kern_hakios_temp, OID_AUTO, sensors, CTLFLAG_RD | CTLFLAG_LOCKED, temp_sensors, 0,
     "every sensor in degrees: \"big1=41.0 big2=40.5 ...\"");
 SYSCTL_INT(_kern_hakios_temp, OID_AUTO, reads, CTLFLAG_RD | CTLFLAG_LOCKED, &temp_reads, 0, "how many times the sensors were read");
+/* the POCO's name for max_mc (hakios.thermal_provider.c there): the same value, the same meaning */
+SYSCTL_INT(_kern_hakios, OID_AUTO, thermal_max_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &temp_max_mc, 0,
+    "the hottest zone, millidegrees (-273000: none read); the same as kern.hakios.temp.max_mc");
+
 
 /*
  * Every zone's last reading for other drivers (the CPU governor, bsd/dev/hakios.exynos_cpufreq.c), whatever the step:
@@ -256,6 +273,219 @@ hakios_exynos_tmu_zone_now_mc(unsigned zone)
 }
 
 /*
+ * The thermal governor (see the head; hakios.thermal_gov.h has the levels and the rules). Stepped by look() on this driver's
+ * thread call, one reading at a time; read by the CPU governor's thread through hakios_thermal_gov_caps() (the level and
+ * the time of the last step, plain atomics: the caps follow from the level and the boot's configuration).
+ */
+static uint32_t tg_mode = 1;                    /* thermgov=: 0 off, 1 on, 2 stepped and said, nothing capped */
+static uint32_t tg_park;                        /* thermgov_park=: at level 5, 0 none, 1 two M3s parked, 2 all four */
+static struct tgov_cfg tg_cfg = TGOV_CFG_DEFAULT;
+static struct tgov tg = TGOV_INIT;
+static volatile uint32_t tg_level;              /* tg.level, for the CPU governor */
+static volatile uint64_t tg_at;                 /* mach time of the last step (or of the start, before one) */
+static bool tg_on;
+static int tg_k_mode, tg_k_level, tg_k_soc_mc = NOT_READ_MC, tg_k_batt_dc = TGOV_NOT_READ_DC, tg_k_big, tg_k_lit, tg_k_gpu;
+static int tg_k_keep = 4, tg_k_changes, tg_k_rejected;
+static char tg_k_cause[40] = "none", tg_k_trips[40] = "", tg_k_batt_trips[40] = "";
+
+SYSCTL_NODE(_kern_hakios, OID_AUTO, thermgov, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the thermal governor (bsd/sys/hakios.thermal_gov.h)");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, mode, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_mode, 0, "thermgov=: 0 off, 1 on, 2 log only");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, level, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_level, 0, "the level, 0 (none) to 5");
+SYSCTL_STRING(_kern_hakios_thermgov, OID_AUTO, cause, CTLFLAG_RD | CTLFLAG_LOCKED, tg_k_cause, 0, "what holds the level");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, soc_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_soc_mc, 0, "the last SoC reading used, mC");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, battery_dc, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_batt_dc, 0,
+    "the last battery reading used, 0.1 C (-2730: none)");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, big_khz, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_big, 0, "the M3s' cap, kHz (0: none)");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, lit_khz, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_lit, 0, "the A55s' cap, kHz (0: none)");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, gpu_khz, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_gpu, 0, "the GPU's cap, kHz (0: none)");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, m3s, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_keep, 0, "M3s the level leaves to the scheduler");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, changes, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_changes, 0, "level changes since start");
+SYSCTL_INT(_kern_hakios_thermgov, OID_AUTO, rejected, CTLFLAG_RD | CTLFLAG_LOCKED, &tg_k_rejected, 0, "SoC readings not believed");
+SYSCTL_STRING(_kern_hakios_thermgov, OID_AUTO, trips, CTLFLAG_RD | CTLFLAG_LOCKED, tg_k_trips, 0, "the SoC trips, C");
+SYSCTL_STRING(_kern_hakios_thermgov, OID_AUTO, battery_trips, CTLFLAG_RD | CTLFLAG_LOCKED, tg_k_batt_trips, 0,
+    "the battery's trips, C (0: none)");
+
+/* a level's caps as this boot applies them: none in log-only mode; the parking only as thermgov_park= allows */
+static struct tgov_caps
+tg_caps_of(uint32_t level, uint32_t *m3_keep)
+{
+	struct tgov_caps c = tgov_caps_of[level > TGOV_TOP ? TGOV_TOP : level];
+
+	*m3_keep = c.m3_park && tg_park != 0 ? (tg_park >= 2 ? 0 : 2) : 4;
+	if (tg_mode != 1) {
+		c = (struct tgov_caps){ 0, 0, 0, 0 };
+		*m3_keep = 4;
+	}
+	return c;
+}
+
+/*
+ * For the CPU governor, every window: the level its caps come from (0: none, thermgov=0, or no tmu=) and those caps; at
+ * least the fail-safe level when this driver has not stepped the governor for 5 s. Returns whether the governor is on.
+ */
+bool hakios_thermal_gov_caps(struct tgov_caps *caps, uint32_t *level, uint32_t *m3_keep, bool *stale);
+
+bool
+hakios_thermal_gov_caps(struct tgov_caps *caps, uint32_t *level, uint32_t *m3_keep, bool *stale)
+{
+	uint64_t at = __atomic_load_n(&tg_at, __ATOMIC_ACQUIRE), now = mach_absolute_time(), ns = 0;
+	uint32_t raw = __atomic_load_n(&tg_level, __ATOMIC_ACQUIRE);
+
+	if (!__atomic_load_n(&tg_on, __ATOMIC_ACQUIRE)) {
+		*caps = (struct tgov_caps){ 0, 0, 0, 0 };
+		*level = 0;
+		*m3_keep = 4;
+		*stale = false;
+		return false;
+	}
+	if (now > at) {
+		absolutetime_to_nanoseconds(now - at, &ns);
+	}
+	*level = tgov_effective(true, raw, ns / NSEC_PER_MSEC, &tg_cfg);
+	*stale = *level != raw;
+	*caps = tg_caps_of(*level, m3_keep);
+	return true;
+}
+
+static void
+tg_trips_text(char *out, size_t size, const int32_t *trip, int32_t unit)
+{
+	out[0] = 0;
+	for (uint32_t k = 1; k < TGOV_LEVELS; k++) {
+		char one[12];
+
+		if (k == TGOV_TOP && unit == 10) {
+			break;
+		}
+		if (trip[k] % unit == 0) {
+			snprintf(one, sizeof(one), "%s%d", k > 1 ? "," : "", trip[k] / unit);
+		} else {
+			snprintf(one, sizeof(one), "%s%d.%d", k > 1 ? "," : "", trip[k] / unit, trip[k] % unit / (unit / 10));
+		}
+		strlcat(out, one, size);
+	}
+}
+
+static void
+tg_mhz_text(char *out, size_t size, const char *what, uint32_t khz)
+{
+	if (khz == 0) {
+		snprintf(out, size, "%s not capped", what);
+	} else {
+		snprintf(out, size, "%s <= %u MHz", what, khz / 1000);
+	}
+}
+
+/* one reading: the hottest zone (hot its index) or NOT_READ_MC; the caps' change said in one line */
+static unsigned
+tg_step(int32_t hottest_mc, unsigned hot)
+{
+	struct tgov_in in = { .soc_mc = hottest_mc, .batt_dc = starlte_charger_battery_dc() };
+	uint32_t before = tg.level, keep;
+	struct tgov_caps c;
+
+	if (!tg_on) {
+		return 0;
+	}
+	if (tgov_step(&tg, &tg_cfg, in)) {
+		char soc[16], batt[16], big[32], lit[32], gpu[32];
+
+		c = tg_caps_of(tg.level, &keep);
+		if (hottest_mc == NOT_READ_MC || tg.missed != 0) {
+			snprintf(soc, sizeof(soc), "-");
+		} else {
+			text_of(soc, sizeof(soc), hottest_mc);
+		}
+		if (tg.batt_dc == TGOV_NOT_READ_DC) {
+			snprintf(batt, sizeof(batt), "-");
+		} else {
+			text_of(batt, sizeof(batt), tg.batt_dc * 100);
+		}
+		tg_mhz_text(big, sizeof(big), "M3s", c.big_khz);
+		tg_mhz_text(lit, sizeof(lit), "A55s", c.lit_khz);
+		tg_mhz_text(gpu, sizeof(gpu), "GPU", c.gpu_khz);
+		say("thermgov: level %u -> %u (%s; %s %s C, battery %s C%s): %s, %s, %s, %u M3s%s\n", before, tg.level,
+		    tgov_cause_name(tg.cause), tg.missed != 0 ? "SoC" : tmu_zones[hot].name, soc, batt,
+		    tg.missed != 0 ? ", no SoC reading used" : "", big, lit, gpu, keep, tg_mode == 2 ? " (thermgov=2: said only, "
+		    "nothing capped)" : "");
+		tg_k_changes = (int)tg.changes;
+	}
+	c = tg_caps_of(tg.level, &keep);
+	__atomic_store_n(&tg_level, tg.level, __ATOMIC_RELEASE);
+	__atomic_store_n(&tg_at, mach_absolute_time(), __ATOMIC_RELEASE);
+	tg_k_level = (int)tg.level;
+	strlcpy(tg_k_cause, tgov_cause_name(tg.cause), sizeof(tg_k_cause));
+	tg_k_soc_mc = tg.seen ? tg.last_mc : NOT_READ_MC;
+	tg_k_batt_dc = tg.batt_dc;
+	tg_k_big = (int)c.big_khz;
+	tg_k_lit = (int)c.lit_khz;
+	tg_k_gpu = (int)c.gpu_khz;
+	tg_k_keep = (int)keep;
+	tg_k_rejected = (int)tg.rejected;
+	return c.gpu_khz == 260000 ? 2 : c.gpu_khz != 0 ? 1 : 0;
+}
+
+/* the boot-arguments, at start (see the head and docs/ios27/THERMAL.md) */
+static void
+tg_start(void)
+{
+	char list[48];
+	uint32_t value;
+	struct tgov_cfg cfg = tg_cfg;
+
+	(void)PE_parse_boot_argn("thermgov", &tg_mode, sizeof(tg_mode));
+	tg_mode = tg_mode > 2 ? 1 : tg_mode;
+	tg_k_mode = (int)tg_mode;
+	if (tg_mode == 0) {
+		say("thermgov: off (thermgov=0): no caps below the CPU governor's own 83 C cooling and the GPU's 85 C\n");
+		return;
+	}
+	if (PE_parse_boot_arg_str("thermgov_trips", list, sizeof(list)) && !tgov_parse_trips(list, cfg.soc_mc, 5, 1000, false)) {
+		say("thermgov: thermgov_trips=%s does not read (five whole degrees, ascending, as 70,75,80,85,95): the defaults\n", list);
+	}
+	if (PE_parse_boot_arg_str("thermgov_batt", list, sizeof(list)) && !tgov_parse_trips(list, cfg.batt_dc, 4, 10, true)) {
+		say("thermgov: thermgov_batt=%s does not read (four degrees, ascending, as 40,42,44,46; or 0): the defaults\n", list);
+	}
+	if (PE_parse_boot_argn("thermgov_hyst", &value, sizeof(value))) {
+		cfg.soc_hyst_mc = (int32_t)MIN(value, 100u) * 1000;
+	}
+	if (PE_parse_boot_argn("thermgov_dwell", &value, sizeof(value))) {
+		cfg.dwell = value;
+	}
+	if (PE_parse_boot_argn("thermgov_failsafe", &value, sizeof(value))) {
+		cfg.failsafe = value;
+	}
+	(void)PE_parse_boot_argn("thermgov_park", &tg_park, sizeof(tg_park));
+	tg_park = MIN(tg_park, 2u);
+	if (!tgov_cfg_ok(&cfg)) {
+		say("thermgov: the trips asked for do not hold together (ascending, SoC 50-105 C, battery 30-60 C, hysteresis 1-10 C, "
+		    "dwell 1-60, fail-safe 1-5): the defaults\n");
+	} else {
+		tg_cfg = cfg;
+	}
+	if (tg_cfg.soc_mc[TGOV_TOP] >= (int32_t)stop_celsius * 1000) {
+		say("thermgov: the top trip %d C is not under tmu_stop=%u: the defaults\n", tg_cfg.soc_mc[TGOV_TOP] / 1000, stop_celsius);
+		tg_cfg = (struct tgov_cfg)TGOV_CFG_DEFAULT;
+	}
+	tg_trips_text(tg_k_trips, sizeof(tg_k_trips), tg_cfg.soc_mc, 1000);
+	if (tg_cfg.batt_dc[1] == 0) {
+		strlcpy(tg_k_batt_trips, "0", sizeof(tg_k_batt_trips));
+	} else {
+		tg_trips_text(tg_k_batt_trips, sizeof(tg_k_batt_trips), tg_cfg.batt_dc, 10);
+	}
+	value = 0;
+	(void)PE_parse_boot_argn("cpufreq_gov", &value, sizeof(value));
+	say("thermgov: %s; levels 1-5 from %s C on the hottest zone, 1-4 from %s C on the battery%s; down a level %u readings "
+	    "under the trip less %d C; fail-safe level %u; parking at level 5: %s%s\n", tg_mode == 2 ?
+	    "said only, nothing capped (thermgov=2)" : "on", tg_k_trips, tg_k_batt_trips, starlte_charger_battery_dc() ==
+	    TGOV_NOT_READ_DC ? " (no battery reading yet: sweetchg=1 or 2 reads it)" : "", tg_cfg.dwell,
+	    tg_cfg.soc_hyst_mc / 1000, tg_cfg.failsafe, tg_park == 0 ? "off" : tg_park == 1 ? "two M3s" : "all four M3s (untested)",
+	    value == 0 ? "; WITHOUT cpufreq_gov=1 the CPU caps are not applied (the GPU's are)" : "");
+	__atomic_store_n(&tg_at, mach_absolute_time(), __ATOMIC_RELEASE);
+	__atomic_store_n(&tg_on, true, __ATOMIC_RELEASE);
+}
+
+/*
  * Step 3's end of a run, on a thread of its own (the reading's thread call must not sleep in a shutdown): the system's
  * own way down when this boot can power off (PE_halt_restart is starlte_halt_restart with sweethalt=1), which syncs and
  * unmounts first; the console's "return" otherwise, and if the shutdown comes back.
@@ -273,7 +503,7 @@ static void
 look(void)
 {
 	int32_t zone_mc[TMU_NZONES], hottest = INT32_MIN;
-	unsigned hot = 0, good = 0;
+	unsigned hot = 0, good = 0, gpu_level;
 	char list[sizeof(temp_sensors)], one[16], item[32];
 
 	list[0] = 0;
@@ -311,7 +541,8 @@ look(void)
 		last_zone_mc[z] = zone_mc[z] == INT32_MIN ? NOT_READ_MC : zone_mc[z];
 	}
 	last_zone_at = mach_absolute_time();
-	starlte_gpu_thermal(zone_mc[2] == INT32_MIN ? NOT_READ_MC : zone_mc[2]);       /* zone 2: the G3D */
+	gpu_level = tg_step(good != 0 ? hottest : NOT_READ_MC, hot);
+	starlte_gpu_thermal(zone_mc[2] == INT32_MIN ? NOT_READ_MC : zone_mc[2], gpu_level);     /* zone 2: the G3D */
 	if (steps >= 2) {
 		for (unsigned z = 0; z < TMU_NZONES; z++) {
 			temp_zone_mc[z] = zone_mc[z] == INT32_MIN ? NOT_READ_MC : zone_mc[z];
@@ -411,6 +642,7 @@ hakios_exynos_tmu_start(void)
 	}
 	say("tmu: steps 1-%u (1 reads, 2 publishes kern.hakios.temp, 3 ends a run at %u C three reads in a row); every %u ms%s\n",
 	    steps, stop_celsius, poll_ms, steps >= 3 ? "" : "; NOTHING STOPS A HOT RUN without tmu=3");
+	tg_start();     /* (before the TMU is mapped: if it never reads, the governor fails safe 5 s on) */
 
 	say("tmu: 1: reading CMU_PERIS's TMU gate (%#x +%#x) and Q-channel (+%#x)\n", CMU_PERIS_PA, CMU_PERIS_TMU_GATE, CMU_PERIS_TMU_QCH);
 	cmu_va = ml_io_map(CMU_PERIS_PA, 0x4000);
