@@ -16,6 +16,12 @@
  *     and the scion policies (2-4) run at their safe rates.
  *   - No loader log: the lines go to printf (the console and the USB console's log).
  *   - The touch boost from starlte_touch.c, the frame boost from SweetFramebuffer.cpp's present (AppleCLCD::present).
+ *   - The thermal governor's caps (9 Dec 2026; bsd/dev/hakios.exynos_tmu.c steps it, bsd/sys/hakios.thermal_gov.h has the
+ *     levels; thermgov=, log-only by default with tmu=; thermgov=1 caps): read every window (thermgov_refresh()), they only lower each cluster's
+ *     ceiling in ceiling_now(), under everything else here (the 83/76 C cooling below, the 96 C cut, the 1794000 rule), and
+ *     at level 5 with thermgov_park=1 or 2 they leave two M3s or none to the scheduler (cores_set(), the parking of
+ *     gov_policy=3; off by default). A level that caps (thermgov=1, level above 0) also keeps m3off from taking cores offline. When the TMU driver has
+ *     not stepped the governor for 5 s, its fail-safe level (3) is applied here, and said. NOT run on a phone.
  */
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 /*
@@ -175,6 +181,7 @@
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.scion_gov.h>
 #include "hakios.exynos_cpufreq_ceiling.h"
+#include <sys/hakios.thermal_gov.h>
 
 /*
  * (Starbite) osfmk/arm64/sweet_m3off.c: M3s taken offline (XNU's processor offline, Samsung's PMU writes, PSCI CPU_OFF) and
@@ -235,6 +242,8 @@ extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wai
 extern int32_t hakios_exynos_tmu_zone_mc(unsigned zone);
 extern uint64_t hakios_exynos_tmu_age_ms(void);
 extern int32_t hakios_exynos_tmu_zone_now_mc(unsigned zone);
+/* bsd/dev/hakios.exynos_tmu.c: the thermal governor's level and caps now (false: off, or no tmu=) */
+extern bool hakios_thermal_gov_caps(struct tgov_caps *caps, uint32_t *level, uint32_t *m3_keep, bool *stale);
 
 /* (Starbite) a core's cluster: phys id bits 23:16 (A55s 0x000-0x300, M3s 0x10100-0x10103; SweetCPU.cpp) */
 static inline uint32_t
@@ -324,6 +333,10 @@ static uint32_t gov_policy = 1;
 static uint32_t gov_stat = 1;
 static uint64_t burst_span, hold_span;
 static uint32_t big_cores = SCION_BIG_CORES;    /* the M3s the scheduler may use */
+/* the thermal governor's (thermgov_refresh(), this file's thread, every window) */
+static struct tgov_caps tg_caps;
+static uint32_t tg_level, tg_keep = SCION_BIG_CORES;
+static bool tg_stale;
 static struct scion_park park;
 static struct scion_pace pace;
 static uint32_t gov_wake;
@@ -1093,6 +1106,11 @@ ceiling_now(struct cluster *c)
 	if (c->thermal > 0) {
 		max = MIN(max, c->levels[MIN(c->thermal, c->n - 1)]);
 	}
+	if (c == &clusters[1] && tg_caps.big_khz != 0) {
+		max = MIN(max, tg_caps.big_khz);        /* the thermal governor's cap (thermgov_refresh()) */
+	} else if (c == &clusters[0] && tg_caps.lit_khz != 0) {
+		max = MIN(max, tg_caps.lit_khz);
+	}
 	if (c == &clusters[1]) {
 		max = ocpg_ceiling(c, max);  /* (every option: 1794000 unless ocp_guard=4's rule holds; a throttle's clip) */
 	}
@@ -1448,6 +1466,7 @@ cores_set(uint32_t cores, uint64_t now)
 	struct cluster *b = &clusters[1];
 	uint32_t mask = ~0u, m3 = 0;
 
+	cores = MIN(cores, tg_keep);    /* (the thermal governor's level 5 with thermgov_park=: two M3s, or none) */
 	if (cores == big_cores) {
 		return;
 	}
@@ -1586,7 +1605,7 @@ m3off_decide(struct cluster *c, uint64_t now)
 	}
 	quiet = m3off_ui_last == 0 || now - m3off_ui_last > m3off_ms_abs(1000);
 	absolutetime_to_nanoseconds(now, &ns);
-	eligible = ns >= 120ull * NSEC_PER_SEC && fresh && mc < CEIL_M3OFF_STOP_MC - 5000 && c->thermal == 0 && ocpg_mode >= 1 &&
+	eligible = ns >= 120ull * NSEC_PER_SEC && fresh && mc < CEIL_M3OFF_STOP_MC - 5000 && c->thermal == 0 && tg_caps.big_khz == 0 && ocpg_mode >= 1 &&
 	    ocpg.pmic_on;
 	if (off == 0 && want == 0) {
 		m3off_fit = c->online >= 3 && c->core_load[2] <= 30 && c->sum_now <= 150 ? m3off_fit + 1 : 0;
@@ -2081,6 +2100,38 @@ summary(uint64_t seconds)
 
 static bool gov_setup(void);
 
+/*
+ * Every window: the thermal governor's caps as they stand (hakios.exynos_tmu.c steps it with each reading and says each change
+ * of level). Said here: the fail-safe applied because the TMU driver stopped stepping it, and the M3s it parks or gives back.
+ */
+static void
+thermgov_refresh(void)
+{
+	struct tgov_caps caps;
+	uint32_t level, keep;
+	bool stale;
+
+	if (!hakios_thermal_gov_caps(&caps, &level, &keep, &stale)) {
+		tg_caps = (struct tgov_caps){ 0, 0, 0, 0 };
+		tg_level = 0;
+		tg_keep = SCION_BIG_CORES;
+		return;
+	}
+	keep = MIN(keep, (uint32_t)SCION_BIG_CORES);
+	if (stale != tg_stale) {
+		say("cpufreq_gov: thermgov: %s: level %u, the M3s at most %u kHz, the A55s at most %u kHz\n", stale ?
+		    "NO STEP FROM THE TMU DRIVER FOR 5 s: its fail-safe" : "the TMU driver steps it again", level, caps.big_khz,
+		    caps.lit_khz);
+	}
+	if (keep != tg_keep) {
+		say("cpufreq_gov: thermgov: level %u: %u of the %u M3s left to the scheduler\n", level, keep, SCION_BIG_CORES);
+	}
+	tg_caps = caps;
+	tg_level = level;
+	tg_keep = keep;
+	tg_stale = stale;
+}
+
 static void
 gov_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -2140,6 +2191,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			cool(&clusters[0]);
 			cool(&clusters[1]);
 		}
+		thermgov_refresh();
 		decide(&clusters[0], now, (uint32_t)span_ms);
 		{
 			/* (m3off: a window decided with the return asked: m3off_rate_down() may start the cores once the rate is under) */
