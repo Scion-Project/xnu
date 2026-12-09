@@ -233,7 +233,18 @@ static const char starlte_default_bootargs[] =
      * Not here: bt_module= (the module is read from the chip's OTP when it is not named; one phone names its own to skip
      * that ~9 s wait) and sweetfb_lh= (it must match the device tree's canvas: make-boot-image.sh writes both).
      */
-    "bt_vsc=1 bt_addr_efs=1 sweet_priv_ent=1 wifi_delay=10";
+    "bt_vsc=1 bt_addr_efs=1 sweet_priv_ent=1 wifi_delay=10 "
+    /*
+     * cam_metal=1: cameracaptured is made a client of the Metal plug-in (scion-kernel tools/ios27/camera/camera_metal.c), so
+     * its video preview pipeline is built and the viewfinder shows the picture. Without it +[FigMetalContext metalDevice] is
+     * nil, the preview pipeline is built with no node and Camera opens with a black viewfinder (docs/ios27/CAMERA.md).
+     * FLIP OF THE DEFAULT, pending a phone test (scion-kernel notes phone-tests-1209-bugs.md, bug 3): on 28 Nov the live
+     * viewfinder needed it, with three blockers listed in GM-CHECKLIST.md: first-use shader compiles (10+ min on a cold
+     * cache; none when the root's m2v cache was harvested after a Camera session), backboardd's GPU buffers at its cap
+     * (#434 and xnu #74 since) and heat (cameracaptured at 100 % of a core).
+     * cam_metal=0 on the loader's line turns it off again.
+     */
+    "cam_metal=1";
 
 /* STARLTE_BOOTARGS_ASSEMBLY_BEGIN: from here to ..._END builds on its own too (a host test of the line's assembly). */
 static bool
