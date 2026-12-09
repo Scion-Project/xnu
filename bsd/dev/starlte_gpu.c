@@ -178,6 +178,7 @@ sg_probe(vm_offset_t pmu, const char *when)
 #include "starlte_gpu_tri.h"
 #define SG_BUCK6        0x2bu
 #define SG_BUCK6_950MV  0x68u           /* 300 mV + 0x68 * 6.25 mV */
+#define SG_PERFMAP_LEVELS_MV 24u        /* the APM's G3D table read by stargpu_mv= (sg_vdd_vsel) */
 
 #define GPU_IRQ_CLEAR           0x024
 #define GPU_COMMAND             0x030
@@ -2662,6 +2663,45 @@ sg_clock_khz(void)
 	return (con0 & 0x10) ? (uint32_t)(26000ull * m / (p << s)) : 26000;
 }
 
+/*
+ * boot-arg stargpu_mv=N (off by default; NOT run on a phone when written, 9 Dec 2026; scion-kernel docs/ios27/SMOOTH.md): the
+ * supply vdd_g3d after the clock is raised, in mV, instead of the 950 mV every boot has run the GPU at since the first jobs
+ * (stage 2 above). The APM's own table for this chip asks 737.5 mV at 572 MHz (perfmap=1 on phone 1: "G3D (DVFS 4):
+ * ... 572000/737500"), which is what Samsung's kernel runs; 950 mV is (950 / 737.5)^2 = 1.66 x the GPU's dynamic power at the
+ * same clock, i.e. heat, and the heat is what stops runs (85 C: the clock down to 455 MHz). N is taken only if the APM's table
+ * can be read and has the asked level; it is raised to that level's voltage + 25 mV if below, and at most 950. Anything else:
+ * 950 mV as before, said once. The thermal steps below only lower the clock, so the voltage stays enough for every rate.
+ */
+#define SG_MV_MARGIN_UV 25000u
+
+static uint8_t
+sg_vdd_vsel(uint32_t khz)
+{
+	uint32_t mv = 0, lk[SG_PERFMAP_LEVELS_MV], luv[SG_PERFMAP_LEVELS_MV], n, floor_uv = 0;
+
+	if (!PE_parse_boot_argn("stargpu_mv", &mv, sizeof(mv)) || mv == 0 || mv >= 950) {
+		return SG_BUCK6_950MV;
+	}
+	n = hakios_acpm_dvfs_table(4, lk, luv, SG_PERFMAP_LEVELS_MV, printf);
+	for (uint32_t i = 0; i < n; i++) {
+		if (lk[i] == khz && luv[i] >= 500000u && luv[i] <= 950000u) {
+			floor_uv = luv[i] + SG_MV_MARGIN_UV;
+		}
+	}
+	if (floor_uv == 0) {
+		printf("STARLTE GPU: stargpu_mv=%u: the APM's table has no %u kHz level (%u levels read): 950 mV as before\n", mv, khz, n);
+		return SG_BUCK6_950MV;
+	}
+	uint32_t uv = mv * 1000u < floor_uv ? floor_uv : mv * 1000u;
+	if (uv > 950000u) {
+		uv = 950000u;
+	}
+	uint32_t vsel = (uv - 300000u + 6249u) / 6250u;   /* rounded up: never below what was asked */
+	printf("STARLTE GPU: stargpu_mv=%u: vdd_g3d %u uV at %u kHz (the APM's table %u uV + %u margin), not 950 mV\n", mv,
+	    300000u + vsel * 6250u, khz, floor_uv - SG_MV_MARGIN_UV, SG_MV_MARGIN_UV);
+	return (uint8_t)vsel;
+}
+
 static void
 sg_clock_up(void)
 {
@@ -2680,7 +2720,7 @@ sg_clock_up(void)
 	bool sent = starlte_acpm_dvfs(4, want);
 	delay(1000);
 	uint8_t volt = 0;
-	bool v = starlte_pmic_write(1, SG_BUCK6, SG_BUCK6_950MV) && starlte_pmic_read(1, SG_BUCK6, &volt);
+	bool v = starlte_pmic_write(1, SG_BUCK6, sg_vdd_vsel(want)) && starlte_pmic_read(1, SG_BUCK6, &volt);
 	uint32_t after = sg_clock_khz();
 	printf("STARLTE GPU: clock %u -> %u kHz (asked %u, %s), vdd_g3d %s %u uV\n", before, after, want,
 	    sent ? "sent" : "no reply", v ? "at" : "NOT SET,", 300000u + volt * 6250u);
