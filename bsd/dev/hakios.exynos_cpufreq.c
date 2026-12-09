@@ -17,10 +17,10 @@
  *   - No loader log: the lines go to printf (the console and the USB console's log).
  *   - The touch boost from starlte_touch.c, the frame boost from SweetFramebuffer.cpp's present (AppleCLCD::present).
  *   - The thermal governor's caps (9 Dec 2026; bsd/dev/hakios.exynos_tmu.c steps it, bsd/sys/hakios.thermal_gov.h has the
- *     levels; thermgov=, on by default with tmu=): read every window (thermgov_refresh()), they only lower each cluster's
+ *     levels; thermgov=, log-only by default with tmu=; thermgov=1 caps): read every window (thermgov_refresh()), they only lower each cluster's
  *     ceiling in ceiling_now(), under everything else here (the 83/76 C cooling below, the 96 C cut, the 1794000 rule), and
  *     at level 5 with thermgov_park=1 or 2 they leave two M3s or none to the scheduler (cores_set(), the parking of
- *     gov_policy=3; off by default). A level above 0 also keeps m3off from taking cores offline. When the TMU driver has
+ *     gov_policy=3; off by default). A level that caps (thermgov=1, level above 0) also keeps m3off from taking cores offline. When the TMU driver has
  *     not stepped the governor for 5 s, its fail-safe level (3) is applied here, and said. NOT run on a phone.
  */
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
@@ -1605,7 +1605,7 @@ m3off_decide(struct cluster *c, uint64_t now)
 	}
 	quiet = m3off_ui_last == 0 || now - m3off_ui_last > m3off_ms_abs(1000);
 	absolutetime_to_nanoseconds(now, &ns);
-	eligible = ns >= 120ull * NSEC_PER_SEC && fresh && mc < CEIL_M3OFF_STOP_MC - 5000 && c->thermal == 0 && tg_level == 0 && ocpg_mode >= 1 &&
+	eligible = ns >= 120ull * NSEC_PER_SEC && fresh && mc < CEIL_M3OFF_STOP_MC - 5000 && c->thermal == 0 && tg_caps.big_khz == 0 && ocpg_mode >= 1 &&
 	    ocpg.pmic_on;
 	if (off == 0 && want == 0) {
 		m3off_fit = c->online >= 3 && c->core_load[2] <= 30 && c->sum_now <= 150 ? m3off_fit + 1 : 0;

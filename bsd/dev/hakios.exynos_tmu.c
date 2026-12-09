@@ -15,7 +15,7 @@
  *   - No battery temperature (no battery driver in this tree): kern.hakios.temp.battery_c is not published.
  *   - No kern.hakios.thermal_* (the POCO's names; hakios.thermal_provider.c is not in this tree).
  *   - Started from IOKitBSDInit (just before the CPU governor, hakios_exynos_cpufreq_gov_start), not by STARTUP().
- *   - The thermal governor (9 Dec 2026; thermgov=, on by default with tmu=; docs/ios27/THERMAL.md in scion-kernel): every
+ *   - The thermal governor (9 Dec 2026; thermgov=, log-only (2) by default with tmu= until a phone has run thermgov=1; docs/ios27/THERMAL.md in scion-kernel): every
  *     reading, the hottest zone and the battery's temperature (starlte_charger.c's thermistor, with sweetchg=1 or 2; read
  *     only) step the state machine of bsd/sys/hakios.thermal_gov.h (scion-kernel's drivers/power/exynos/hakios.thermal_gov.h,
  *     tested on the host by tools/thermal-gov-test.sh): levels 1-5 from 70, 75, 80, 85 and 95 C (the battery from 40, 42,
@@ -277,7 +277,8 @@ hakios_exynos_tmu_zone_now_mc(unsigned zone)
  * thread call, one reading at a time; read by the CPU governor's thread through hakios_thermal_gov_caps() (the level and
  * the time of the last step, plain atomics: the caps follow from the level and the boot's configuration).
  */
-static uint32_t tg_mode = 1;                    /* thermgov=: 0 off, 1 on, 2 stepped and said, nothing capped */
+static uint32_t tg_mode = 2;                    /* thermgov=: 0 off, 1 on, 2 stepped and said, nothing capped (the default
+                                                 * until a phone has run thermgov=1) */
 static uint32_t tg_park;                        /* thermgov_park=: at level 5, 0 none, 1 two M3s parked, 2 all four */
 static struct tgov_cfg tg_cfg = TGOV_CFG_DEFAULT;
 static struct tgov tg = TGOV_INIT;
@@ -434,7 +435,7 @@ tg_start(void)
 	struct tgov_cfg cfg = tg_cfg;
 
 	(void)PE_parse_boot_argn("thermgov", &tg_mode, sizeof(tg_mode));
-	tg_mode = tg_mode > 2 ? 1 : tg_mode;
+	tg_mode = tg_mode > 2 ? 2 : tg_mode;
 	tg_k_mode = (int)tg_mode;
 	if (tg_mode == 0) {
 		say("thermgov: off (thermgov=0): no caps below the CPU governor's own 83 C cooling and the GPU's 85 C\n");
