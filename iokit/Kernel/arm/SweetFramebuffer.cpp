@@ -408,6 +408,15 @@ static uint32_t sweet_fb_fi, sweet_fb_fi_sent;
  *  - every sel 12 call with its uptime; the swap record's brightness fields when they change.
  */
 static int sweet_fb_cav;
+/*
+ * boot-arg sweetfb_rate=30 (off by default; NOT run on a phone when written, 9 Dec 2026; scion-kernel docs/ios27/SMOOTH.md):
+ * the display said to refresh at most 30 times a second, by the answer CoreAnimation reads for it (sweetfb_cav's
+ * "IOMFBDisplayRefresh", whose displayMinRefreshInterval becomes 1/30 s; the step stays one 60 Hz refresh). For a phone
+ * whose heavy frames cannot hold 60: an even 33.3 ms cadence instead of today's mixture of 16.7, 33.3 and 50 ms intervals
+ * (~20 / 75 / 5 % of a flick's). Implies sweetfb_cav=1 (its once-a-second "N swaps/s" line is the check). 60 or absent:
+ * today's behaviour; any other value is refused with a line.
+ */
+static uint32_t sweet_fb_rate = 60;
 static uint32_t sweet_fb_cav_swaps;             /* SwapEnd calls since the last rate line */
 static int sweet_fb_cav_power = -1;             /* last RequestPowerChange argument, -1 none yet */
 /* iOS 27 SwapEnd record = IOMFB's fb + 0x18 (kern_SwapEnd sends 0x6e0 bytes from there);
@@ -698,11 +707,20 @@ AppleCLCD::start(IOService *provider)
 			sweet_fb_cav = 1;
 		}
 	}
+	if (PE_parse_boot_argn("sweetfb_rate", &sweet_fb_rate, sizeof(sweet_fb_rate))) {
+		if (sweet_fb_rate == 30) {
+			sweet_fb_cav = 1;
+		} else if (sweet_fb_rate != 60) {
+			IOLog("SWEET FB: sweetfb_rate=%u refused (30 or 60): 60 Hz as before\n", sweet_fb_rate);
+			sweet_fb_rate = 60;
+		}
+	}
 	if (sweet_fb_cav) {
 		uint64_t step = 0;
 		nanoseconds_to_absolutetime(16666667ULL, &step);
 		OSDictionary *refresh = OSDictionary::withCapacity(2);
-		OSNumber *interval = OSNumber::withNumber((4294967296ULL + 30) / 60, 32);  /* 1/60 s, 2^-32 s units */
+		/* 1/60 s (or 1/30 s with sweetfb_rate=30), in 2^-32 s units */
+		OSNumber *interval = OSNumber::withNumber((4294967296ULL + sweet_fb_rate / 2) / sweet_fb_rate, 32);
 		OSNumber *ticks = OSNumber::withNumber(step, 32);
 		if (refresh != NULL && interval != NULL && ticks != NULL) {
 			refresh->setObject("displayMinRefreshInterval", interval);
@@ -712,7 +730,8 @@ AppleCLCD::start(IOService *provider)
 		OSSafeReleaseNULL(interval);
 		OSSafeReleaseNULL(ticks);
 		OSSafeReleaseNULL(refresh);
-		IOLog("SWEET FB CAV: sweetfb_cav=1: IOMFBDisplayRefresh published (step %llu ticks), rate log on\n", step);
+		IOLog("SWEET FB CAV: sweetfb_cav=1: IOMFBDisplayRefresh published (at most %u Hz, step %llu ticks), rate log on\n",
+		    sweet_fb_rate, step);
 	}
 	{
 		/* with async GPU submits (sweetspeed&64) the GPU present waits for the app's chain
