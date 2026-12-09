@@ -2699,22 +2699,26 @@ sg_clock_up(void)
  * tree looked at the G3D's temperature: Android cools the GPU from 88 C, Scion's 16.5 governor from 85 (hakios.mali.c,
  * GOV_CAP1_MC and GOV_CAP2_MC). The same two limits here, with the same 5 degrees between going down and coming back:
  * 455 MHz at most from 85 C, 260 MHz (S-Boot's own) from 95 C, the boot's rate again below 80 C. Called by the TMU
- * driver with each reading of the G3D's sensor (bsd/dev/hakios.exynos_tmu.c, tmu=2 or 3); nothing without readings,
- * nothing if the clock was never raised, and nothing with stargpu_cool=0. The request is the one sg_clock_up() makes
+ * driver with each reading of the G3D's sensor (bsd/dev/hakios.exynos_tmu.c, tmu=2 or 3); nothing if the clock was never
+ * raised. stargpu_cool=0 turns this sensor's own limits off. The request is the one sg_clock_up() makes
  * (ACPM DVFS, domain 4), sent with no job chain running (sg_lock). The supply stays at the boot's 950 mV, which is
  * enough for every rate. A request the APM does not answer is tried again at the next reading.
+ * at_least (9 Dec 2026): the thermal governor's level for the GPU (the hottest zone or the battery, hakios.thermal_gov.h:
+ * 1 is 455 MHz at most, 2 is 260 MHz), which only ever adds to the sensor's own; it applies with stargpu_cool=0 too
+ * (thermgov=0 turns it off) and without a G3D reading (its fail-safe).
  */
 #define SG_COOL1_MC     85000
 #define SG_COOL2_MC     95000
 #define SG_COOL_HYST_MC 5000
 #define SG_NOT_READ_MC  (-273000)
 
-void starlte_gpu_thermal(int32_t g3d_mc);
+void starlte_gpu_thermal(int32_t g3d_mc, unsigned at_least);
 
 void
-starlte_gpu_thermal(int32_t g3d_mc)
+starlte_gpu_thermal(int32_t g3d_mc, unsigned at_least)
 {
 	static int cool_on = -1;
+	static unsigned own;            /* the G3D sensor's own level, with its hysteresis */
 	unsigned level = 0;
 	uint32_t khz;
 	bool sent;
@@ -2725,15 +2729,22 @@ starlte_gpu_thermal(int32_t g3d_mc)
 		PE_parse_boot_argn("stargpu_cool", &v, sizeof(v));
 		cool_on = v != 0;
 	}
-	if (!cool_on || sg_boot_khz == 0 || g3d_mc == SG_NOT_READ_MC) {
+	if (sg_boot_khz == 0) {
 		return;
 	}
-	if (g3d_mc >= SG_COOL1_MC || (sg_cool_level >= 1 && g3d_mc >= SG_COOL1_MC - SG_COOL_HYST_MC)) {
-		level = 1;
+	if (!cool_on) {
+		own = 0;
+	} else if (g3d_mc != SG_NOT_READ_MC) {
+		if (g3d_mc >= SG_COOL1_MC || (own >= 1 && g3d_mc >= SG_COOL1_MC - SG_COOL_HYST_MC)) {
+			level = 1;
+		}
+		if (g3d_mc >= SG_COOL2_MC || (own >= 2 && g3d_mc >= SG_COOL2_MC - SG_COOL_HYST_MC)) {
+			level = 2;
+		}
+		own = level;
 	}
-	if (g3d_mc >= SG_COOL2_MC || (sg_cool_level >= 2 && g3d_mc >= SG_COOL2_MC - SG_COOL_HYST_MC)) {
-		level = 2;
-	}
+	at_least = at_least > 2 ? 2 : at_least;
+	level = own > at_least ? own : at_least;
 	if (level == sg_cool_level) {
 		return;
 	}
@@ -2744,9 +2755,15 @@ starlte_gpu_thermal(int32_t g3d_mc)
 	lck_mtx_lock(&sg_lock);
 	sent = starlte_acpm_dvfs(4, khz);
 	lck_mtx_unlock(&sg_lock);
-	printf("STARLTE GPU: the G3D at %d.%d C: %u kHz %s (%s; the clock reads %u kHz)\n", g3d_mc / 1000,
-	    (g3d_mc % 1000) / 100, khz, level > sg_cool_level ? "at most now" : "again", sent ? "sent" : "NO REPLY, tried again "
-	    "at the next reading", sg_clock_khz());
+	if (g3d_mc == SG_NOT_READ_MC) {
+		printf("STARLTE GPU: the G3D not read: %u kHz %s, thermgov level %u (%s; the clock reads %u kHz)\n", khz,
+		    level > sg_cool_level ? "at most now" : "again", at_least, sent ? "sent" : "NO REPLY, tried again at the next "
+		    "reading", sg_clock_khz());
+	} else {
+		printf("STARLTE GPU: the G3D at %d.%d C: %u kHz %s%s (%s; the clock reads %u kHz)\n", g3d_mc / 1000,
+		    (g3d_mc < 0 ? -g3d_mc : g3d_mc) % 1000 / 100, khz, level > sg_cool_level ? "at most now" : "again",
+		    at_least > own ? " (thermgov)" : "", sent ? "sent" : "NO REPLY, tried again at the next reading", sg_clock_khz());
+	}
 	if (sent) {
 		sg_cool_level = level;
 	}
