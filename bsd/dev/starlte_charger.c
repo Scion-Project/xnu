@@ -185,6 +185,19 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, chg_current_ma, CTLFLAG_RD | CTLFLAG_LOCKED |
     "the gauge's Current, mA, above 0 while charging");
 SYSCTL_INT(_kern_hakios, OID_AUTO, chg_vcell_mv, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &k_vcell, 0, "the gauge's VCELL, mV");
 
+/*
+ * The battery's temperature for the thermal governor (bsd/dev/hakios.exynos_tmu.c, hakios.thermal_gov.h: its battery trips
+ * from 40.0 C): tenths of a degree as the last reading had it, -2730 while not known (sweetchg=0: the thermistor is not read,
+ * or its last conversion failed). A read of a value this file keeps anyway: nothing is read, written or changed for it.
+ */
+int32_t starlte_charger_battery_dc(void);
+
+int32_t
+starlte_charger_battery_dc(void)
+{
+	return (int32_t)__atomic_load_n(&k_temp_dc, __ATOMIC_RELAXED);
+}
+
 /* for SweetBattery.cpp (sweetchg >= 1) */
 struct starlte_chg_report {
 	bool valid;
