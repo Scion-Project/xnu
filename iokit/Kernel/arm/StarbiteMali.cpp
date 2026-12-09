@@ -545,19 +545,6 @@ StarbiteMaliUserClient::createBO(sbm_create_bo *a)
 	if (a->size == 0 || a->size > SBM_MAX_BO) {
 		return kIOReturnBadArgument;
 	}
-	uint32_t handle = 0;
-	for (uint32_t i = 0; i < fCount; i++) {
-		if (fBos[i].mem == NULL) {
-			handle = i + 1;
-			break;
-		}
-	}
-	if (handle == 0) {
-		if (fCount >= SBM_MAX_BOS) {
-			return kIOReturnNoResources;
-		}
-		handle = ++fCount;
-	}
 	/* whole 16 KiB pages: Mesa maps the buffer into a task with 16 KiB pages */
 	uint64_t bytes = ((uint64_t)a->size + 0x3fff) & ~0x3fffull;
 	uint32_t pages = (uint32_t)(bytes / 0x1000);
@@ -570,8 +557,12 @@ StarbiteMaliUserClient::createBO(sbm_create_bo *a)
 		}
 		return kIOReturnNoMemory;
 	}
+	/* Drop fLock across page allocation, cache flush, zeroing and GPU MMU map so
+	 * concurrent SBM_SUBMIT calls on this client do not stall behind memory allocation. */
+	IOLockUnlock(fLock);
 	uint64_t va = sbm_va_alloc(bytes);
 	if (va == 0) {
+		IOLockLock(fLock);
 		return kIOReturnNoSpace;
 	}
 
@@ -585,6 +576,7 @@ StarbiteMaliUserClient::createBO(sbm_create_bo *a)
 			IOFreeData(pa, (vm_size_t)pages * sizeof(uint64_t));
 		}
 		sbm_va_free(va, bytes);
+		IOLockLock(fLock);
 		return kIOReturnNoMemory;
 	}
 	/* Out of the CPU caches by physical address, then zeroed write-combined:
@@ -602,7 +594,35 @@ StarbiteMaliUserClient::createBO(sbm_create_bo *a)
 	if (!ok) {
 		mem->release();
 		sbm_va_free(va, bytes);
+		IOLockLock(fLock);
 		return kIOReturnVMError;
+	}
+	IOLockLock(fLock);
+	uint32_t handle = 0;
+	if (!isInactive()) {
+		for (uint32_t i = 0; i < fCount; i++) {
+			if (fBos[i].mem == NULL) {
+				handle = i + 1;
+				break;
+			}
+		}
+		if (handle == 0 && fCount < SBM_MAX_BOS) {
+			handle = ++fCount;
+		}
+	}
+	if (handle == 0) {
+		starlte_gpu_user_unmap(va, pages);
+		sbm_va_free(va, bytes);
+		IOByteCount length = mem->getLength();
+		for (IOByteCount offset = 0; offset < length; offset += PAGE_SIZE) {
+			IOByteCount len = 0;
+			addr64_t paddr = mem->getPhysicalSegment(offset, &len, kIOMemoryMapperNone);
+			if (paddr != 0) {
+				pmap_set_cache_attributes((ppnum_t)atop_64(paddr), 0);
+			}
+		}
+		mem->release();
+		return isInactive() ? kIOReturnNotOpen : kIOReturnNoResources;
 	}
 	fBos[handle - 1] = (sbm_bo){ .mem = mem, .map = NULL, .va = va, .pages = pages };
 	sbm_count_pages(&fBos[handle - 1], 1);
