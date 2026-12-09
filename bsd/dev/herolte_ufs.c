@@ -43,6 +43,7 @@
 #include <IOKit/IOPlatformExpert.h>        /* PE_halt_restart, kPE* (sweethalt=) */
 #include <libkern/libkern.h>
 #include <machine/atomic.h>
+#include "herolte_ufs_wfilter.h"
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
@@ -135,6 +136,7 @@ static struct {
 	uint32_t busy;                          /* a command is in flight */
 	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
 	uint64_t disk_blocks;                   /* the whole LUN (GPT backup header's LBA + 1), 0 if unknown */
+	const char *no_writes;                  /* why the partition may never be written (herolte_ufs_wfilter.h); NULL: it may */
 	uint32_t secsize;                       /* logical sector size for the BSD layer */
 	bool writable;                          /* boot-arg ufsrw=1 */
 	bool cache;                             /* boot-arg ufscache=1 */
@@ -357,9 +359,8 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
 static int
 ufs_write_blocks(uint64_t lba, uint32_t count)
 {
-	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
-	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
-	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
+	/* the decision is herolte_ufs_wf_allows()'s (herolte_ufs_wfilter.h, host-tested in tools/tests/herolte_ufs_wfilter) */
+	if (!herolte_ufs_wf_allows(su.writable, su.first_block, su.nblocks, lba, count, BOUNCE_SIZE / UFS_BLOCK)) {
 		printf("HEROLTE UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
 		return EPERM;
 	}
@@ -416,7 +417,7 @@ ufs_find_partition(const char *want)
 	memcpy(&entry_lba, b + 72, 8);
 	memcpy(&nent, b + 80, 4);
 	memcpy(&esz, b + 84, 4);
-	if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
+	if (!herolte_ufs_wf_gpt_ok(nent, esz, BOUNCE_SIZE)) {
 		printf("HEROLTE UFS: unsupported GPT entries %u x %u\n", nent, esz);
 		return ENXIO;
 	}
@@ -463,6 +464,30 @@ ufs_find_partition(const char *want)
 		if (off || len) {
 			printf("HEROLTE UFS: window: %u MiB in, %llu MiB long (first block 0x%llx)\n",
 			    off_mb, su.nblocks * UFS_BLOCK >> 20, su.first_block);
+		}
+		/*
+		 * Whether this window may ever be written (herolte_ufs_wfilter.h): not a protected partition by name, its end
+		 * not wrapping and inside the LUN, and none of its blocks a protected partition's in this GPT. A window that
+		 * fails stays read only, whatever ufsrw= says.
+		 */
+		su.no_writes = NULL;
+		if (herolte_ufs_wf_protected(want)) {
+			su.no_writes = "it is a partition this driver never writes";
+		} else if (!herolte_ufs_wf_window_ok(su.first_block, su.nblocks, su.disk_blocks)) {
+			su.no_writes = "its blocks run past the end of the LUN";
+		}
+		if (su.no_writes == NULL) {
+			int k = herolte_ufs_wf_shares_protected(b, nent, esz, i, su.first_block, su.nblocks);
+			if (k >= 0) {
+				char oname[37];
+				uint64_t ofirst, olast;
+				herolte_ufs_wf_entry_name(b + (size_t)k * esz, oname);
+				memcpy(&ofirst, b + (size_t)k * esz + 32, 8);
+				memcpy(&olast, b + (size_t)k * esz + 40, 8);
+				printf("HEROLTE UFS: \"%s\" and the protected \"%s\" (blocks 0x%llx..0x%llx) share blocks\n",
+				    want, oname, ofirst, olast);
+				su.no_writes = "its blocks overlap a protected partition";
+			}
 		}
 		return 0;
 	}
@@ -520,7 +545,7 @@ hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint6
 			memcpy(&entry_lba, b + 72, 8);
 			memcpy(&nent, b + 80, 4);
 			memcpy(&esz, b + 84, 4);
-			if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
+			if (!herolte_ufs_wf_gpt_ok(nent, esz, BOUNCE_SIZE)) {
 				error = ENXIO;
 			}
 		}
@@ -1889,6 +1914,10 @@ herolte_ufs_init(void)
 	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
 	/* Only now, with the partition bounds known, can writes be allowed. */
+	if (rw != 0 && su.no_writes != NULL) {
+		printf("HEROLTE UFS: ufsrw=1 refused for \"%s\": %s; read-only\n", want, su.no_writes);
+		rw = 0;
+	}
 	su.writable = (rw != 0);
 	su.ready = true;
 	printf("HEROLTE UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
@@ -1963,7 +1992,7 @@ herolte_ufs_probe(void)
 		memcpy(&nent, b + 80, 4);
 		memcpy(&esz, b + 84, 4);
 		printf("HEROLTE UFS: probe: GPT entries %u x %u at LBA %llu\n", nent, esz, entry_lba);
-		if (esz == 128 && nent && nent * esz <= BOUNCE_SIZE &&
+		if (herolte_ufs_wf_gpt_ok(nent, esz, BOUNCE_SIZE) &&
 		    !ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK)) {
 			for (uint32_t i = 0; i < nent; i++) {
 				const uint8_t *e = b + i * esz;
