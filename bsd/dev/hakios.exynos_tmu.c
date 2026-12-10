@@ -15,14 +15,17 @@
  *   - No battery temperature (no battery driver in this tree): kern.hakios.temp.battery_c is not published.
  *   - No kern.hakios.thermal_* (the POCO's names; hakios.thermal_provider.c is not in this tree).
  *   - Started from IOKitBSDInit (just before the CPU governor, hakios_exynos_cpufreq_gov_start), not by STARTUP().
- *   - The thermal governor (9 Dec 2026; thermgov=, log-only (2) by default with tmu= until a phone has run thermgov=1; docs/ios27/THERMAL.md in scion-kernel): every
+ *   - The thermal governor (9 Dec 2026; thermgov=, on (1) by default with tmu= since 10 Dec: phone 1 ran thermgov=1 on 9 Dec
+ *     (T1: the start burst 71.8 C against 78-80 C, an 8-minute load held at 73.7 C, flicks 0-3 % slower at level 1), and
+ *     the release was tuned on its readings (thermgov_hold=, thermgov_filter=; docs/ios27/THERMAL.md in scion-kernel): every
  *     reading, the hottest zone and the battery's temperature (starlte_charger.c's thermistor, with sweetchg=1 or 2; read
  *     only) step the state machine of bsd/sys/hakios.thermal_gov.h (scion-kernel's drivers/power/exynos/hakios.thermal_gov.h,
  *     tested on the host by tools/thermal-gov-test.sh): levels 1-5 from 70, 75, 80, 85 and 95 C (the battery from 40, 42,
  *     44, 46 C), each capping the M3s, then the A55s and the GPU, in the CPU governor (hakios_thermal_gov_caps(), read
  *     every window) and starlte_gpu_thermal(). One line in the log for each change of level ("thermgov: level ..."), and
  *     sysctl kern.hakios.thermgov.*. Without a usable SoC reading for 3 readings, or with this driver stopped for 5 s, the
- *     level is at least 3: never nothing. The 110 C stop below is unchanged. NOT run on a phone.
+ *     level is at least 3: never nothing. The 110 C stop below is unchanged. The tuned release (8 C, 10 readings, a
+ *     30-reading hold, the release average) has NOT run on a phone.
  *   - kern.hakios.thermal_max_mc (9 Dec 2026): the POCO's name for kern.hakios.temp.max_mc, the same value (the hottest
  *     zone, millidegrees; -273000 none read), for user space that reads the POCO's name (the Metal frontend's compile
  *     queue, scion-kernel PR 462).
@@ -277,8 +280,8 @@ hakios_exynos_tmu_zone_now_mc(unsigned zone)
  * thread call, one reading at a time; read by the CPU governor's thread through hakios_thermal_gov_caps() (the level and
  * the time of the last step, plain atomics: the caps follow from the level and the boot's configuration).
  */
-static uint32_t tg_mode = 2;                    /* thermgov=: 0 off, 1 on, 2 stepped and said, nothing capped (the default
-                                                 * until a phone has run thermgov=1) */
+static uint32_t tg_mode = 1;                    /* thermgov=: 0 off, 1 on (the default since 10 Dec), 2 stepped and said,
+                                                 * nothing capped */
 static uint32_t tg_park;                        /* thermgov_park=: at level 5, 0 none, 1 two M3s parked, 2 all four */
 static struct tgov_cfg tg_cfg = TGOV_CFG_DEFAULT;
 static struct tgov tg = TGOV_INIT;
@@ -432,6 +435,7 @@ tg_start(void)
 {
 	char list[48];
 	uint32_t value;
+	const char *batt_note;
 	struct tgov_cfg cfg = tg_cfg;
 
 	(void)PE_parse_boot_argn("thermgov", &tg_mode, sizeof(tg_mode));
@@ -453,6 +457,12 @@ tg_start(void)
 	if (PE_parse_boot_argn("thermgov_dwell", &value, sizeof(value))) {
 		cfg.dwell = value;
 	}
+	if (PE_parse_boot_argn("thermgov_hold", &value, sizeof(value))) {
+		cfg.hold = value;
+	}
+	if (PE_parse_boot_argn("thermgov_filter", &value, sizeof(value))) {
+		cfg.filter = value;
+	}
 	if (PE_parse_boot_argn("thermgov_failsafe", &value, sizeof(value))) {
 		cfg.failsafe = value;
 	}
@@ -460,7 +470,7 @@ tg_start(void)
 	tg_park = MIN(tg_park, 2u);
 	if (!tgov_cfg_ok(&cfg)) {
 		say("thermgov: the trips asked for do not hold together (ascending, SoC 50-105 C, battery 30-60 C, hysteresis 1-10 C, "
-		    "dwell 1-60, fail-safe 1-5): the defaults\n");
+		    "dwell 1-60, hold 0-600, filter 0-4, fail-safe 1-5): the defaults\n");
 	} else {
 		tg_cfg = cfg;
 	}
@@ -474,14 +484,22 @@ tg_start(void)
 	} else {
 		tg_trips_text(tg_k_batt_trips, sizeof(tg_k_batt_trips), tg_cfg.batt_dc, 10);
 	}
+	/* the battery: the charger driver reads its thermistor every second with sweetchg=1 or 2, from a little after this
+	 * line (phone 1, 9 Dec: "battery 34.4 C" on the first level line, 33 s after start), so say what the boot argument
+	 * allows, not whether a reading has come yet */
+	value = 0;
+	(void)PE_parse_boot_argn("sweetchg", &value, sizeof(value));
+	batt_note = value == 0 ? (tg_cfg.batt_dc[1] == 0 ? "" : " (NOT read in this boot: sweetchg=1 or 2 reads the battery)") :
+	    starlte_charger_battery_dc() == TGOV_NOT_READ_DC ? " (from the charger's first reading)" : "";
 	value = 0;
 	(void)PE_parse_boot_argn("cpufreq_gov", &value, sizeof(value));
-	say("thermgov: %s; levels 1-5 from %s C on the hottest zone, 1-4 from %s C on the battery%s; down a level %u readings "
-	    "under the trip less %d C; fail-safe level %u; parking at level 5: %s%s\n", tg_mode == 2 ?
-	    "said only, nothing capped (thermgov=2)" : "on", tg_k_trips, tg_k_batt_trips, starlte_charger_battery_dc() ==
-	    TGOV_NOT_READ_DC ? " (no battery reading yet: sweetchg=1 or 2 reads it)" : "", tg_cfg.dwell,
-	    tg_cfg.soc_hyst_mc / 1000, tg_cfg.failsafe, tg_park == 0 ? "off" : tg_park == 1 ? "two M3s" : "all four M3s (untested)",
-	    value == 0 ? "; WITHOUT cpufreq_gov=1 the CPU caps are not applied (the GPU's are)" : "");
+	say("thermgov: %s; levels 1-5 from %s C on the hottest zone, 1-4 from %s C on the battery%s; up on the reading over a "
+	    "trip; down a level after %u readings under the trip less %d C (the higher of the reading and its average, 1/%u), "
+	    "%u readings at the least at a level; fail-safe level %u; parking at level 5: %s%s\n", tg_mode == 2 ?
+	    "said only, nothing capped (thermgov=2)" : "on", tg_k_trips, tg_k_batt_trips, batt_note, tg_cfg.dwell,
+	    tg_cfg.soc_hyst_mc / 1000, 1u << tg_cfg.filter, tg_cfg.hold, tg_cfg.failsafe, tg_park == 0 ? "off" : tg_park == 1 ?
+	    "two M3s" : "all four M3s (untested)", value == 0 ? "; WITHOUT cpufreq_gov=1 the CPU caps are not applied (the "
+	    "GPU's are)" : "");
 	__atomic_store_n(&tg_at, mach_absolute_time(), __ATOMIC_RELEASE);
 	__atomic_store_n(&tg_on, true, __ATOMIC_RELEASE);
 }
