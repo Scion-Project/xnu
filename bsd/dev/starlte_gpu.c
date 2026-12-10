@@ -1973,9 +1973,18 @@ sgu_retire_locked(bool block)
 	absolutetime_to_nanoseconds(mach_absolute_time() - sgu_busy_t0, &ns);
 	bool ok = (jirq & (1u << js)) && !(jirq & (1u << (js + 16))) && !mirq && !(girq & 0x81);
 	if (!ok) {
+		/*
+		 * Where the slot stopped, read before the reset clears it: JS_HEAD (0x00/0x04) is the job the
+		 * slot is on, JS_TAIL (0x08/0x0c) the job it ran last; with the chain's first job they say
+		 * which job of the chain never finished (N9's hangs said only js_status=0x8, active).
+		 */
+		const uint32_t jsb = JS_BASE(js);
+		const uint64_t head = ((uint64_t)sg_rd(sg_gpu, jsb + 0x04) << 32) | sg_rd(sg_gpu, jsb + 0x00);
+		const uint64_t tail = ((uint64_t)sg_rd(sg_gpu, jsb + 0x0c) << 32) | sg_rd(sg_gpu, jsb + 0x08);
 		printf("STARLTE GPU USER: async chain %#llx req %#x FAILED after %llu us: irq=%#x mmu=%#x gpu=%#x "
-		    "js_status=%#x as_fault=%#x@%#x\n", sgu_busy_jc, sgu_busy_req, ns / 1000, jirq, mirq, girq,
-		    sg_rd(sg_gpu, JS_BASE(js) + 0x24), sg_rd(sg_gpu, ASN(1) + 0x1c), sg_rd(sg_gpu, ASN(1) + 0x20));
+		    "js_status=%#x as_fault=%#x@%#x js%u head=%#llx tail=%#llx\n", sgu_busy_jc, sgu_busy_req,
+		    ns / 1000, jirq, mirq, girq, sg_rd(sg_gpu, jsb + 0x24), sg_rd(sg_gpu, ASN(1) + 0x1c),
+		    sg_rd(sg_gpu, ASN(1) + 0x20), js, head, tail);
 	}
 	if (sgu_side && ok) {
 		/* (the chain beside it is still running: its bits and any fault of its stay for its own look) */
