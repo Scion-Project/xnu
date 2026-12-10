@@ -140,7 +140,11 @@ enum {
 	 * fence is a number and a wait on it ends when its own chain has: WAIT_IDLE ends only when every client's have.
 	 */
 	SBM_SUBMIT_SEQ = 0x107, SBM_WAIT_SEQ = 0x108,
-	SBM_IMPORT_DIRTY = 0x109,               /* version 1.4 */
+	/*
+	 * Version 1.4. Below 0xc0 so that the phones' starbite-drm (in libvulkan_panfrost) carries it as it is: drmIoctl
+	 * passes request number DRM_COMMAND_BASE + n through as selector n, and mali-metal asks that way.
+	 */
+	SBM_IMPORT_DIRTY = 0x30,
 };
 
 #define SBM_MAX_BOS     8192u
