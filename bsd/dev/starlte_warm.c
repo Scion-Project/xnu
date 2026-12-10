@@ -58,6 +58,7 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 #include <libkern/libkern.h>
+#include <libkern/crc.h>
 #include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
 
@@ -280,21 +281,6 @@ static uint64_t
 rd64(const uint8_t *p)
 {
 	return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32;
-}
-
-static uint32_t
-warm_crc32(const void *data, size_t len)
-{
-	const uint8_t *p = data;
-	uint32_t crc = 0xFFFFFFFFu;
-
-	for (size_t i = 0; i < len; i++) {
-		crc ^= p[i];
-		for (int bit = 0; bit < 8; bit++) {
-			crc = (crc >> 1) ^ (0xEDB88320u & -(crc & 1u));
-		}
-	}
-	return ~crc;
 }
 
 /* The Android boot image header of a partition: kernel and ramdisk sizes and offsets (page 2048, v0 as S-Boot takes). */
@@ -619,7 +605,7 @@ warm_write_record(struct warm_plan *w)
 	}
 	memcpy(r.image_sha256, w->sha, 32);
 	r.crc32 = 0;
-	r.crc32 = warm_crc32(&r, SCNR_SIZE);
+	r.crc32 = crc32(0, &r, SCNR_SIZE);
 	for (unsigned i = 0; i < SCNR_SIZE; i++) {
 		d[i] = ((const uint8_t *)&r)[i];
 	}

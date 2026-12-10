@@ -23,6 +23,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <libkern/libkern.h>
+#include <libkern/crc.h>
 #include <machine/atomic.h>
 #include <sys/hakios.xnu.h>
 
@@ -310,18 +311,6 @@ emmc_le64(const uint8_t *p)
 	return emmc_le32(p) | (uint64_t)emmc_le32(p + 4) << 32;
 }
 
-static uint32_t
-emmc_crc32(uint32_t crc, const uint8_t *data, size_t len)
-{
-	for (size_t i = 0; i < len; i++) {
-		crc ^= data[i];
-		for (unsigned bit = 0; bit < 8; bit++) {
-			crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1u));
-		}
-	}
-	return crc;
-}
-
 static int
 emmc_find_root_partition(void)
 {
@@ -351,7 +340,7 @@ emmc_find_root_partition(void)
 	}
 	uint32_t expected_header_crc = emmc_le32(hdr + 16);
 	memset(hdr + 16, 0, 4);
-	if ((emmc_crc32(~0u, hdr, header_size) ^ ~0u) != expected_header_crc) {
+	if (crc32(0, hdr, header_size) != expected_header_crc) {
 		printf("A5XELTE eMMC: GPT header CRC mismatch\n");
 		return EIO;
 	}
@@ -366,13 +355,13 @@ emmc_find_root_partition(void)
 		printf("A5XELTE eMMC: unsupported GPT layout\n");
 		return ENXIO;
 	}
-	uint32_t crc = ~0u;
+	uint32_t crc = 0;
 	for (uint32_t s = 0; s < nentries / 4; s++) {
 		error = emmc_read_sector((uint32_t)entry_lba + s, entry);
 		if (error) {
 			return error;
 		}
-		crc = emmc_crc32(crc, entry, 512);
+		crc = crc32(crc, entry, 512);
 		for (uint32_t j = 0; j < 4; j++) {
 			const uint8_t *p = entry + j * 128;
 			bool match = true;
@@ -409,7 +398,7 @@ emmc_find_root_partition(void)
 			}
 		}
 	}
-	if ((crc ^ ~0u) != emmc_le32(hdr + 88)) {
+	if (crc != emmc_le32(hdr + 88)) {
 		printf("A5XELTE eMMC: GPT entries CRC mismatch\n");
 		return EIO;
 	}

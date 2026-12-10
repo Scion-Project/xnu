@@ -24,6 +24,7 @@
 #include <sys/vnode_internal.h>
 #include <sys/mount_internal.h>
 #include <kern/kalloc.h>
+#include <libkern/crc.h>
 #include <pexpert/pexpert.h>
 
 void starlte_overlay_install(void);
@@ -40,27 +41,6 @@ struct so_entry {
 	uint32_t        mode, size, crc, offset;
 	uint8_t         zero[8];
 };
-
-static uint32_t so_crc_table[256];
-
-static uint32_t
-so_crc32(uint32_t crc, const uint8_t *p, size_t n)
-{
-	if (so_crc_table[1] == 0) {
-		for (uint32_t i = 0; i < 256; i++) {
-			uint32_t c = i;
-			for (int k = 0; k < 8; k++) {
-				c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
-			}
-			so_crc_table[i] = c;
-		}
-	}
-	crc = ~crc;
-	while (n--) {
-		crc = so_crc_table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
-	}
-	return ~crc;
-}
 
 /* Read len bytes (rounded up to 4 KiB) at byte offset off of the raw device. */
 static int
@@ -214,7 +194,7 @@ starlte_overlay_install(void)
 			}
 		}
 		err = e->size ? so_read(dev, ctx, data, e->size, SO_STORE_OFF + ov_off + e->offset) : 0;
-		uint32_t crc = err ? 0 : so_crc32(0, data, e->size);
+		uint32_t crc = err ? 0 : crc32(0, data, e->size);
 		if (err || crc != e->crc) {
 			printf("STARLTE OVERLAY: %s: read error %d or CRC %08x != %08x, skipped\n", path, err,
 			    crc, e->crc);

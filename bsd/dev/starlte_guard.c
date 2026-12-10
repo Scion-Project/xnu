@@ -29,6 +29,18 @@
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 #include <stdint.h>
 #include <stdbool.h>
+#if !defined(SCION_GUARD_HOST)
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <kern/startup.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <machine/atomic.h>
+#include <libkern/crc.h>
+#include <pexpert/pexpert.h>
+#include <sys/hakios.xnu.h>
+#endif
 
 #define SCION_GUARD_MAGIC       0x474E4353U    /* 'SCNG' */
 #define SCION_GUARD_VERSION     1U
@@ -41,6 +53,7 @@
 enum { SG_MAGIC, SG_VS, SG_STRIKES, SG_LAST, SG_FLAGS, SG_CRC, SG_RES0, SG_RES1, SG_WORDS };
 
 /* IEEE CRC32 (zlib's crc32) of the 32 bytes with the crc word taken as 0. */
+#if defined(SCION_GUARD_HOST)
 static uint32_t
 scion_guard_crc(const uint32_t w[SG_WORDS])
 {
@@ -56,6 +69,20 @@ scion_guard_crc(const uint32_t w[SG_WORDS])
 	}
 	return ~c;
 }
+#else
+static uint32_t
+scion_guard_crc(const uint32_t w[SG_WORDS])
+{
+	uint8_t buf[SG_WORDS * 4];
+	for (unsigned i = 0; i < SG_WORDS; i++) {
+		uint32_t v = (i == SG_CRC) ? 0 : w[i];
+		for (unsigned b = 0; b < 4; b++) {
+			buf[i * 4 + b] = (uint8_t)((v >> (8 * b)) & 0xffU);
+		}
+	}
+	return crc32(0, buf, sizeof(buf));
+}
+#endif
 
 static bool
 scion_guard_valid_words(const uint32_t w[SG_WORDS])
@@ -82,16 +109,6 @@ scion_guard_pa_ok(uint64_t pa)
 }
 
 #if !defined(SCION_GUARD_HOST)
-#include <sys/param.h>
-#include <sys/systm.h>
-#include <sys/proc.h>
-#include <kern/startup.h>
-#include <kern/clock.h>
-#include <kern/thread_call.h>
-#include <machine/atomic.h>
-#include <pexpert/pexpert.h>
-#include <sys/hakios.xnu.h>
-
 void scion_guard_exec(const char *comm, int pid);   /* bsd/kern/kern_exec.c set_proc_name */
 
 static uint64_t scion_guard_pa;
