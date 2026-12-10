@@ -1171,8 +1171,10 @@ sgu_as_enable(unsigned as, uint64_t table_pa)
 	}
 	sg_wr(sg_gpu, ASN(as) + 0x00, (uint32_t)transtab);
 	sg_wr(sg_gpu, ASN(as) + 0x04, (uint32_t)(transtab >> 32));
-	sg_wr(sg_gpu, ASN(as) + 0x08, 0x888d88);
-	sg_wr(sg_gpu, ASN(as) + 0x0c, 0);
+	/* slots 0-2 as always (every entry so far uses 0); 3 = 0x48 and 4 = 0x4d are Arm's kbase LPAE slots 0 and 2
+	 * (implementation-defined / inner write-alloc, no outer caching), for sgu_wc_attr */
+	sg_wr(sg_gpu, ASN(as) + 0x08, 0x48888d88);
+	sg_wr(sg_gpu, ASN(as) + 0x0c, 0x4d);
 	sg_wr(sg_gpu, ASN(as) + 0x30, 0);
 	sg_wr(sg_gpu, ASN(as) + 0x34, 0);
 	sg_wr(sg_gpu, ASN(as) + 0x18, 1);               /* UPDATE */
@@ -1280,11 +1282,35 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_stats, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
  * write-back cacheable alias, and the processors may hold lines of it (prefetches through the aperture) from
  * before the client's write-combined writes. Entries with 2 (outer shareable, what Panfrost writes) let the GPU's
  * reads be answered from such a stale line; Arm's own driver (Samsung's kbase for this phone) maps memory that is
- * not system-coherent with neither share bit. 0 (the default): non-shareable; 3: inner shareable (within the
- * GPU); 2: as before. Imported surfaces and host memory (cacheable everywhere, kept clean by their clients) keep
- * 2. Boot-arg sgu_wc_sh=, sysctl kern.hakios.sgu_wc_sh: buffers made after it.
+ * not system-coherent with neither share bit. 2 (the default, as before): outer shareable; 0: non-shareable;
+ * 3: inner shareable (within the GPU). Imported surfaces and host memory keep 2. Boot-arg sgu_wc_sh=, sysctl
+ * kern.hakios.sgu_wc_sh: buffers made after it. Phone 1, 10 December (G2sh, default 0): every chain of every client
+ * failed from boot (js_status 0x58/0x8, faults at address 0), so 0 with MEMATTR slot 0 (0x88, outer cacheable) is
+ * not usable; the default went back to 2.
+ *
+ * sgu_wc_attr: the MEMATTR slot of those entries (bits 4:2). 0 (default, as before): 0x88, implementation-defined
+ * and outer cacheable (what Panfrost programs); 3: 0x48, implementation-defined without outer caching, and 4: 0x4d,
+ * inner write-alloc without outer caching: the two Arm's kbase uses in LPAE mode for memory that is not
+ * system-coherent. Boot-arg sgu_wc_attr=, sysctl kern.hakios.sgu_wc_attr: buffers made after it.
  */
-static uint32_t sgu_wc_sh = 0;
+static uint32_t sgu_wc_sh = 2;
+static uint32_t sgu_wc_attr = 0;
+static int
+sgu_wc_attr_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)sgu_wc_attr, error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value != 0 && value != 3 && value != 4) {
+		return EINVAL;
+	}
+	sgu_wc_attr = (uint32_t)value;
+	printf("STARLTE GPU USER: kern.hakios.sgu_wc_attr=%d (buffers made from now on)\n", value);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_wc_attr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sgu_wc_attr_sysctl, "I", "MEMATTR slot of the GPU entries for write-combined buffers: 0 (0x88), 3 (0x48), 4 (0x4d)");
 static int
 sgu_wc_sh_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -1432,16 +1458,16 @@ sgu_unmap_locked(uint64_t va, unsigned n)
 /*
  * Map n 4 KiB pages at GPU VA va (4 KiB aligned, below 4 GiB) in AS1; all or nothing. gpu_writes false: the GPU may
  * only read them (pages its client may only read: a file's, a shared library's). An entry is the page's address and
- * 0xc1 (bit 0 an address entry, bit 6 the GPU may read, bit 7 it may write) with the share bits 9:8 (sgu_wc_sh for
- * buffers of ours, 2 for imports), or 0x41 without bit 7: a write through it is a fault, and the chain that made it fails.
+ * 0xc1 (bit 0 an address entry, bit 6 the GPU may read, bit 7 it may write) with the share bits 9:8 and MEMATTR slot
+ * bits 4:2 (sgu_wc_sh and sgu_wc_attr for buffers of ours, 2 and 0 for imports), or 0x41 without bit 7: a write through it is a fault, and the chain that made it fails.
  */
-static bool sgu_map(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes, uint32_t sh);
+static bool sgu_map(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes, uint32_t sh, uint32_t attr);
 
 /* Buffers of ours (createBO): write-combined pages, entries with sgu_wc_sh's share bits. */
 bool
 starlte_gpu_user_map(uint64_t va, const uint64_t *pages, unsigned n)
 {
-	return sgu_map(va, pages, n, true, sgu_wc_sh);
+	return sgu_map(va, pages, n, true, sgu_wc_sh, sgu_wc_attr);
 }
 
 /*
@@ -1509,13 +1535,13 @@ sgu_ro_fault(void)
 bool
 starlte_gpu_user_map_prot(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes)
 {
-	return sgu_map(va, pages, n, gpu_writes, 2);
+	return sgu_map(va, pages, n, gpu_writes, 2, 0);
 }
 
 static bool
-sgu_map(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes, uint32_t sh)
+sgu_map(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes, uint32_t sh, uint32_t attr)
 {
-	const uint64_t bits = (gpu_writes ? 0xc1ull : 0x41ull) | ((uint64_t)(sh & 3) << 8);
+	const uint64_t bits = (gpu_writes ? 0xc1ull : 0x41ull) | ((uint64_t)(sh & 3) << 8) | ((uint64_t)(attr & 7) << 2);
 	if (!sgu_ready || (va & 0xfff) || va + (uint64_t)n * 0x1000 > (1ull << 32)) {
 		return false;
 	}
@@ -2499,6 +2525,10 @@ sgu_q_enabled(void)
 			uint32_t wc_sh = 0;
 			if (PE_parse_boot_argn("sgu_wc_sh", &wc_sh, sizeof(wc_sh)) && (wc_sh == 0 || wc_sh == 2 || wc_sh == 3)) {
 				sgu_wc_sh = wc_sh;
+			}
+			uint32_t wc_attr = 0;
+			if (PE_parse_boot_argn("sgu_wc_attr", &wc_attr, sizeof(wc_attr)) && (wc_attr == 0 || wc_attr == 3 || wc_attr == 4)) {
+				sgu_wc_attr = wc_attr;
 			}
 			(void)PE_parse_boot_argn("sgu_va_soon_ms", &starlte_gpu_va_soon_ms, sizeof(starlte_gpu_va_soon_ms));
 			uint32_t flushred = 0;
