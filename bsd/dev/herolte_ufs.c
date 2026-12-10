@@ -959,9 +959,6 @@ static const struct cdevsw herolte_ufs_cdevsw = {
  * tools/herolte-log-pull.py. Needs ufsrw=1; boot-arg herolog=0 disables it.
  */
 extern void a5xelte_log_snapshot(const char **ring, uint32_t *size, uint64_t *total);
-extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
-extern void thread_deallocate(thread_t);
-extern int hz;
 extern void sweet_sample_start(void);
 
 struct herolte_log_header {

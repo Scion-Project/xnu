@@ -7,6 +7,10 @@
  */
 #include <arm64/sweet_early.h>
 
+#if defined(SWEET) && !defined(FRANKEL)
+extern unsigned char iso_font[256 * 16];
+#endif
+
 #if defined(SWEET) && defined(A5XELTE)
 #include <stdint.h>
 #include <kern/misc_protos.h>
@@ -18,7 +22,6 @@
 #define A5_ROW_HEIGHT (16u * A5_SCALE)
 #define A5_COL_WIDTH (8u * A5_SCALE)
 #define A5_COLS (A5XELTE_FB_WIDTH / A5_COL_WIDTH)
-extern unsigned char iso_font[256 * 16];
 /*
  * Quiet boot: like the sweet-fbcon console (pe_serial.c), the bootstrap
  * console draws nothing on the framebuffer unless boot-arg -v is given, so the
@@ -147,8 +150,6 @@ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)0x9c000000;
 #define EARLY_CELL_H (16u * EARLY_SCALE)
 #define EARLY_ROWS ((EARLY_HEIGHT - 32u) / EARLY_CELL_H)
 #define EARLY_COLS (EARLY_WIDTH / EARLY_CELL_W)
-
-extern unsigned char iso_font[256 * 16];
 
 /* Initialized data must remain writable until disable, including panics. */
 static unsigned int early_row, early_col;

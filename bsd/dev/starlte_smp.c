@@ -36,7 +36,7 @@ starlte_brand_banner(bool full)
 		return;
 	}
 	printf("==========================================================================\n");
-	printf("  PROJECT STARBITE - iOS 16 on a Galaxy S9 (starlte, with a bite out of it)\n");
+	printf("  PROJECT STARBITE - iOS 27 on a Galaxy S9 (starlte, with a bite out of it)\n");
 	printf("  Multi-boot for the Galaxy S9: iOS, macOS, Windows, Android, Linux.\n");
 	printf("  Bootloader, drivers and OS ports by the Starbite project.\n");
 	printf("  github.com/ (Project Starbite)\n");

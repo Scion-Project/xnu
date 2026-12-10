@@ -121,8 +121,7 @@ void hakios_adsp_stop(void);
 void hakios_adsp_stop(void) {}
 void hakios_max77705_usb_close(void);
 void hakios_max77705_usb_close(void) {}
-int hakios_panel_brightness(int level);
-/* the real one is bsd/dev/hakios.s6e3ha8.c now */
+/* the real hakios_panel_brightness() is bsd/dev/hakios.s6e3ha8.c now */
 /* hakios_exynos_cpufreq_touch(): the CPU governor's, bsd/dev/hakios.exynos_cpufreq.c (a no-op without cpufreq_gov=1) */
 /* hakios_fb_scanned(): iokit/Kernel/arm/SweetFramebuffer.cpp (the panel's memory, for the console's "shot") */
 bool hakios_acpm_init(int (*say)(const char *, ...));

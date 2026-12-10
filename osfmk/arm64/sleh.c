@@ -78,6 +78,9 @@
 #include <sys/reason.h>
 #include <kperf/kperf.h>
 
+extern int proc_selfpid(void);
+extern void proc_selfname(char *buf, int size);
+
 #include <kern/policy_internal.h>
 #if CONFIG_TELEMETRY
 #include <kern/telemetry.h>
@@ -650,8 +653,6 @@ arm64_platform_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far, pl
 	 * and takes an ordinary instruction abort, which the CRASH logger reports.
 	 */
 	if (PSR64_IS_USER(get_saved_state_cpsr(state))) {
-		extern int proc_selfpid(void);
-		extern void proc_selfname(char *buf, int size);
 		uint32_t n = sweet_platform_error_head;
 		if (n - sweet_platform_error_tail < SWEET_PLATFORM_ERRORS) {
 			char name[32] = "";
@@ -1362,8 +1363,6 @@ handle_uncategorized(arm_saved_state_t *state)
 					uint64_t now = mach_absolute_time(), gap;
 					nanoseconds_to_absolutetime(10ULL * NSEC_PER_SEC, &gap);
 					if (pin_lines < 64 || now - pin_line_last >= gap) {
-						extern void proc_selfname(char *, int);
-						extern int proc_selfpid(void);
 						char comm[17];
 						thread_t pth = current_thread();
 						pin_lines++;
