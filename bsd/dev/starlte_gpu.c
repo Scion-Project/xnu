@@ -1272,6 +1272,35 @@ sgu_dsball_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_stats, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     sgu_stats_sysctl, "I", "AS1 flush failures; writing anything prints the GPU fault hunt's counters");
+/*
+ * Shareability of the GPU's entries for buffers of ours (createBO: write-combined pages), bits 9:8 of the entry.
+ * GPU fault hunt 2 (10 December): xnu without the PPL keeps the physical aperture as cacheable block mappings, and
+ * pmap_set_cache_attributes() changes a page's other mappings but not the aperture's (that needs
+ * __ARM_PTE_PHYSMAP__, which only XNU_MONITOR builds define). So every write-combined page of ours also has a
+ * write-back cacheable alias, and the processors may hold lines of it (prefetches through the aperture) from
+ * before the client's write-combined writes. Entries with 2 (outer shareable, what Panfrost writes) let the GPU's
+ * reads be answered from such a stale line; Arm's own driver (Samsung's kbase for this phone) maps memory that is
+ * not system-coherent with neither share bit. 0 (the default): non-shareable; 3: inner shareable (within the
+ * GPU); 2: as before. Imported surfaces and host memory (cacheable everywhere, kept clean by their clients) keep
+ * 2. Boot-arg sgu_wc_sh=, sysctl kern.hakios.sgu_wc_sh: buffers made after it.
+ */
+static uint32_t sgu_wc_sh = 0;
+static int
+sgu_wc_sh_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)sgu_wc_sh, error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < 0 || value > 3 || value == 1) {
+		return EINVAL;
+	}
+	sgu_wc_sh = (uint32_t)value;
+	printf("STARLTE GPU USER: kern.hakios.sgu_wc_sh=%d (buffers made from now on)\n", value);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_wc_sh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sgu_wc_sh_sysctl, "I", "share bits of the GPU entries for write-combined buffers: 0 none, 3 inner, 2 outer");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_dsball, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     sgu_dsball_sysctl, "I", "every processor executes DSB SY before each app chain starts (sgu_dsball=)");
 
@@ -1403,13 +1432,16 @@ sgu_unmap_locked(uint64_t va, unsigned n)
 /*
  * Map n 4 KiB pages at GPU VA va (4 KiB aligned, below 4 GiB) in AS1; all or nothing. gpu_writes false: the GPU may
  * only read them (pages its client may only read: a file's, a shared library's). An entry is the page's address and
- * 0x2c1 (bit 0 an address entry, bit 6 the GPU may read, bit 7 it may write, bits 9:8 shareable), or 0x241 without bit
- * 7: a write through it is a fault, and the chain that made it fails.
+ * 0xc1 (bit 0 an address entry, bit 6 the GPU may read, bit 7 it may write) with the share bits 9:8 (sgu_wc_sh for
+ * buffers of ours, 2 for imports), or 0x41 without bit 7: a write through it is a fault, and the chain that made it fails.
  */
+static bool sgu_map(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes, uint32_t sh);
+
+/* Buffers of ours (createBO): write-combined pages, entries with sgu_wc_sh's share bits. */
 bool
 starlte_gpu_user_map(uint64_t va, const uint64_t *pages, unsigned n)
 {
-	return starlte_gpu_user_map_prot(va, pages, n, true);
+	return sgu_map(va, pages, n, true, sgu_wc_sh);
 }
 
 /*
@@ -1473,9 +1505,17 @@ sgu_ro_fault(void)
 	}
 }
 
+/* Imported surfaces and host memory: outer shareable, as before. */
 bool
 starlte_gpu_user_map_prot(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes)
 {
+	return sgu_map(va, pages, n, gpu_writes, 2);
+}
+
+static bool
+sgu_map(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes, uint32_t sh)
+{
+	const uint64_t bits = (gpu_writes ? 0xc1ull : 0x41ull) | ((uint64_t)(sh & 3) << 8);
 	if (!sgu_ready || (va & 0xfff) || va + (uint64_t)n * 0x1000 > (1ull << 32)) {
 		return false;
 	}
@@ -1508,7 +1548,7 @@ starlte_gpu_user_map_prot(uint64_t va, const uint64_t *pages, unsigned n, bool g
 		if (l3[(v >> 12) & 0x1ff] == 0) {
 			sgu_l3_count[sgu_l3_index(l2[l2i])]++;
 		}
-		l3[(v >> 12) & 0x1ff] = (pages[i] & ~0xfffull) | (gpu_writes ? 0x2c1 : 0x241);
+		l3[(v >> 12) & 0x1ff] = (pages[i] & ~0xfffull) | bits;
 	}
 	bool ok = i == n;
 	if (!ok) {
@@ -2456,6 +2496,10 @@ sgu_q_enabled(void)
 			}
 			(void)PE_parse_boot_argn("sgu_flushmem", &sgu_flushmem, sizeof(sgu_flushmem));
 			(void)PE_parse_boot_argn("sgu_dsball", &sgu_dsball, sizeof(sgu_dsball));
+			uint32_t wc_sh = 0;
+			if (PE_parse_boot_argn("sgu_wc_sh", &wc_sh, sizeof(wc_sh)) && (wc_sh == 0 || wc_sh == 2 || wc_sh == 3)) {
+				sgu_wc_sh = wc_sh;
+			}
 			(void)PE_parse_boot_argn("sgu_va_soon_ms", &starlte_gpu_va_soon_ms, sizeof(starlte_gpu_va_soon_ms));
 			uint32_t flushred = 0;
 			if (PE_parse_boot_argn("sgu_flushred", &flushred, sizeof(flushred))) {
