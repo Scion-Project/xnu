@@ -57,12 +57,9 @@
 #include <pexpert/device_tree.h>
 #include <libkern/libkern.h>
 #include <libkern/crc.h>
+#include <sys/hakios.exynos_acpm.h>
+#include <sys/hakios.xnu.h>
 
-/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern bool starlte_pmic_read(uint32_t type, uint32_t reg, uint8_t *val);
-extern bool starlte_pmic_write(uint32_t type, uint32_t reg, uint8_t val);
-extern void IOSleep(unsigned milliseconds);
 extern void IODelay(unsigned microseconds);
 extern void sweet_sample_start(void);
 

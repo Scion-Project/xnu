@@ -94,15 +94,14 @@
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/hakios.charger.h>
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.exynos_tmu.h>
 #include <sys/hakios.thermal_gov.h>
 #include <sys/hakios.log.h>
+#include <sys/hakios.xnu.h>
 
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void starlte_gpu_thermal(int32_t g3d_mc, unsigned at_least);    /* bsd/dev/starlte_gpu.c: the GPU's clock down when hot */
-extern int32_t starlte_charger_battery_dc(void);        /* bsd/dev/starlte_charger.c: the battery, 0.1 C; -2730 not known */
-extern void loader_return(void);                        /* bsd/dev/starlte_usbcon.c: the drivers quiesced, a reset into recovery */
 
 SYSCTL_DECL(_kern_hakios);
 

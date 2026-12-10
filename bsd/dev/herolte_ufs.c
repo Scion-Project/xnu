@@ -43,16 +43,10 @@
 #include <IOKit/IOPlatformExpert.h>        /* PE_halt_restart, kPE* (sweethalt=) */
 #include <libkern/libkern.h>
 #include <machine/atomic.h>
+#include <sys/msgbuf.h>
+#include <sys/hakios.input.h>
+#include <sys/hakios.xnu.h>
 #include "herolte_ufs_wfilter.h"
-
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-/* osfmk/arm/cpu_data.h, not exported to the BSD layer */
-extern int get_preemption_level(void);
-extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
-extern void thread_deallocate(thread_t);
-extern int hz;
 
 #define REG_CAP         0x00
 #define REG_IS          0x20
@@ -1291,7 +1285,6 @@ starlte_reset_normal(void)
 	}
 }
 
-extern unsigned panic_active(void);
 extern void starlte_warm_from_restart(void);   /* bsd/dev/starlte_warm.c */
 
 static int
@@ -1421,7 +1414,6 @@ starlte_reboot_timer_thread(__unused void *arg, __unused wait_result_t wr)
 	    secs, herolte_log_started ? "did not reset in 60 s" : "never started");
 	{
 		/* sdlog=1: the whole kernel log ring to the card's test range too (starlte_sd.c) */
-		extern struct msgbuf *msgbufp;
 		extern int starlte_sd_dump_log(const void *, uint32_t, uint32_t);
 		int lr = starlte_sd_dump_log(msgbufp->msg_bufc, (uint32_t)msgbufp->msg_size, (uint32_t)msgbufp->msg_bufx);
 		printf("HEROLTE LOG: kernel log to card: %d\n", lr);
@@ -1653,7 +1645,6 @@ starlte_reboot_recovery(void)
 		starlte_pmu_va = (volatile uint32_t *)ml_io_map(STARLTE_PMU_PA, PAGE_SIZE);   /* last try */
 	}
 	/* the front camera's sensor, lens and supplies off again, if a stream had them on (nothing without cam_s9=) */
-	extern void hakios_exynos_camera_quiesce(void);
 	hakios_exynos_camera_quiesce();
 	/* the modem back in reset, if cp=3 or 4 started it (nothing without cp=) */
 	extern void hakios_shannon_quiesce(void);

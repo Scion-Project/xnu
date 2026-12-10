@@ -11,6 +11,10 @@
 #include <mach/mach_types.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
+#include <sys/hakios.cs47l93.h>
+#include <sys/hakios.exynos_abox.h>
+#include <sys/hakios.exynos_acpm.h>
+#include <sys/hakios.max98512.h>
 
 extern void a5xelte_log_snapshot(const char **ring, uint32_t *size, uint64_t *total);
 
@@ -89,9 +93,6 @@ loader_log_line(const char *line)
 
 void loader_return(void);
 extern void starlte_return_to_recovery(void);
-extern void hakios_max98512_quiesce(void);      /* bsd/dev/hakios.max98512.c: nothing unless max98512=3 left them on */
-extern void hakios_cs47l93_quiesce(void);       /* bsd/dev/hakios.cs47l93.c: holds the codec in reset on return */
-extern void hakios_exynos_abox_quiesce(void);   /* bsd/dev/hakios.exynos_abox.c: nothing unless abox=7/8 runs RDMA0 */
 void
 loader_return(void)
 {
@@ -132,8 +133,6 @@ bool hakios_acpm_init(__unused int (*say)(const char *, ...)) { return false; }
  * cs47l93=N) powers its LDO34 through them, and the sensor hub's driver (bsd/dev/hakios.ssp.c) its supply.
  * hakios_acpm_init() stays false above, so callers that ask it first (hakios.exynos_usb.c's LDO9-14) behave as before.
  */
-extern bool starlte_pmic_read(uint32_t type, uint32_t reg, uint8_t *val);
-extern bool starlte_pmic_write(uint32_t type, uint32_t reg, uint8_t val);
 int hakios_acpm_pmic_read(uint32_t type, uint32_t reg, uint8_t *value);
 int
 hakios_acpm_pmic_read(uint32_t type, uint32_t reg, uint8_t *value)

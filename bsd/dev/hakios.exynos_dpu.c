@@ -84,8 +84,6 @@
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
-extern void IOSleep(unsigned milliseconds);
-extern boolean_t pmap_valid_page(ppnum_t pn);
 
 /* (Starbite) the carve-out is outside the VM's RAM: true if no page of it is managed (the extra RAM ends below it) */
 static int carve_out_free = -1;

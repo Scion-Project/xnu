@@ -56,4 +56,11 @@ void hakios_exynos_cpufreq_frame(void);
  */
 int hakios_acpm_stop(void);
 
+/* bsd/dev/starlte_touch.c: S9 ACPM/PMIC channel-2 and DVFS helpers */
+bool starlte_pmic_read(uint32_t type, uint32_t reg, uint8_t *val);
+bool starlte_pmic_write(uint32_t type, uint32_t reg, uint8_t val);
+bool starlte_acpm_dvfs_ready(void);
+bool starlte_acpm_dvfs_send(uint32_t cmd[4]);
+bool starlte_acpm_sram_read(uint32_t off, uint32_t *value);
+
 #endif /* _SYS_HAKIOS_EXYNOS_ACPM_H_ */

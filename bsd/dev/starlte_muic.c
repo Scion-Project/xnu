@@ -14,6 +14,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
+#include <sys/hakios.charger.h>
 #include <sys/hakios.exynos_hsi2c.h>
 #include <sys/hakios.xnu.h>
 #include <kern/locks.h>
@@ -38,7 +39,6 @@ static struct hakios_hsi2c bus = {
 	.pins_pa = 0, .ipclk_mhz = 400, .bus_hz = 400000,
 };
 static thread_call_t muic_call;
-extern bool starlte_chg_afc_owns_switch(uint8_t bc);  /* bsd/dev/starlte_charger.c */
 static int muic_ticks;
 static bool muic_up;
 

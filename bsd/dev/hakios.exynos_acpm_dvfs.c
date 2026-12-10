@@ -22,11 +22,6 @@
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.exynos9810_soc.h>
 
-/* bsd/dev/starlte_touch.c: the tree's one ACPM client */
-extern bool starlte_acpm_dvfs_ready(void);
-extern bool starlte_acpm_dvfs_send(uint32_t cmd[4]);
-extern bool starlte_acpm_sram_read(uint32_t off, uint32_t *value);
-
 #define SRAM_SIZE       EXYNOS_ACPM_SRAM_SIZE
 #define SRAM_FIRST      EXYNOS_ACPM_SRAM_FIRST          /* below: pages that fault; never read */
 #define INITDATA        EXYNOS_ACPM_INITDATA

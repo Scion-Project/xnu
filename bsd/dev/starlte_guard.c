@@ -90,8 +90,8 @@ scion_guard_pa_ok(uint64_t pa)
 #include <kern/thread_call.h>
 #include <machine/atomic.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.xnu.h>
 
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 void scion_guard_exec(const char *comm, int pid);   /* bsd/kern/kern_exec.c set_proc_name */
 
 static uint64_t scion_guard_pa;

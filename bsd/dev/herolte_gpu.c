@@ -20,8 +20,8 @@
 #include <mach/mach_time.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.xnu.h>
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 void herolte_gpu_probe(void);
 /* GPU present, for iokit/Kernel/arm/SweetFramebuffer.cpp. */
 int herolte_gpu_present_slot(uint32_t id, uint64_t first_pa);

@@ -15,9 +15,7 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <stdbool.h>
-
-extern bool starlte_pmic_read(uint32_t type, uint32_t reg, uint8_t *val);
-#define HAKIOS_ACPM_PMIC_RTC 2
+#include <sys/hakios.exynos_acpm.h>
 
 #define RTC_CTRL        0x00
 #define RTC_UPDATE      0x02

@@ -19,6 +19,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.input.h>
 
 /* the kernel log ring the S9 keeps for its UFS/SD log (osfmk/console/serial_console.c, starlte_usbcon.c) */
 void sweet_log_append(const char *c, int size);
@@ -43,8 +44,6 @@ void hakios_exynos_cpufreq_touch(void) { }
  * read only on this board, ufs_native=4 ufs_native_soc=lga, or lga-qemu in QEMU) brought up here, and the partition
  * ufs_root=NAME (default "userdata") is the root. hakios_ufs_read_partition() is that driver's.
  */
-extern void hakios_ufs_init(void);
-extern int hakios_ufs_dev_by_name(const char *name, dev_t *dev);
 int sweet_ufs_rootdev(dev_t *dev);
 int
 sweet_ufs_rootdev(dev_t *dev)

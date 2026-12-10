@@ -18,18 +18,7 @@ extern "C" int herolte_fg_init(void);
 extern "C" int herolte_fg_read(unsigned *percent, unsigned *mv, int *ma,
     unsigned *rem_mah, unsigned *full_mah);
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
-/* bsd/dev/starlte_muic.c: the MAX77705's fuel gauge, read-only (boot-arg sweetfg=1) */
-extern "C" int starlte_fg_read(unsigned *percent, unsigned *mv, int *ma, unsigned *rem_mah, unsigned *full_mah, bool *vbus);
-/* bsd/dev/starlte_charger.c (sweetchg=1 or 2): the charger's own state, its type and the battery's thermistor */
-struct starlte_chg_report {
-	bool valid;
-	int type;                       /* 0 none, 1 SDP, 2 CDP, 3 DCP, 4 AFC 9 V, 5 unknown */
-	bool external, charging, full;
-	int32_t temp_centi;
-	uint32_t input_ma, vbus_mv;
-	const char *type_name;
-};
-extern "C" int starlte_chg_report(struct starlte_chg_report *r);
+#include <sys/hakios.charger.h>
 #define BATTERY_DESIGN_MAH 3000u        /* SM-G960F EB-BG960ABE */
 #else
 #define BATTERY_DESIGN_MAH 3000u        /* SM-G930F EB-BG930ABE */

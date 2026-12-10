@@ -182,6 +182,7 @@
 #include <sys/hakios.scion_gov.h>
 #include "hakios.exynos_cpufreq_ceiling.h"
 #include <sys/hakios.thermal_gov.h>
+#include <sys/hakios.xnu.h>
 
 /*
  * (Starbite) osfmk/arm64/sweet_m3off.c: M3s taken offline (XNU's processor offline, Samsung's PMU writes, PSCI CPU_OFF) and
@@ -204,17 +205,11 @@ static uint32_t m3off_returning_gen, m3off_seen_gen;    /* the governor's acknow
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 
-extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
-extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
-/* bsd/dev/starlte_touch.c, through hakios.exynos_acpm_dvfs.c: the ACPM client is there */
-extern bool starlte_acpm_dvfs_ready(void);
-extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+/* bsd/dev/starlte_touch.c, through hakios.exynos_acpm_dvfs.c: the ACPM client is there (starlte_acpm_dvfs_ready in hakios.exynos_acpm.h) */
 extern void *cpu_to_processor(int cpu);
 extern void *thread_bind(void *processor);
 extern int thread_block(void *continuation);
 /* (kern/sched_prim.h, not included: its thread_block and thread_bind are declared above as this file has used them) */
-extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
-extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
 
 #define LEVELS_MOST     32
 #define TARGET_LOAD     60      /* percent: the busiest core's share wanted at the new rate (gov_target=) */
@@ -540,9 +535,7 @@ temp_fresh(const struct cluster *c)
 
 
 /* (Starbite) the over-current guard's ties to this tree: the PMIC through starlte_touch.c's ACPM client, SPIs through pe_fiq.c */
-extern bool starlte_pmic_read(uint32_t type, uint32_t reg, uint8_t *val);
 extern kern_return_t starlte_gic_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 #define OCPG_PMIC_READ(reg, v)  (starlte_pmic_read(1, (reg), (v)) ? 0 : EIO)
 #define OCPG_SPI_ATTACH         starlte_gic_spi_attach
 #define OCPG_CPU_CLUSTER(cpu)   cpu_affinity(cpu)

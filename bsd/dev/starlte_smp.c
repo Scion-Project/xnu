@@ -22,8 +22,8 @@
 #include <vm/vm_kern_xnu.h>     /* 11417: kmem_alloc_contig, KMA_* */
 #include <vm/pmap.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.xnu.h>
 
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 void starlte_smp_probe(void);
 void starlte_brand_banner(bool full);
 
@@ -103,7 +103,6 @@ extern processor_t thread_bind(processor_t processor);   /* (sched_prim.h: MACH_
 static void st_top_a64e(uint64_t window_ns);
 extern unsigned int vm_page_free_count, vm_page_wire_count, vm_page_active_count, vm_page_inactive_count;
 extern uint32_t c_segment_pages_compressed, c_segment_pages_compressed_nearing_limit;
-extern uint64_t get_task_phys_footprint(task_t);
 static void st_top_mem(void);
 
 /*
@@ -142,7 +141,6 @@ st_top_one(proc_t p, __unused void *arg)
 /* SWEET PROF helper (sweetspeed&16384): name the file mapping a user pc outside the shared region (once per mapping) */
 #include <sys/bsdtask_info.h>
 #include <sys/vnode.h>
-extern int fill_procregioninfo(task_t, uint64_t, struct proc_regioninfo_internal *, uintptr_t *, uint32_t *);
 static struct { int pid; uint64_t start, end; } st_prof_maps[256];
 static unsigned st_prof_nmaps;
 static void
@@ -440,7 +438,6 @@ st_cpu_survey(__unused void *arg, __unused wait_result_t wr)
 	 */
 	extern uint32_t sweet_speed_flags(void);
 	if ((sweet_speed_flags() & 65536) != 0 && ml_get_max_cpu_number() >= 7) {
-		extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
 		sched_perfcontrol_update_recommended_cores(0xF1);
 		printf("STARLTE CPU: recommended cores 0xf1 (cpu0 + the M3s; sweetspeed&65536)\n");
 	}

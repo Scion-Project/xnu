@@ -43,6 +43,11 @@
 #include <kern/processor.h>
 #include <kern/kalloc.h>
 #include <machine/machine_routines.h>
+#include <sys/hakios.cs47l93.h>
+#include <sys/hakios.exynos_abox.h>
+#include <sys/hakios.input.h>
+#include <sys/hakios.max98512.h>
+#include <sys/hakios.xnu.h>
 #include <machine/atomic.h>
 #include <arm/caches_internal.h>
 #include <arm64/proc_reg.h>
@@ -125,29 +130,17 @@ _Static_assert(sizeof(struct scion_reentry) == SCNR_SIZE, "scion_reentry size");
 #define WDT_SECONDS       60U
 #define WDT_COUNT         ((uint32_t)(WDT_SECONDS * 793457ULL / 1000))   /* 26 MHz / 256 / 128 */
 
-extern int hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes);
 extern int starlte_ufs_hold_for_handoff(void);           /* herolte_ufs.c: its lock taken for good, the cache synced */
 extern void herolte_log_flush_now(void);
 extern void starlte_pmsg_note(const char *hdr);   /* herolte_ufs.c: a header + the console's tail into the pmsg ring */
 extern void a5xelte_gic_quiesce(void);                   /* pexpert/arm/pe_fiq.c */
-extern void hakios_max98512_quiesce(void);
-extern void hakios_cs47l93_quiesce(void);
-extern void hakios_exynos_abox_quiesce(void);
-extern void hakios_exynos_camera_quiesce(void);
 extern void hakios_shannon_quiesce(void);
-extern void hakios_exynos_pcie_quiesce(void);
 extern void hakios_usb_gadget_quiesce(void);
 extern void starlte_gpu_quiesce(char *out, size_t outlen);   /* bsd/dev/starlte_gpu.c: silent, says what it did */
 extern void starlte_pmsg_append(const char *s);   /* herolte_ufs.c: one line appended to the pmsg ring */
-extern void console_suspend(void);                /* osfmk/console/serial_console.c */
 extern unsigned int processor_avail_count;
-extern int get_preemption_level(void);
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern processor_t thread_bind(processor_t processor);
 extern processor_t cpu_to_processor(int cpu);
-extern int cpu_number(void);
-extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 
 static uint32_t warm_mode, warm_smp, warm_count;
 static volatile uint32_t warm_busy;

@@ -24,11 +24,7 @@
 #include <pexpert/device_tree.h>
 #include <libkern/libkern.h>
 #include <machine/atomic.h>
-
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
-extern void thread_deallocate(thread_t);
-extern int hz;
+#include <sys/hakios.xnu.h>
 
 #define A5_LOG_SIZE   (4u << 20)
 #define A5_LOG_SECTORS (1u + A5_LOG_SIZE / 512u)

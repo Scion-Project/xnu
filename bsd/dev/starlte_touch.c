@@ -32,15 +32,11 @@ extern unsigned long long sweet_fb_frames_shown;       /* iokit/Kernel/arm/Sweet
 #include <kern/locks.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.exynos_acpm.h>
+#include <sys/hakios.xnu.h>
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
-/* the CPU governor's touch boost (bsd/dev/hakios.exynos_cpufreq.c): nothing unless cpufreq_gov=1 started it */
-extern void hakios_exynos_cpufreq_touch(void);
-extern void hakios_exynos_cpufreq_fingers(uint32_t down);
 void starlte_touch_probe(void);
-extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
-    thread_t *new_thread);
 
 /*
  * Scion's touch findings (HakiOS hakios.s6sy761.c, xnu-8796), behind boot-args here (default: as before):

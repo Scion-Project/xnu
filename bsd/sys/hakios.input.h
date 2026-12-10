@@ -65,6 +65,7 @@ int hakios_panel_brightness(int level);        /* 0-255; 0 where a panel driver 
 void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
 void hakios_ufs_report(const char *when); /* where reading the storage has spent its time so far */
 bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
+int hakios_ufs_dev_by_name(const char *name, dev_t *dev);
 int hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes); /* for drivers */
 /* a file of one of the phone's ext4 partitions, read only, kept for the run (drivers/storage/hakios.ext4.c): 0 or an errno */
 int hakios_partition_file(const char *partition, const char *mount, const char *path, uint64_t max, const uint8_t **data,

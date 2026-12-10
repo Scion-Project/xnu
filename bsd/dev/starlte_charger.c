@@ -36,6 +36,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/hakios.charger.h>
 #include <sys/hakios.exynos_hsi2c.h>
 #include <sys/hakios.xnu.h>
 #include "hakios.max77705_charge.h"
@@ -47,10 +48,6 @@
 #define OPCODE_WRITE_END 0x41
 #define OPCODE_READ     0x51
 #define COM_OPEN        0x00
-
-/* bsd/dev/starlte_muic.c: the bus, brought up and locked (NULL if it could not be), and let go */
-extern struct hakios_hsi2c *starlte_muic_bus_take(void);
-extern void starlte_muic_bus_give(void);
 
 /* ---- the thermistors: CMGP's ADC (0x14230000), channel 4 the battery's, 3 the charger's (Samsung's adc-temp and
  * adc-chg-temp); five conversions, the highest and lowest dropped; the phone's table (battery,temp_table_adc/_data,
@@ -198,17 +195,7 @@ starlte_charger_battery_dc(void)
 	return (int32_t)__atomic_load_n(&k_temp_dc, __ATOMIC_RELAXED);
 }
 
-/* for SweetBattery.cpp (sweetchg >= 1) */
-struct starlte_chg_report {
-	bool valid;
-	int type;                       /* enum chg_type */
-	bool external, charging, full;
-	int32_t temp_centi;             /* the battery, hundredths of a degree (iOS's unit) */
-	uint32_t input_ma, vbus_mv;
-	const char *type_name;
-};
-int starlte_chg_report(struct starlte_chg_report *r);
-
+/* for SweetBattery.cpp (sweetchg >= 1): struct starlte_chg_report in sys/hakios.charger.h */
 static struct starlte_chg_report report;
 
 int
