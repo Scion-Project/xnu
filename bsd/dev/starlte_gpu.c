@@ -1284,7 +1284,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_stats, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
  * reads be answered from such a stale line; Arm's own driver (Samsung's kbase for this phone) maps memory that is
  * not system-coherent with neither share bit. 2 (the default, as before): outer shareable; 0: non-shareable;
  * 3: inner shareable (within the GPU). Imported surfaces and host memory keep 2. Boot-arg sgu_wc_sh=, sysctl
- * kern.hakios.sgu_wc_sh: buffers made after it. Phone 1, 10 December (G2sh, default 0): every chain of every client
+ * kern.hakios.sgu_wc_sh: buffers made after it, of mmtest only unless kern.hakios.sgu_wc_all=1. Phone 1, 10 December (G2sh, default 0): every chain of every client
  * failed from boot (js_status 0x58/0x8, faults at address 0), so 0 with MEMATTR slot 0 (0x88, outer cacheable) is
  * not usable; the default went back to 2.
  *
@@ -1463,11 +1463,22 @@ sgu_unmap_locked(uint64_t va, unsigned n)
  */
 static bool sgu_map(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes, uint32_t sh, uint32_t attr);
 
-/* Buffers of ours (createBO): write-combined pages, entries with sgu_wc_sh's share bits. */
+/*
+ * Buffers of ours (createBO): write-combined pages. sgu_wc_sh and sgu_wc_attr apply to the buffers of processes named
+ * "mmtest" only (so that a switch tried live cannot wedge backboardd), or to every client's with sgu_wc_all=1; the
+ * others get 2 and 0 as before.
+ */
+extern void proc_selfname(char *buf, int size);
+static uint32_t sgu_wc_all;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sgu_wc_all, CTLFLAG_RW | CTLFLAG_LOCKED, &sgu_wc_all, 0,
+    "sgu_wc_sh/sgu_wc_attr for every client's buffers (1) or mmtest's only (0)");
 bool
 starlte_gpu_user_map(uint64_t va, const uint64_t *pages, unsigned n)
 {
-	return sgu_map(va, pages, n, true, sgu_wc_sh, sgu_wc_attr);
+	char name[20] = "";
+	proc_selfname(name, sizeof(name));
+	const bool chosen = sgu_wc_all || strcmp(name, "mmtest") == 0;
+	return sgu_map(va, pages, n, true, chosen ? sgu_wc_sh : 2, chosen ? sgu_wc_attr : 0);
 }
 
 /*
@@ -1484,7 +1495,6 @@ static struct {
 	char name[20];
 } sgu_ro[SGU_RO_RANGES];
 static uint32_t sgu_ro_faults;
-extern void proc_selfname(char *buf, int size);
 extern int proc_selfpid(void);
 
 static void
