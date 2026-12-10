@@ -52,6 +52,9 @@ int starlte_gpu_user_wait_seq(uint64_t seq, bool block);
 int starlte_gpu_user_wait_seq_for(uint64_t seq, uint64_t timeout_ns, uint64_t *done);
 uint64_t starlte_gpu_user_seq(void);
 void starbite_mali_publish(void);
+/* the GPU fault hunt's counters (bsd/dev/starlte_gpu.c prints them) */
+extern uint64_t starlte_gpu_va_soon, starlte_gpu_va_soonest_us, starlte_gpu_kept, starlte_gpu_leaked;
+extern uint32_t starlte_gpu_va_soon_ms;
 }
 
 /* panfrost_drm.h layouts. */
@@ -154,6 +157,18 @@ static IOLock *sbm_va_lock;
 static uint64_t sbm_va_used[SBM_VA_GRANULES / 64];
 static uint64_t sbm_va_cursor;
 
+/*
+ * The GPU fault hunt (10 December): the last frees, to count a buffer made at a GPU VA freed only just before
+ * (starlte_gpu_va_soon; the first 20 are said). boot-arg sbm_va_quar_ms=N (default 0, off): a freed VA is handed out
+ * again only N ms after the free (when nothing else fits, sooner), so no translation of the buffer before can be what
+ * the GPU still sees at that address.
+ */
+#define SBM_VA_RECENT   512u
+#define SBM_VA_PENDING  1024u
+static struct { uint64_t first, n, t; } sbm_va_recent[SBM_VA_RECENT], sbm_va_pending[SBM_VA_PENDING];
+static uint32_t sbm_va_recent_at, sbm_va_pending_head, sbm_va_pending_count;
+static uint32_t sbm_va_quar_ms;
+
 static uint64_t
 sbm_va_granules(uint64_t bytes)
 {
@@ -178,16 +193,79 @@ sbm_va_set(uint64_t first, uint64_t n, bool used)
 	}
 }
 
+static uint64_t
+sbm_va_us(uint64_t abs)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(abs, &ns);
+	return ns / 1000;
+}
+
+/* sbm_va_lock held: the quarantined frees older than the quarantine (all: everything) back into the bitmap */
+static void
+sbm_va_release_pending(uint64_t now, bool everything)
+{
+	while (sbm_va_pending_count != 0) {
+		uint32_t at = sbm_va_pending_head;
+		if (!everything && sbm_va_us(now - sbm_va_pending[at].t) < (uint64_t)sbm_va_quar_ms * 1000) {
+			break;
+		}
+		sbm_va_set(sbm_va_pending[at].first, sbm_va_pending[at].n, false);
+		sbm_va_pending_head = (at + 1) % SBM_VA_PENDING;
+		sbm_va_pending_count--;
+	}
+}
+
+/* sbm_va_lock held: was [first, first + n) freed less than starlte_gpu_va_soon_ms ago? Counted, the first 20 said. */
+static void
+sbm_va_note_reuse(uint64_t first, uint64_t n, uint64_t now)
+{
+	uint64_t soonest = UINT64_MAX, other = 0;
+	for (uint32_t i = 0; i < SBM_VA_RECENT; i++) {
+		/* (the mapped granules only: n counts the free one after each buffer) */
+		if (sbm_va_recent[i].t == 0 || sbm_va_recent[i].first >= first + n - 1 ||
+		    sbm_va_recent[i].first + sbm_va_recent[i].n - 1 <= first) {
+			continue;
+		}
+		uint64_t us = sbm_va_us(now - sbm_va_recent[i].t);
+		if (us < soonest) {
+			soonest = us;
+			other = sbm_va_recent[i].first;
+		}
+	}
+	if (soonest == UINT64_MAX || soonest >= (uint64_t)starlte_gpu_va_soon_ms * 1000) {
+		return;
+	}
+	if (++starlte_gpu_va_soon <= 20) {
+		IOLog("STARLTE GPU: VA %#llx (%llu KiB) handed out %llu us after the buffer at %#llx there was freed (%llu so far)\n",
+		    SBM_VA_FIRST + first * SBM_VA_GRANULE, (n - 1) * (SBM_VA_GRANULE >> 10), soonest,
+		    SBM_VA_FIRST + other * SBM_VA_GRANULE, starlte_gpu_va_soon);
+	}
+	if (soonest < starlte_gpu_va_soonest_us) {
+		starlte_gpu_va_soonest_us = soonest;
+	}
+}
+
 /* A GPU VA for bytes, or 0. */
 static uint64_t
 sbm_va_alloc(uint64_t bytes)
 {
-	uint64_t n = sbm_va_granules(bytes), va = 0;
+	uint64_t n = sbm_va_granules(bytes), va = 0, now = mach_absolute_time();
 
 	IOLockLock(sbm_va_lock);
-	for (unsigned pass = 0; pass < 2 && va == 0; pass++) {
+	if (sbm_va_pending_count != 0) {
+		sbm_va_release_pending(now, false);
+	}
+	for (unsigned pass = 0; pass < 3 && va == 0; pass++) {
+		if (pass == 2) {
+			if (sbm_va_pending_count == 0) {
+				break;
+			}
+			sbm_va_release_pending(now, true);      /* (nothing else fits: the quarantine gives way) */
+			sbm_va_cursor = 0;
+		}
 		uint64_t g = pass == 0 ? sbm_va_cursor : 0, run = 0;
-		uint64_t end = pass == 0 ? SBM_VA_GRANULES : sbm_va_cursor + n;
+		uint64_t end = pass == 0 ? SBM_VA_GRANULES : pass == 1 ? sbm_va_cursor + n : SBM_VA_GRANULES;
 		for (; g < end && g < SBM_VA_GRANULES; g++) {
 			if (sbm_va_bit(g)) {
 				run = 0;
@@ -196,6 +274,7 @@ sbm_va_alloc(uint64_t bytes)
 				sbm_va_set(first, n, true);
 				sbm_va_cursor = g + 1;
 				va = SBM_VA_FIRST + first * SBM_VA_GRANULE;
+				sbm_va_note_reuse(first, n, now);
 				break;
 			}
 		}
@@ -210,8 +289,23 @@ sbm_va_free(uint64_t va, uint64_t bytes)
 	if (va < SBM_VA_FIRST || va >= SBM_VA_END) {
 		return;
 	}
+	uint64_t first = (va - SBM_VA_FIRST) / SBM_VA_GRANULE, n = sbm_va_granules(bytes), now = mach_absolute_time();
 	IOLockLock(sbm_va_lock);
-	sbm_va_set((va - SBM_VA_FIRST) / SBM_VA_GRANULE, sbm_va_granules(bytes), false);
+	sbm_va_recent[sbm_va_recent_at] = { first, n, now };
+	sbm_va_recent_at = (sbm_va_recent_at + 1) % SBM_VA_RECENT;
+	if (sbm_va_quar_ms == 0) {
+		sbm_va_set(first, n, false);
+	} else {
+		if (sbm_va_pending_count == SBM_VA_PENDING) {
+			/* (full: the oldest goes back now) */
+			uint32_t at = sbm_va_pending_head;
+			sbm_va_set(sbm_va_pending[at].first, sbm_va_pending[at].n, false);
+			sbm_va_pending_head = (at + 1) % SBM_VA_PENDING;
+			sbm_va_pending_count--;
+		}
+		sbm_va_pending[(sbm_va_pending_head + sbm_va_pending_count) % SBM_VA_PENDING] = { first, n, now };
+		sbm_va_pending_count++;
+	}
 	IOLockUnlock(sbm_va_lock);
 }
 
@@ -326,7 +420,8 @@ class StarbiteMaliUserClient : public IOUserClient {
 	IOReturn mmapBO(sbm_mmap_bo *a);
 	sbm_bo *lookup(uint32_t handle);
 	void unmapBO(sbm_bo *bo);
-	void closeBO(sbm_bo *bo);
+	bool closeBO(sbm_bo *bo);
+	void keepDying(sbm_bo *bo);
 	void reap(void);
 	uint32_t fDying[256];                   /* handles closed by the client whose buffers still wait for their chains */
 	uint32_t fDyingCount = 0;
@@ -421,16 +516,21 @@ StarbiteMaliUserClient::reapAllDying(void)
 	if (fDyingCount == 0) {
 		return false;
 	}
-	(void)starlte_gpu_user_wait_seq(0, true);
+	if (starlte_gpu_user_wait_seq(0, true) != 0) {
+		reap();                                 /* (timed out: only what is done by now goes) */
+		return false;
+	}
+	/* (closeBO may put one back: at most one a turn, so the list is rewritten in place behind the reading) */
 	uint32_t n = fDyingCount;
+	fDyingCount = 0;
+	bool freed = false;
 	for (uint32_t i = 0; i < n; i++) {
 		sbm_bo *bo = &fBos[fDying[i] - 1];
 		if (bo->mem != NULL && bo->dying != 0) {
-			closeBO(bo);
+			freed = closeBO(bo) || freed;
 		}
 	}
-	fDyingCount = 0;
-	return true;
+	return freed;
 }
 
 /*
@@ -477,13 +577,49 @@ StarbiteMaliUserClient::unmapBO(sbm_bo *bo)
 	bo->unmapped = true;
 }
 
-/* fLock held. Unmapped first and waited for here, unless reap() has done both already. */
+/*
+ * fLock held. A buffer unmapped already whose wait for the chains submitted by now timed out (3 s): it is not freed
+ * (its pages may still be under a chain, and a freed page is soon someone else's), but goes on the dying list for
+ * reap() to free once chain `freeing` is done. With no room on the list it is never freed (counted, said).
+ */
 void
+StarbiteMaliUserClient::keepDying(sbm_bo *bo)
+{
+	uint32_t handle = (uint32_t)(bo - fBos) + 1;
+	uint64_t last = starlte_gpu_user_seq();
+	bo->freeing = last;
+	if (bo->dying == 0) {
+		bo->dying = last != 0 ? last : 1;
+	}
+	starlte_gpu_kept++;
+	for (uint32_t i = 0; i < fDyingCount; i++) {
+		if (fDying[i] == handle) {
+			return;
+		}
+	}
+	if (fDyingCount < sizeof(fDying) / sizeof(fDying[0])) {
+		fDying[fDyingCount++] = handle;
+		return;
+	}
+	if (++starlte_gpu_leaked <= 20) {
+		IOLog("STARLTE GPU: a buffer of %u KiB kept for good: its chains' wait timed out and the dying list is full\n",
+		    bo->pages * 4);
+	}
+}
+
+/*
+ * fLock held. Unmapped first and waited for here, unless reap() has done both already. False: the wait timed out and the
+ * buffer is kept (keepDying) instead of freed under a chain that may still use it (it used to be freed regardless).
+ */
+bool
 StarbiteMaliUserClient::closeBO(sbm_bo *bo)
 {
 	if (!bo->unmapped) {
 		unmapBO(bo);
-		(void)starlte_gpu_user_wait_seq(0, true);
+		if (starlte_gpu_user_wait_seq(0, true) != 0) {
+			keepDying(bo);
+			return false;
+		}
 	}
 	sbm_count_pages(bo, -1);
 	if (bo->surface == 0 && !bo->host && fBufferPages >= bo->pages) {
@@ -518,6 +654,7 @@ StarbiteMaliUserClient::closeBO(sbm_bo *bo)
 	bo->seq = 0;
 	bo->unmapped = false;
 	bo->freeing = 0;
+	return true;
 }
 
 /* Async submits: the buffers a chain names are not closed or waited for as idle before it is done. */
@@ -912,6 +1049,8 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
 	case SBM_SUBMIT_SEQ: {
 		int err;
 		uint64_t seq = 0;
+		/* (this processor's writes, the chain's descriptors among them when this thread wrote them, out to the GPU) */
+		__asm__ volatile ("dsb sy" ::: "memory");
 		if (fAsync) {
 			err = starlte_gpu_user_submit2(u.submit.jc, u.submit.requirements, true, &seq);
 			if (seq != 0) {
@@ -966,11 +1105,14 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
 				bo->dying = need;
 				fDying[fDyingCount++] = u.close.handle;
 			} else {
-				/* (no queue, or its chains are done, or the list is full: as before, wait and close) */
-				if (need != 0) {
-					(void)starlte_gpu_user_wait_seq(need, true);
+				/* (no queue, or its chains are done, or the list is full: as before, wait and close; a wait that
+				 * times out leaves it unmapped and kept, not freed) */
+				if (need != 0 && starlte_gpu_user_wait_seq(need, true) != 0) {
+					unmapBO(bo);
+					keepDying(bo);
+				} else {
+					(void)closeBO(bo);
 				}
-				closeBO(bo);
 			}
 		}
 		ret = bo ? kIOReturnSuccess : kIOReturnBadArgument;
@@ -1163,11 +1305,26 @@ StarbiteMaliUserClient::clientClose(void)
 			unmapBO(&fBos[i]);
 		}
 	}
-	(void)starlte_gpu_user_wait_seq(0, true);
+	/* (a wait that times out is tried three more times; then the pages are left wired for good, said, never freed) */
+	bool done = false;
+	for (unsigned t = 0; t < 4 && !done; t++) {
+		done = starlte_gpu_user_wait_seq(0, true) == 0;
+	}
+	uint32_t kept = 0;
 	for (uint32_t i = 0; i < fCount; i++) {
-		if (fBos[i].mem != NULL) {
-			closeBO(&fBos[i]);
+		if (fBos[i].mem == NULL) {
+			continue;
 		}
+		if (done) {
+			(void)closeBO(&fBos[i]);
+		} else {
+			kept++;
+			starlte_gpu_kept++;
+			starlte_gpu_leaked++;
+		}
+	}
+	if (kept != 0) {
+		IOLog("STARLTE GPU: a closing client's %u buffers kept for good: the wait for the chains timed out 4 times\n", kept);
 	}
 	fDyingCount = 0;
 	IOLockUnlock(fLock);
@@ -1195,6 +1352,7 @@ starbite_mali_publish(void)
 	sbm_cap_init();
 	IOLog("STARLTE GPU: StarbiteMali async submits %s (sweetspeed&64)\n", sbm_async_ok ? "allowed" : "off");
 	sbm_va_lock = IOLockAlloc();
+	(void)PE_parse_boot_argn("sbm_va_quar_ms", &sbm_va_quar_ms, sizeof(sbm_va_quar_ms));
 	StarbiteMali *service = OSTypeAlloc(StarbiteMali);
 	IOService *provider = IOService::getResourceService();
 	if (sbm_va_lock == NULL || service == NULL || !service->init() || provider == NULL ||

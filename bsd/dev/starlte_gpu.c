@@ -1179,9 +1179,9 @@ sgu_as_enable(unsigned as, uint64_t table_pa)
 	return sgu_as_wait(as);
 }
 
-/* LOCK + FLUSH_PT over all 4 GiB of address space as. */
+/* LOCK + FLUSH_PT (cmd 4) or FLUSH_MEM (cmd 5) over all 4 GiB of address space as. */
 static bool
-sgu_flush(unsigned as)
+sgu_flush_cmd(unsigned as, uint32_t cmd)
 {
 	if (!sgu_as_wait(as)) {
 		return false;
@@ -1192,8 +1192,110 @@ sgu_flush(unsigned as)
 	if (!sgu_as_wait(as)) {
 		return false;
 	}
-	sg_wr(sg_gpu, ASN(as) + 0x18, 4);               /* FLUSH_PT */
+	sg_wr(sg_gpu, ASN(as) + 0x18, cmd);             /* FLUSH_PT / FLUSH_MEM (each ends the lock) */
 	return sgu_as_wait(as);
+}
+
+/*
+ * GPU fault hunt (10 December: data invalid faults at the first job of a pass slab, phones 1 and 2). What the AS1
+ * flushes did, printed with every failed chain and by "sysctl kern.hakios.sgu_stats=1":
+ *   flush ok/failed: LOCK + FLUSH over AS1 after a map or an unmap; a failed one used to be ignored after an unmap
+ *     (and only said after a map), leaving the GPU's TLB with translations of pages already given back;
+ *   retried: worked at the second or third try; replayed: AS1 flushed before a chain because the last flush failed.
+ * boot-arg sgu_flushmem=0: unmaps flush with FLUSH_PT as before; default FLUSH_MEM (cmd 5), as Arm's own kbase does
+ * for an unmap: the GPU's memory accesses still in flight through the old translations finish first.
+ */
+static uint64_t sgu_fl_ok, sgu_fl_fail, sgu_fl_retried, sgu_fl_replayed, sgu_fl_replay_failed, sgu_fl_mem;
+static bool sgu_as1_stale;                      /* the last AS1 flush gave up: flush again before the next chain */
+static uint32_t sgu_flushmem = 1;
+
+/*
+ * StarbiteMali's side of the hunt, counted there (iokit/Kernel/arm/StarbiteMali.cpp), printed here:
+ *   va soon: a buffer made at a GPU VA that a buffer freed less than starlte_gpu_va_soon_ms ago had (64 KiB granules);
+ *   va soonest: the shortest such gap, in microseconds;
+ *   kept: buffers not freed because a wait for the chains that may still use them timed out (they used to be freed);
+ *   leaked: of those, the ones no list had room for (never freed: better than pages given back under a chain).
+ */
+uint64_t starlte_gpu_va_soon, starlte_gpu_va_soonest_us = UINT64_MAX, starlte_gpu_kept, starlte_gpu_leaked;
+uint32_t starlte_gpu_va_soon_ms = 100;
+
+/*
+ * boot-arg sgu_dsball=1 or "sysctl kern.hakios.sgu_dsball=1" (default 0): before each chain starts, every processor
+ * executes DSB SY. A user driver that writes its job descriptors through a write-combined mapping on one thread and
+ * submits on another (mali-metal: the encoder, then the queue's submit thread) has its descriptors ordered for the
+ * other processors only (a mutex: DMB ISH), and the GPU is not in that domain. The kernel's own barriers run on the
+ * submitting processor. With this the descriptors are out of every processor's write buffers before the GPU reads
+ * them, whatever the user driver does: a test of that cause without a new user driver (about 10-30 us a chain).
+ */
+static uint32_t sgu_dsball;
+static uint64_t sgu_dsball_n;
+extern unsigned int cpu_broadcast_xcall_simple(boolean_t, void (*)(void *), void *);
+
+static void
+sgu_dsb_here(__unused void *arg)
+{
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+sgu_stats_say(const char *why)
+{
+	printf("STARLTE GPU USER: stats (%s): flush ok %llu failed %llu retried %llu replayed %llu (failed %llu) mem %llu; "
+	    "va soon (<%u ms) %llu soonest %llu us; kept after a wait timeout %llu (leaked %llu); dsball %u (%llu)\n", why,
+	    sgu_fl_ok, sgu_fl_fail, sgu_fl_retried, sgu_fl_replayed, sgu_fl_replay_failed, sgu_fl_mem,
+	    starlte_gpu_va_soon_ms, starlte_gpu_va_soon, starlte_gpu_va_soon ? starlte_gpu_va_soonest_us : 0,
+	    starlte_gpu_kept, starlte_gpu_leaked, sgu_dsball, sgu_dsball_n);
+}
+
+static int
+sgu_stats_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)sgu_fl_fail, error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error == 0 && req->newptr != 0) {
+		sgu_stats_say("asked");
+	}
+	return error;
+}
+static int
+sgu_dsball_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)sgu_dsball, error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	sgu_dsball = (uint32_t)value;
+	printf("STARLTE GPU USER: kern.hakios.sgu_dsball=%d\n", value);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_stats, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sgu_stats_sysctl, "I", "AS1 flush failures; writing anything prints the GPU fault hunt's counters");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_dsball, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sgu_dsball_sysctl, "I", "every processor executes DSB SY before each app chain starts (sgu_dsball=)");
+
+/* sg_lock held: AS1's flush, up to three tries; false, and AS1 marked stale, when none worked */
+static bool
+sgu_flush_as1(const char *why, bool unmap)
+{
+	uint32_t cmd = (unmap && sgu_flushmem) ? 5u : 4u;
+	for (unsigned t = 0; t < 3; t++) {
+		if (sgu_flush_cmd(1, cmd)) {
+			sgu_fl_ok++;
+			sgu_fl_mem += cmd == 5;
+			sgu_fl_retried += t != 0;
+			sgu_as1_stale = false;
+			return true;
+		}
+	}
+	sgu_fl_fail++;
+	sgu_as1_stale = true;
+	if (sgu_fl_fail <= 20 || (sgu_fl_fail % 100) == 0) {
+		printf("STARLTE GPU USER: AS1 flush timeout (%s, 3 tries), %llu so far: the next chain waits for a flush\n",
+		    why, sgu_fl_fail);
+	}
+	return false;
 }
 
 /* Called with the GPU powered and AS0 set up (end of stage 5). */
@@ -1421,9 +1523,7 @@ starlte_gpu_user_map_prot(uint64_t va, const uint64_t *pages, unsigned n, bool g
 		printf("STARLTE GPU USER: %u of %u level-3 tables in use\n", sgu_l3_live, (unsigned)SGU_L3_TABLES);
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	if (!sgu_flush(1)) {
-		printf("STARLTE GPU USER: AS1 flush timeout\n");
-	}
+	(void)sgu_flush_as1("map", false);
 	lck_mtx_unlock(&sg_lock);
 	return ok;
 }
@@ -1438,7 +1538,7 @@ starlte_gpu_user_unmap(uint64_t va, unsigned n)
 	sgu_unmap_locked(va, n);
 	sgu_ro_note(va, n, false);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	(void)sgu_flush(1);
+	(void)sgu_flush_as1("unmap", true);
 	lck_mtx_unlock(&sg_lock);
 }
 
@@ -1985,6 +2085,7 @@ sgu_retire_locked(bool block)
 		    "js_status=%#x as_fault=%#x@%#x js%u head=%#llx tail=%#llx\n", sgu_busy_jc, sgu_busy_req,
 		    ns / 1000, jirq, mirq, girq, sg_rd(sg_gpu, jsb + 0x24), sg_rd(sg_gpu, ASN(1) + 0x1c),
 		    sg_rd(sg_gpu, ASN(1) + 0x20), js, head, tail);
+		sgu_stats_say("a failed chain");
 	}
 	if (sgu_side && ok) {
 		/* (the chain beside it is still running: its bits and any fault of its stay for its own look) */
@@ -2053,12 +2154,30 @@ sgu_slot_next(uint32_t slot, uint64_t jc, uint32_t flush, uint32_t flushes)
 	}
 }
 
+/* sg_lock held, just before a chain starts: AS1 flushed if the last flush failed; descriptors out of write buffers */
+static void
+sgu_pre_start(void)
+{
+	if (sgu_as1_stale) {
+		sgu_fl_replayed++;
+		if (!sgu_flush_as1("before a chain", false)) {
+			sgu_fl_replay_failed++;
+		}
+	}
+	if (sgu_dsball) {
+		(void)cpu_broadcast_xcall_simple(TRUE, sgu_dsb_here, NULL);
+		sgu_dsball_n++;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
 /* sg_lock held, nothing on the GPU: start the chain (`flush`: the GPU's flush count when it was submitted). */
 static void
 sgu_start_locked(uint64_t jc, uint32_t requirements, uint32_t flush)
 {
 	unsigned js = (requirements & 1) ? 0 : 1;
 	uint32_t slot = JS_BASE(js);
+	sgu_pre_start();
 	sg_wr(sg_gpu, MMU_IRQ_CLEAR, 0xffffffffu);
 	sg_wr(sg_gpu, JOB_IRQ_CLEAR, 0xffffffffu);
 	sgu_slot_next(slot, jc, flush, (sgu_pipe && (requirements & 1) && (requirements & SGU_REQ_HALF_NAMED)) ? sgu_pipe_main : 0);
@@ -2076,6 +2195,7 @@ sgu_start_side_locked(uint64_t jc, uint32_t requirements, uint32_t flush)
 {
 	unsigned js = (requirements & 1) ? 0 : 1;
 	uint32_t slot = JS_BASE(js);
+	sgu_pre_start();
 	sg_wr(sg_gpu, JOB_IRQ_CLEAR, (1u << js) | (1u << (js + 16)));   /* (this slot's only: the busy chain's stay) */
 	sgu_slot_next(slot, jc, flush, sgu_pipe_side);
 	sgu_side_js = js;
@@ -2265,6 +2385,13 @@ sgu_q_worker(__unused void *parameter, __unused wait_result_t result)
 			printf("STARLTE GPU QUEUE (%llu s): %llu chains, gpu busy %llu%% avg %llu us (max %llu), queued avg %llu us, "
 			    "deepest %u, %llu naps\n", window / NSEC_PER_SEC, win_n, gpu * 100 / window, gpu / win_n / 1000,
 			    gmax / 1000, wait / win_n / 1000, deepest, win_naps);
+			/* the fault hunt's counters, in the ten-second line whenever one of the rare ones moved */
+			static uint64_t said_rare = 0;
+			uint64_t rare = sgu_fl_fail + sgu_fl_retried + starlte_gpu_va_soon + starlte_gpu_kept;
+			if (rare != said_rare) {
+				said_rare = rare;
+				sgu_stats_say("ten seconds");
+			}
 			if (sgu_prof) {
 				uint64_t g[2] = { 0, 0 }, gap = 0;
 				absolutetime_to_nanoseconds(pk_gpu[0], &g[0]);
@@ -2327,6 +2454,9 @@ sgu_q_enabled(void)
 			if (PE_parse_boot_argn("sgu_depth", &depth, sizeof(depth)) && depth >= 16 && depth <= SGU_QUEUE) {
 				sgu_q_depth = depth;
 			}
+			(void)PE_parse_boot_argn("sgu_flushmem", &sgu_flushmem, sizeof(sgu_flushmem));
+			(void)PE_parse_boot_argn("sgu_dsball", &sgu_dsball, sizeof(sgu_dsball));
+			(void)PE_parse_boot_argn("sgu_va_soon_ms", &starlte_gpu_va_soon_ms, sizeof(starlte_gpu_va_soon_ms));
 			uint32_t flushred = 0;
 			if (PE_parse_boot_argn("sgu_flushred", &flushred, sizeof(flushred))) {
 				sgu_flushred = flushred != 0;
