@@ -1282,18 +1282,21 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_stats, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
  * write-back cacheable alias, and the processors may hold lines of it (prefetches through the aperture) from
  * before the client's write-combined writes. Entries with 2 (outer shareable, what Panfrost writes) let the GPU's
  * reads be answered from such a stale line; Arm's own driver (Samsung's kbase for this phone) maps memory that is
- * not system-coherent with neither share bit. 2 (the default, as before): outer shareable; 0: non-shareable;
- * 3: inner shareable (within the GPU). Imported surfaces and host memory keep 2. Boot-arg sgu_wc_sh=, sysctl
- * kern.hakios.sgu_wc_sh: buffers made after it, of mmtest only unless kern.hakios.sgu_wc_all=1. Phone 1, 10 December (G2sh, default 0): every chain of every client
- * failed from boot (js_status 0x58/0x8, faults at address 0), so 0 with MEMATTR slot 0 (0x88, outer cacheable) is
- * not usable; the default went back to 2.
+ * not system-coherent with the inner bits only (KBASE_REG_SHARE_IN, "coherent within the GPU") or none.
+ * 3 (the default): inner shareable, the GPU's reads are not answered by the processors' caches; 2: outer
+ * shareable, as before; 0: non-shareable. Imported surfaces and host memory keep 2 (cacheable for the processors).
+ * Boot-arg sgu_wc_sh=, sysctl kern.hakios.sgu_wc_sh: buffers made after it (every client's; with
+ * kern.hakios.sgu_wc_all=0 only mmtest's, to try a value without touching backboardd).
+ * Phone 1, 10 December, mmtest stress 256 256 20000 600 2000 8 3 (about 3.5 failed passes a run with 2):
+ * 3 gave 0; 2 with mali-metal's MM_PASS_CIVAC=2 (DC CIVAC of the pass's pages before the submit) gave 0 and 0;
+ * 0 as every client's default (G2sh) failed every chain from boot (js_status 0x58/0x8, faults at address 0).
  *
  * sgu_wc_attr: the MEMATTR slot of those entries (bits 4:2). 0 (default, as before): 0x88, implementation-defined
  * and outer cacheable (what Panfrost programs); 3: 0x48, implementation-defined without outer caching, and 4: 0x4d,
  * inner write-alloc without outer caching: the two Arm's kbase uses in LPAE mode for memory that is not
  * system-coherent. Boot-arg sgu_wc_attr=, sysctl kern.hakios.sgu_wc_attr: buffers made after it.
  */
-static uint32_t sgu_wc_sh = 2;
+static uint32_t sgu_wc_sh = 3;
 static uint32_t sgu_wc_attr = 0;
 static int
 sgu_wc_attr_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -1326,7 +1329,7 @@ sgu_wc_sh_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_wc_sh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
-    sgu_wc_sh_sysctl, "I", "share bits of the GPU entries for write-combined buffers: 0 none, 3 inner, 2 outer");
+    sgu_wc_sh_sysctl, "I", "share bits of the GPU entries for write-combined buffers: 3 inner (default), 2 outer, 0 none");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_dsball, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     sgu_dsball_sysctl, "I", "every processor executes DSB SY before each app chain starts (sgu_dsball=)");
 
@@ -1464,12 +1467,12 @@ sgu_unmap_locked(uint64_t va, unsigned n)
 static bool sgu_map(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes, uint32_t sh, uint32_t attr);
 
 /*
- * Buffers of ours (createBO): write-combined pages. sgu_wc_sh and sgu_wc_attr apply to the buffers of processes named
- * "mmtest" only (so that a switch tried live cannot wedge backboardd), or to every client's with sgu_wc_all=1; the
- * others get 2 and 0 as before.
+ * Buffers of ours (createBO): write-combined pages. sgu_wc_sh and sgu_wc_attr apply to every client's buffers, or with
+ * sgu_wc_all=0 to those of processes named "mmtest" only (a value tried live then cannot wedge backboardd), the
+ * others then getting 3 and 0.
  */
 extern void proc_selfname(char *buf, int size);
-static uint32_t sgu_wc_all;
+static uint32_t sgu_wc_all = 1;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, sgu_wc_all, CTLFLAG_RW | CTLFLAG_LOCKED, &sgu_wc_all, 0,
     "sgu_wc_sh/sgu_wc_attr for every client's buffers (1) or mmtest's only (0)");
 bool
@@ -1478,7 +1481,7 @@ starlte_gpu_user_map(uint64_t va, const uint64_t *pages, unsigned n)
 	char name[20] = "";
 	proc_selfname(name, sizeof(name));
 	const bool chosen = sgu_wc_all || strcmp(name, "mmtest") == 0;
-	return sgu_map(va, pages, n, true, chosen ? sgu_wc_sh : 2, chosen ? sgu_wc_attr : 0);
+	return sgu_map(va, pages, n, true, chosen ? sgu_wc_sh : 3, chosen ? sgu_wc_attr : 0);
 }
 
 /*
