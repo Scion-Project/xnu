@@ -39,6 +39,8 @@ static bool sbm_async_ok;
 extern "C" void sweet_memstat_gpu_client(struct proc *p);  /* bsd/kern/kern_memorystatus.c */
 extern "C" void *get_bsdtask_info(task_t);
 extern "C" void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr);
+extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+extern "C" void pmap_clear_modify(ppnum_t pn);
 
 extern "C" {
 int starlte_gpu_user_ready(void);
@@ -111,6 +113,20 @@ struct sbm_import_host {
 	uint32_t handle, pad;                   /* out: buffer handle */
 	uint64_t va;                            /* out: its GPU address */
 };
+/*
+ * Which pages of an imported host buffer the CPU wrote since the last ask (IMPORT_DIRTY): the pmap's modified bit
+ * (arm64 xnu emulates it: a page not marked modified is mapped read-only, and the first store's fast fault marks
+ * it). Each modified page is reported and its bit cleared, which write-protects every mapping of the page again.
+ * A page never asked about before is reported, as is one whose bit cannot be cleared (a wired PTE: mlock), counted
+ * in `untracked`. Whole user pages (PAGE_SIZE, 16 KiB); `bitmap` is the caller's, a bit per page of the range.
+ * Plain imports only: an IOSurface is written by the kernel through its physical-map alias too, which no bit sees.
+ */
+struct sbm_import_dirty {
+	uint32_t handle, flags;                 /* in: an IMPORT_HOST buffer; flags 0 */
+	uint64_t offset, size;                  /* in: a range of it, whole pages */
+	uint64_t bitmap;                        /* in: the caller's address of (size / PAGE_SIZE + 7) / 8 bytes; out there */
+	uint32_t dirty, untracked;              /* out: pages reported; of them, pages whose bit stays set */
+};
 #define SBM_SUBMIT_V1_SIZE      40u             /* struct drm_panfrost_submit before jm_ctx_handle */
 
 enum {
@@ -124,6 +140,7 @@ enum {
 	 * fence is a number and a wait on it ends when its own chain has: WAIT_IDLE ends only when every client's have.
 	 */
 	SBM_SUBMIT_SEQ = 0x107, SBM_WAIT_SEQ = 0x108,
+	SBM_IMPORT_DIRTY = 0x109,               /* version 1.4 */
 };
 
 #define SBM_MAX_BOS     8192u
@@ -138,6 +155,7 @@ struct sbm_bo {
 	uint32_t pages;
 	uint32_t surface;                       /* IOSurface ID of an imported buffer, else 0 */
 	bool host;                              /* the caller's own pages, wired for the GPU (IMPORT_HOST) */
+	uint8_t *asked;                         /* IMPORT_DIRTY: a bit per user page whose modified bit we cleared once */
 	uint64_t seq;                           /* last chain that named it (async submits) */
 	uint64_t dying;                         /* closed by its owner: it goes once this chain is done (the queue); 0 = live */
 	bool unmapped;                          /* out of AS1 already; its pages go once chain `freeing` is done */
@@ -417,6 +435,7 @@ class StarbiteMaliUserClient : public IOUserClient {
 	IOReturn createBO(sbm_create_bo *a);
 	IOReturn importSurface(sbm_surface *a);
 	IOReturn importHost(sbm_import_host *a);
+	IOReturn importDirty(sbm_import_dirty *a);
 	IOReturn mmapBO(sbm_mmap_bo *a);
 	sbm_bo *lookup(uint32_t handle);
 	void unmapBO(sbm_bo *bo);
@@ -646,6 +665,10 @@ StarbiteMaliUserClient::closeBO(sbm_bo *bo)
 		}
 	}
 	OSSafeReleaseNULL(bo->mem);
+	if (bo->asked != NULL) {
+		IOFreeData(bo->asked, ((uint64_t)bo->pages * 0x1000 / PAGE_SIZE + 7) / 8);
+		bo->asked = NULL;
+	}
 	bo->va = 0;
 	bo->pages = 0;
 	bo->surface = 0;
@@ -914,6 +937,69 @@ StarbiteMaliUserClient::importHost(sbm_import_host *a)
 	return kIOReturnSuccess;
 }
 
+static uint64_t sbm_dirty_calls, sbm_dirty_pages, sbm_dirty_reported, sbm_dirty_untracked;
+
+IOReturn
+StarbiteMaliUserClient::importDirty(sbm_import_dirty *a)
+{
+	sbm_bo *bo = lookup(a->handle);
+	const uint64_t bytes = bo ? (uint64_t)bo->pages * 0x1000 : 0;
+	if (bo == NULL || !bo->host || bo->mem == NULL || a->flags != 0 || a->size == 0 || (a->offset & PAGE_MASK) != 0 ||
+	    (a->size & PAGE_MASK) != 0 || a->offset > bytes || a->size > bytes - a->offset) {
+		return kIOReturnBadArgument;
+	}
+	const uint64_t all = bytes / PAGE_SIZE, first = a->offset / PAGE_SIZE, n = a->size / PAGE_SIZE;
+	if (bo->asked == NULL) {
+		bo->asked = (uint8_t *)IOMallocZeroData((all + 7) / 8);
+		if (bo->asked == NULL) {
+			return kIOReturnNoMemory;
+		}
+	}
+	const size_t out_bytes = (size_t)((n + 7) / 8);
+	uint8_t *out = (uint8_t *)IOMallocZeroData(out_bytes);
+	if (out == NULL) {
+		return kIOReturnNoMemory;
+	}
+	uint32_t dirty = 0, untracked = 0;
+	for (uint64_t i = 0; i < n; i++) {
+		const uint64_t page = first + i;
+		IOByteCount len = 0;
+		const addr64_t pa = bo->mem->getPhysicalSegment(page * PAGE_SIZE, &len, kIOMemoryMapperNone);
+		const bool asked = (bo->asked[page / 8] >> (page % 8)) & 1;
+		if (pa == 0) {
+			out[i / 8] |= (uint8_t)(1u << (i % 8));
+			dirty++;
+			untracked++;
+			continue;
+		}
+		const ppnum_t pn = (ppnum_t)atop_64(pa);
+		if (asked && !pmap_is_modified(pn)) {
+			continue;
+		}
+		/* report it, then make the next store fault again; the caller cleans the page after this returns, so a
+		 * store that lands before the clear's TLB invalidate is cleaned too */
+		out[i / 8] |= (uint8_t)(1u << (i % 8));
+		dirty++;
+		pmap_clear_modify(pn);
+		if (pmap_is_modified(pn)) {
+			untracked++;            /* a mapping could not be protected (wired): the bit stays, so it is always reported */
+		}
+		bo->asked[page / 8] |= (uint8_t)(1u << (page % 8));
+	}
+	const int err = copyout(out, (user_addr_t)a->bitmap, out_bytes);
+	IOFreeData(out, out_bytes);
+	if (err != 0) {
+		return kIOReturnBadArgument;
+	}
+	a->dirty = dirty;
+	a->untracked = untracked;
+	sbm_dirty_calls++;
+	sbm_dirty_pages += n;
+	sbm_dirty_reported += dirty;
+	sbm_dirty_untracked += untracked;
+	return kIOReturnSuccess;
+}
+
 IOReturn
 StarbiteMaliUserClient::mmapBO(sbm_mmap_bo *a)
 {
@@ -957,6 +1043,7 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
 		sbm_version version;
 		sbm_surface surface;
 		sbm_import_host host;
+		sbm_import_dirty dirty;
 		char text[256];
 		int64_t timeout;
 		uint32_t flag;
@@ -976,6 +1063,7 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
 	case SBM_LOG: want = args->structureInputSize; break;
 	case SBM_SURFACE: want = sizeof(u.surface); break;
 	case SBM_IMPORT_HOST: want = sizeof(u.host); break;
+	case SBM_IMPORT_DIRTY: want = sizeof(u.dirty); break;
 	case SBM_ASYNC: want = sizeof(u.flag); break;
 	case SBM_WAIT_IDLE: want = sizeof(u.timeout); break;
 	case SBM_SUBMIT_SEQ: want = sizeof(u.submit); break;
@@ -1119,7 +1207,7 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
 		break;
 	}
 	case SBM_VERSION:
-		u.version = (sbm_version){ 1, 3, 0 };
+		u.version = (sbm_version){ 1, 4, 0 };
 		want = sizeof(u.version);
 		break;
 	case SBM_SURFACE:
@@ -1127,6 +1215,9 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
 		break;
 	case SBM_IMPORT_HOST:
 		ret = importHost(&u.host);
+		break;
+	case SBM_IMPORT_DIRTY:
+		ret = importDirty(&u.dirty);
 		break;
 	case SBM_LOG:
 		u.text[want] = 0;
@@ -1265,8 +1356,13 @@ StarbiteMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 			    sbm_call_ns[i] / 1000000);
 			sbm_calls[i] = sbm_call_ns[i] = sbm_call_max[i] = 0;
 		}
-		snprintf(line + n, sizeof(line) - (size_t)n, " wired: buffers %lld MiB, surfaces %lld MiB, host %lld MiB",
+		n += snprintf(line + n, sizeof(line) - (size_t)n, " wired: buffers %lld MiB, surfaces %lld MiB, host %lld MiB",
 		    sbm_live_pages[0] / 256, sbm_live_pages[1] / 256, sbm_live_pages[2] / 256);
+		if (sbm_dirty_calls != 0 && n > 0 && n < (int)sizeof(line)) {
+			snprintf(line + n, sizeof(line) - (size_t)n, "; dirty asks %llu over %llu pages, %llu reported, %llu untracked",
+			    sbm_dirty_calls, sbm_dirty_pages, sbm_dirty_reported, sbm_dirty_untracked);
+			sbm_dirty_calls = sbm_dirty_pages = sbm_dirty_reported = sbm_dirty_untracked = 0;
+		}
 		sbm_calls_since = t1;
 		char wline[400];
 		wline[0] = 0;
