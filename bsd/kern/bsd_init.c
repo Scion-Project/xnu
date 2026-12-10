@@ -104,6 +104,7 @@
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
 #if defined(__arm64__)
 #include <pexpert/arm64/board_config.h>
+#include <arm64/sweet_speed.h>
 #endif
 #endif
 #include <kern/thread.h>
@@ -553,9 +554,8 @@ sweet_prewarm_thread(__unused void *arg, __unused wait_result_t wr)
 static void
 sweet_prewarm_start(void)
 {
-	extern uint32_t sweet_speed_flags(void);
 	thread_t th;
-	if ((sweet_speed_flags() & 128) == 0) {
+	if ((sweet_speed_flags() & SWEET_SPEED_PREWARM) == 0) {
 		return;
 	}
 	if (kernel_thread_start(sweet_prewarm_thread, NULL, &th) == KERN_SUCCESS) {
@@ -588,7 +588,7 @@ bsd_init(void)
 #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
 #elif defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 /* sweet: boot timing on the console (boot-arg sweetspeed&8, osfmk/arm64/sweet_a64e.c) */
-#define bsd_init_kprintf(x, ...) do { extern uint32_t sweet_speed_flags(void); if (sweet_speed_flags() & 8) { uint64_t ns_ = 0; \
+#define bsd_init_kprintf(x, ...) do { if (sweet_speed_flags() & SWEET_SPEED_BOOTLOG) { uint64_t ns_ = 0; \
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns_); \
 	printf("SBBOOT %llu ms: bsd_init: " x, ns_ / 1000000, ## __VA_ARGS__); } } while (0)
 #else

@@ -49,6 +49,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSString.h>
 #include <sys/proc.h>
+#include <arm64/sweet_speed.h>
 
 /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
 enum {
@@ -104,12 +105,9 @@ static const uint8_t sweet_aks_wrap_tag[8] = { 'S', '9', 'A', 'K', 'S', 'W', '0'
  * State flags: bit 0 locked, bit 1 no passcode, bit 2 unlocked since boot. Lock state ("sls"):
  * 0 unlocked, 1 locked, 2 locking, 3 disabled (no passcode).
  */
-#define SWEET_SPEED_AKS_NOPASSCODE      0x400000
 #define SWEET_AKS_STATE_NOPASSCODE      0x6
 #define SWEET_AKS_SLS_DISABLED          3
 #define SWEET_AKS_MAX_UNLOCK_ATTEMPTS   10      /* "mua"; nothing here wipes */
-
-extern "C" uint32_t sweet_speed_flags(void);    /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
 
 static bool
 sweet_aks_nopasscode(void)

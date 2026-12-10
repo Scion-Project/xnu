@@ -34,6 +34,7 @@ extern unsigned long long sweet_fb_frames_shown;       /* iokit/Kernel/arm/Sweet
 #include <pexpert/pexpert.h>
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.xnu.h>
+#include <arm64/sweet_speed.h>
 
 extern void sweet_hid_touch(int finger, int down, int x, int y);
 void starlte_touch_probe(void);
@@ -1139,12 +1140,11 @@ starlte_touch_probe(void)
 	uint32_t on = 1;
 	thread_t thread;
 
-	extern uint32_t sweet_speed_flags(void);
 	uint32_t script = 0, sbx = sweet_speed_flags();
-	if ((sbx & 4096) != 0) {
+	if ((sbx & SWEET_SPEED_SWIPE_BENCH) != 0) {
 		script = 5;                     /* the bench input */
 	}
-	if ((sbx & 8192) != 0) {
+	if ((sbx & SWEET_SPEED_SWIPE_BRIGHT) != 0) {
 		script = 6;                     /* the brightness slider test */
 	}
 	if ((script != 0 || PE_parse_boot_argn("sweetswipe", &script, sizeof(script))) && script &&

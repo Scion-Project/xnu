@@ -35,15 +35,11 @@
 #include <sys/mount.h>
 #include <sys/xattr.h>
 #include <sys/content_protection.h>
+#include <arm64/sweet_speed.h>
 
 #include "hfs.h"
 #include "hfs_cnode.h"
 #include "sweet_hfs_pclass.h"
-
-extern uint32_t sweet_speed_flags(void);        /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
-
-#define SWEET_SPEED_PCLASS      0x100000
-#define SWEET_SPEED_CPROTECT    0x200000
 
 #define SWEET_PCLASS_XATTR      "com.apple.system.scion.pclass"
 #define SWEET_PCLASS_VERSION    1
@@ -72,8 +68,6 @@ sweet_hfs_pclass_mntflag(void)
 }
 
 /* APFS's purgeable fsctl()s are accepted (core/hfs_readwrite.c, hfs_vnop_ioctl) */
-#define SWEET_SPEED_PURGEABLE   0x1000000
-
 int
 sweet_hfs_purgeable_enabled(void)
 {

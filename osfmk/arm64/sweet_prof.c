@@ -16,6 +16,7 @@
 #include <pexpert/arm64/board_config.h>
 #include <kern/timer_call.h>
 #include <kern/processor.h>
+#include <arm64/sweet_speed.h>
 #include <stdint.h>
 
 #if !defined(ARM64_BOARD_CONFIG_SWEET) && !defined(ARM64_BOARD_CONFIG_A5XELTE)
@@ -148,8 +149,7 @@ void sweet_prof_init(void);
 void
 sweet_prof_init(void)
 {
-	extern uint32_t sweet_speed_flags(void);
-	if ((sweet_speed_flags() & 16384) == 0) {
+	if ((sweet_speed_flags() & SWEET_SPEED_PROF) == 0) {
 		return;
 	}
 	(void)PE_parse_boot_argn("sweetprof_us", &sweet_prof_period_us, sizeof(sweet_prof_period_us));

@@ -183,6 +183,7 @@
 #include "hakios.exynos_cpufreq_ceiling.h"
 #include <sys/hakios.thermal_gov.h>
 #include <sys/hakios.xnu.h>
+#include <arm64/sweet_speed.h>
 
 /*
  * (Starbite) osfmk/arm64/sweet_m3off.c: M3s taken offline (XNU's processor offline, Samsung's PMU writes, PSCI CPU_OFF) and
@@ -2255,8 +2256,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	(void)PE_parse_boot_argn("cpufreq_gov_lit_min", &lit_min, sizeof(lit_min));
 	{
 		/* sweetspeed&131072: the A55s no slower than 1456 MHz (the symmetric scheduler puts UI work there) */
-		extern uint32_t sweet_speed_flags(void);
-		if ((sweet_speed_flags() & 131072) != 0 && lit_min < 1456000) {
+		if ((sweet_speed_flags() & SWEET_SPEED_LIT_FLOOR) != 0 && lit_min < 1456000) {
 			lit_min = 1456000;
 		}
 	}

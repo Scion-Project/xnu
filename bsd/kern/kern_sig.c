@@ -75,6 +75,9 @@
 #include <sys/param.h>
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
 #include <kern/backtrace.h>
+#if defined(__arm64__)
+#include <arm64/sweet_speed.h>
+#endif
 #endif
 #include <sys/resourcevar.h>
 #include <sys/proc_internal.h>
@@ -1583,8 +1586,7 @@ int sweet_exitlog_on(void);
 int
 sweet_exitlog_on(void)
 {
-	extern uint32_t sweet_speed_flags(void);
-	return (sweet_speed_flags() & 32) != 0;
+	return (sweet_speed_flags() & SWEET_SPEED_PROCLOG) != 0;
 }
 
 static void

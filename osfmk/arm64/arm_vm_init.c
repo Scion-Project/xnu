@@ -46,6 +46,7 @@
 #include <arm64/lowglobals.h>
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
 #include <arm64/sweet_early.h>
+#include <arm64/sweet_speed.h>
 #endif
 #include <arm/cpu_data_internal.h>
 #include <arm/misc_protos.h>
@@ -426,8 +427,8 @@ hakios_extra_ram_init(void)
 	uint32_t canary = 0;
 	uint32_t canary_bit = 0;
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
-	extern uint32_t sweet_speed_flags(void);        /* sweetspeed&32768 = extra_ram_canary=1 (for a command line that is full) */
-	canary_bit = sweet_speed_flags() & 32768;
+	/* sweetspeed&32768 = extra_ram_canary=1 (for a command line that is full) */
+	canary_bit = sweet_speed_flags() & SWEET_SPEED_RAM_CANARY;
 #endif
 	if (canary_bit != 0 ||
 	    (PE_parse_boot_argn("extra_ram_canary", &canary, sizeof(canary)) && canary != 0)) {

@@ -41,6 +41,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <sys/proc.h>
+#include <arm64/sweet_speed.h>
 
 enum {
 	kSweetSurfaceCreate             = 0,
@@ -496,8 +497,6 @@ public:
 };
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
-
-extern "C" uint32_t sweet_speed_flags(void);
 
 static uint64_t sweet_surf_logged;      /* selectors / traps already logged (< 64) */
 
@@ -1084,7 +1083,7 @@ IOSurfaceRootUserClient::externalMethodInner(uint32_t selector, IOExternalMethod
 		 * bit). One known reader: Core Image's software context takes its largest
 		 * texture from them.
 		 */
-		if (len == 0x28 && (proc_platform(current_proc()) == 1 || (sweet_speed_flags() & 268435456) != 0)) {
+		if (len == 0x28 && (proc_platform(current_proc()) == 1 || (sweet_speed_flags() & SWEET_SPEED_SURFACE_LIMITS) != 0)) {
 			put64(limits, 0x08, (uint64_t)SWEET_SURFACE_MAX_DIM * 64);
 			put64(limits, 0x10, SWEET_SURFACE_MAX_DIM);
 			put64(limits, 0x18, SWEET_SURFACE_MAX_DIM);
@@ -1159,12 +1158,11 @@ IOSurfaceRootUserClient::externalMethodInner(uint32_t selector, IOExternalMethod
  * and draws after (a bitmap context's backing) would be shown empty for good. "SWEET SURF: snapshot of surface N
  * changed after it was made" says when that happened (the first 20 times, then every 500th).
  */
-extern "C" uint32_t sweet_speed_flags(void);
 static SweetSurface *sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id);
 static void
 sweet_surface_resnap(SweetSurface *s, const char *when)
 {
-	if (s->snapSize == 0 || s->snapTask != current_task() || (sweet_speed_flags() & 8388608) == 0 || s->snapLooks >= 256) {
+	if (s->snapSize == 0 || s->snapTask != current_task() || (sweet_speed_flags() & SWEET_SPEED_SURFACE_RESNAP) == 0 || s->snapLooks >= 256) {
 		return;
 	}
 	IOBufferMemoryDescriptor *buf = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
@@ -1203,7 +1201,7 @@ IOReturn
 IOSurfaceRootUserClient::trapUseCount(void *id, __unused void *category,
     void *, void *, void *, void *)
 {
-	if ((sweet_speed_flags() & 8388608) != 0) {
+	if ((sweet_speed_flags() & SWEET_SPEED_SURFACE_RESNAP) != 0) {
 		SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
 		if (s != NULL) {
 			sweet_surface_resnap(s, "use count");
@@ -1274,7 +1272,7 @@ IOReturn
 IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
 {
 	unsigned int index;
-	if ((sweet_speed_flags() & 8388608) != 0) {
+	if ((sweet_speed_flags() & SWEET_SPEED_SURFACE_RESNAP) != 0) {
 		/* (the last look: says whether the maker changed the memory after the snapshot, even if nothing looked before) */
 		SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
 		if (s != NULL) {

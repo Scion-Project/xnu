@@ -98,11 +98,7 @@ extern int proc_selfpid(void);
  * checks them bit for bit); and, always on, a trap that was taken on an M3 but is handled after the thread migrated to an A55 is
  * retried (the A55 runs it) instead of ending in SIGILL.
  */
-#define SWEET_SPEED_IORTC   1
-#define SWEET_SPEED_FP16    2
-#define SWEET_SPEED_PACGA   4
-#define SWEET_SPEED_BOOTLOG 8
-#define SWEET_SPEED_PINLOG  16
+#include <arm64/sweet_speed.h>
 
 /*
  * The hang watchdog's sign of life from user space (boot-arg sweetwdog, bsd/dev/herolte_ufs.c): the watchdog's check
@@ -111,7 +107,6 @@ extern int proc_selfpid(void);
  */
 volatile uint32_t sweet_wdog_mark = 1;
 
-uint32_t sweet_speed_flags(void);
 static uint32_t sweet_speed_value;
 static int sweet_speed_state;               /* 0 = boot-arg not read yet */
 

@@ -116,6 +116,7 @@
 #include "hakios.s6e3ha8_gamma.h"
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
+#include <arm64/sweet_speed.h>
 
 /* The iOS 27 series has no hakios.backlight.cpp (iOS 16.5's service that takes iOS's "brightness"): the framebuffer calls
  * hakios_panel_brightness() and _nits() below (SweetFramebuffer.cpp; boot-arg sweetspeed&512). */
@@ -143,7 +144,6 @@ hakios_panel_register(__unused const char *name, __unused int (*set)(int level))
 	return 0;
 }
 #endif
-extern uint32_t sweet_speed_flags(void);       /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
 
 SYSCTL_DECL(_kern_hakios);
 
@@ -719,7 +719,7 @@ hakios_s6e3ha8_init(void)
 	uint32_t enabled = 0, level = 0, mode = 2;
 
 	(void)PE_parse_boot_argn("panel", &enabled, sizeof(enabled));
-	if ((sweet_speed_flags() & 512) != 0) {
+	if ((sweet_speed_flags() & SWEET_SPEED_PANEL) != 0) {
 		enabled = 1;                    /* (the iOS 27 command line is short of room: sweetspeed&512 is panel=1) */
 	}
 	if (enabled == 0) {

@@ -105,6 +105,7 @@ extern void proc_selfname(char *buf, int size);
 #if HAS_MTE
 #include <arm64/mte_xnu.h>
 #endif /* HAS_MTE */
+#include <arm64/sweet_speed.h>
 
 
 
@@ -1356,8 +1357,7 @@ handle_uncategorized(arm_saved_state_t *state)
 				 * 10 s (racy on purpose: an extra line now and then is harmless). Preemptible user trap context,
 				 * about to thread_block: printf is fine, nothing is allocated.
 				 */
-				extern uint32_t sweet_speed_flags(void);
-				if (sweet_speed_flags() & 16) {
+				if (sweet_speed_flags() & SWEET_SPEED_PINLOG) {
 					static uint32_t pin_lines;
 					static uint64_t pin_line_last;
 					uint64_t now = mach_absolute_time(), gap;

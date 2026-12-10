@@ -36,6 +36,7 @@
 #include <sys/proc.h>
 #include <sys/proc_internal.h>
 #include <sys/proc_private.h>
+#include <arm64/sweet_speed.h>
 #include <kern/task.h>
 #include <vm/vm_map_xnu.h>
 #include <sys/systm.h>
@@ -307,9 +308,7 @@ static uint64_t sweet_sandbox_seen;
  *   issue:   { class, type, data, flags, token buffer (0x3ff0 bytes), pid, flags2 }, 8 bytes each
  *   consume: { token, its length with the NUL, address of an int64 handle }
  */
-#define SWEET_SPEED_SBX_EXT     0x2000000
 #define SWEET_SBX_TOKEN_MAX     1280
-extern uint32_t sweet_speed_flags(void);        /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
 
 /*
  * On by default on STARLTE (17 November 2026): tccd hands the token with every answer it gives, and without one it turns

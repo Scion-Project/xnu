@@ -23,6 +23,7 @@
 #include <vm/pmap.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.xnu.h>
+#include <arm64/sweet_speed.h>
 
 void starlte_smp_probe(void);
 void starlte_brand_banner(bool full);
@@ -436,8 +437,7 @@ st_cpu_survey(__unused void *arg, __unused wait_result_t wr)
 	 * the A55s (half the M3's speed). Recommend only cpu0 (an A55, the boot CPU) and the four M3s: threads go to
 	 * the M3s; threads bound to an A55 (FP16 pins, sleh.c) still run there.
 	 */
-	extern uint32_t sweet_speed_flags(void);
-	if ((sweet_speed_flags() & 65536) != 0 && ml_get_max_cpu_number() >= 7) {
+	if ((sweet_speed_flags() & SWEET_SPEED_CORES_0XF1) != 0 && ml_get_max_cpu_number() >= 7) {
 		sched_perfcontrol_update_recommended_cores(0xF1);
 		printf("STARLTE CPU: recommended cores 0xf1 (cpu0 + the M3s; sweetspeed&65536)\n");
 	}
