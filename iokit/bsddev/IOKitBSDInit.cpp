@@ -60,8 +60,12 @@ extern "C" {
 /* the Exynos boards' own drivers (bsd/dev), started and asked for the root below */
 #include <sys/hakios.a5xelte_emmc.h>
 #include <sys/hakios.a5xelte_keys.h>
+#include <sys/hakios.a5xelte_touch.h>
+#include <sys/hakios.herolte_gpu.h>
+#include <sys/hakios.herolte_touch.h>
 #include <sys/hakios.herolte_ufs.h>
 #include <sys/hakios.starlte_sd.h>
+#include <sys/hakios.starlte_gpu.h>
 #include <sys/hakios.starlte_smp.h>
 #include <sys/hakios.starlte_touch.h>
 #include <sys/hakios.starlte_wifi.h>
@@ -81,9 +85,6 @@ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
 extern void di_root_ramfile(IORegistryEntry * entry);
 extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize);
 extern boolean_t cpuid_vmm_present(void);
-#if defined(ARM64_BOARD_CONFIG_A5XELTE)
-extern void a5xelte_touch_probe(void);
-#endif
 
 #define ROUNDUP(a, b) (((a) + ((b) - 1)) & (~((b) - 1)))
 
@@ -862,7 +863,6 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		hakios_exynos_abox_init();
 		starlte_smp_probe();       /* boot-arg starsmpprobe=1 */
 		/* Mali-G72 read-only probe (bsd/dev/starlte_gpu.c), boot-arg stargpu=0 off. */
-		extern void starlte_gpu_probe(void);
 		starlte_gpu_probe();
 	}
 	{
@@ -911,10 +911,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	a5xelte_keys_init();
 #if defined(ARM64_BOARD_CONFIG_HEROLTE)
 	/* sec_ts on the Exynos 8890 HSI2C (bsd/dev/herolte_touch.c). */
-	extern void herolte_touch_probe(void);
 	herolte_touch_probe();
 	/* Mali-T880 read-only probe (bsd/dev/herolte_gpu.c). */
-	extern void herolte_gpu_probe(void);
 	herolte_gpu_probe();
 #else
 	/* Exynos 7580 I2C touch. */

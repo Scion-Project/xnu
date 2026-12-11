@@ -25,7 +25,7 @@
 #include <sys/hakios.sweet_hid.h>
 #include <sys/hakios.xnu.h>
 
-void herolte_touch_probe(void);
+#include <sys/hakios.herolte_touch.h>
 
 #define HT_ALIVE_PA     0x10580000u     /* GPA1 CON +0x20, DAT +0x24 */
 #define HT_PINS_PA      0x14ce0000u     /* GPF1 CON +0, DAT +4, PUD +8 */

@@ -15,7 +15,7 @@
 #include <sys/hakios.sweet_hid.h>
 #include <sys/hakios.xnu.h>
 
-void a5xelte_touch_probe(void);
+#include <sys/hakios.a5xelte_touch.h>
 static bool a5touch_controller_init(void);
 static bool a5touch_report_packet(const uint8_t packet[34], unsigned *lines);
 static void a5touch_release_contacts(void);

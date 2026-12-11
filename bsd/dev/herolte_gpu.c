@@ -22,7 +22,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/hakios.xnu.h>
 
-void herolte_gpu_probe(void);
+#include <sys/hakios.herolte_gpu.h>
 /* GPU present, for iokit/Kernel/arm/SweetFramebuffer.cpp. */
 int herolte_gpu_present_slot(uint32_t id, uint64_t first_pa);
 int herolte_gpu_present_map(uint32_t id, const uint64_t *pages, unsigned n);

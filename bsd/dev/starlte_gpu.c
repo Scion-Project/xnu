@@ -37,7 +37,7 @@ static uint32_t sg_boot_khz;            /* the rate sg_clock_up() got from the A
 static unsigned sg_cool_level;          /* starlte_gpu_thermal(): 0 the boot's rate, 1 455 MHz at most, 2 260 MHz */
 /* SweetFramebuffer.cpp: no CPU copies to the panel before this mach time. */
 extern uint64_t sweet_fb_hold_until;
-void starlte_gpu_probe(void);
+#include <sys/hakios.starlte_gpu.h>
 
 #define SG_PMU_G3D_PA   0x14064000u     /* page with CONFIGURATION +0x40, STATUS +0x44 */
 #define SG_PMU_G3D_CONF 0x40u
