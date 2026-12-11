@@ -51,7 +51,6 @@
 
 #define WIFI_DIR_DEFAULT        "/private/var/hakios/wifi/"
 #define WIFI_FILE_LARGEST       (4u << 20)
-#define WIFI_FILES_KEPT         12
 
 static LCK_GRP_DECLARE(starlte_wifi_group, "starlte-wifi");
 static LCK_MTX_DECLARE(files_lock, &starlte_wifi_group);
@@ -60,11 +59,33 @@ static LCK_MTX_DECLARE(files_lock, &starlte_wifi_group);
 static uint8_t dt_network[200];
 static uint64_t dt_network_length;
 
-static struct {
+/*
+ * Every file read, kept once per name for good: the caller holds the pointer for as long as the radio runs, so nothing here
+ * is ever freed. A list rather than a fixed table, so a name is never read twice (no copy outside a table that is full).
+ * files_lock guards the list; a node is complete before it is linked, and never unlinked.
+ */
+struct kept_file {
+	struct kept_file *next;
 	char name[64];
 	uint8_t *data;
 	uint64_t size;
-} kept[WIFI_FILES_KEPT];
+};
+static struct kept_file *kept;
+
+/* the file kept under this name, or NULL; files_lock held */
+static struct kept_file *
+kept_find(const char *name)
+{
+	struct kept_file *k;
+
+	LCK_MTX_ASSERT(&files_lock, LCK_MTX_ASSERT_OWNED);
+	for (k = kept; k != NULL; k = k->next) {
+		if (strcmp(k->name, name) == 0) {
+			return k;
+		}
+	}
+	return NULL;
+}
 
 static int
 root_file(const char *path, uint8_t **data, uint64_t *size)
@@ -128,8 +149,8 @@ const uint8_t *
 starlte_wifi_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out)
 {
 	char base[96] = WIFI_DIR_DEFAULT, path[192];
-	const uint8_t *found = NULL;
-	uint8_t *data = NULL, *result;
+	struct kept_file *k, *node;
+	uint8_t *data = NULL;
 	uint64_t length = 0;
 	uint32_t steps = 0;
 	int e;
@@ -142,7 +163,7 @@ starlte_wifi_image_file(const char *dir, const char *name, uint64_t *size, int *
 		*disk_out = 0;
 	}
 	if (dir == NULL || strcmp(dir, "fw") != 0 || name == NULL || name[0] == 0 || strchr(name, '/') != NULL ||
-	    strlen(name) >= sizeof(kept[0].name)) {
+	    strlen(name) >= sizeof(((struct kept_file *)NULL)->name)) {
 		return NULL;
 	}
 	if (strcmp(name, "network") == 0 && dt_network_length != 0) {
@@ -150,16 +171,12 @@ starlte_wifi_image_file(const char *dir, const char *name, uint64_t *size, int *
 		return dt_network;
 	}
 	lck_mtx_lock(&files_lock);
-	for (unsigned i = 0; i < WIFI_FILES_KEPT; i++) {
-		if (kept[i].data != NULL && strcmp(kept[i].name, name) == 0) {
-			*size = kept[i].size;
-			found = kept[i].data;
-			break;
-		}
+	if ((k = kept_find(name)) != NULL) {
+		*size = k->size;
 	}
 	lck_mtx_unlock(&files_lock);
-	if (found != NULL) {
-		return found;
+	if (k != NULL) {
+		return k->data;
 	}
 	if (!root_there()) {
 		printf("wifi: %s: no root filesystem\n", name);
@@ -172,24 +189,25 @@ starlte_wifi_image_file(const char *dir, const char *name, uint64_t *size, int *
 		return NULL;
 	}
 	printf("wifi: %s: %llu bytes\n", path, length);
-	result = data;
+	node = kalloc_type(struct kept_file, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	strlcpy(node->name, name, sizeof(node->name));
+	node->data = data;
+	node->size = length;
 	lck_mtx_lock(&files_lock);
-	for (unsigned i = 0; i < WIFI_FILES_KEPT; i++) {
-		if (kept[i].data == NULL) {
-			strlcpy(kept[i].name, name, sizeof(kept[i].name));
-			kept[i].size = length;
-			kept[i].data = data;
-			data = NULL;
-			break;
-		}
+	if ((k = kept_find(name)) == NULL) {
+		node->next = kept;
+		kept = node;
+		k = node;
+		node = NULL;
 	}
 	lck_mtx_unlock(&files_lock);
-	if (data != NULL) {
-		/* the table is full (it is not, with brcmfmac's handful of files): the caller still gets it, kept for good */
-		printf("wifi: %s: kept outside the table\n", name);
+	if (node != NULL) {
+		/* another caller read the same file meanwhile and kept it first: theirs is the one, this copy goes */
+		kfree_data(node->data, (vm_size_t)node->size);
+		kfree_type(struct kept_file, node);
 	}
-	*size = length;
-	return result;
+	*size = k->size;
+	return k->data;
 }
 
 /* Scion's VENDOR reader (ext4 on UFS): not on this tree */
