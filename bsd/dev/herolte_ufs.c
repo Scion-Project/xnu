@@ -1175,7 +1175,7 @@ herolte_log_thread(__unused void *arg, __unused wait_result_t wr)
 }
 
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
-/* Every 15 s for 10 minutes: is the root still being read? */
+/* Every 15 s for 10 minutes: is the root still being read? A diagnostic: only with boot-arg ufshb=1. */
 static void
 starlte_ufs_heartbeat(__unused void *arg, __unused wait_result_t wr)
 {
@@ -1195,7 +1195,9 @@ herolte_log_start(void)
 	uint32_t on = 1;
 	thread_t thread;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
-	if (kernel_thread_start(starlte_ufs_heartbeat, NULL, &thread) == KERN_SUCCESS) {
+	uint32_t hb = 0;
+	if (PE_parse_boot_argn("ufshb", &hb, sizeof(hb)) && hb != 0 &&
+	    kernel_thread_start(starlte_ufs_heartbeat, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 	if (!su.writable) {

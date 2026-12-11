@@ -4,7 +4,7 @@
  *
  * The phone has no debugger and daemons log nowhere readable. Every
  * interval a kernel thread prints, for each process named in boot-arg
- * sweetsample (comma separated, default "SpringBoard,backboardd"; "-" = off)
+ * sweetsample (comma separated, e.g. "SpringBoard,backboardd"; off without it or with "-")
  * and for each of its threads, the user pc/lr/sp and a frame-pointer
  * backtrace as "SMP name[pid] tN pc ... lr ... bt ..." (header line with the
  * shared region slide and the main binary's mach header, to symbolicate
@@ -66,10 +66,9 @@ static void
 sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	static int chan;
-	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
-		strlcpy(sweet_sample_names, "SpringBoard,backboardd", sizeof(sweet_sample_names));
-	}
-	if (sweet_sample_names[0] == '-') {
+	/* a diagnostic: off unless asked for (sweetsample=SpringBoard,backboardd was the old default; "-" stays off too) */
+	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names)) ||
+	    sweet_sample_names[0] == 0 || sweet_sample_names[0] == '-') {
 		return;
 	}
 #if defined(ARM64_BOARD_CONFIG_STARLTE)

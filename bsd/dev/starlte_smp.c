@@ -108,7 +108,8 @@ static void st_top_mem(void);
  * Which processes use the CPU (the S7 and S9 ports found a Bluetooth audio plug-in polling a
  * missing daemon at 300-460% of the CPUs): every 10 s, each process's CPU time (task, user +
  * system) against the last snapshot, the eight busiest as a percentage of one core:
- * "STARLTE TOP (10 s, all 812%): backboardd[60] 95% ...". Boot-arg startop=0: off.
+ * "STARLTE TOP (10 s, all 812%): backboardd[60] 95% ...". Off by default: boot-arg startop=1 (or
+ * sweetspeed&16384, whose profiler reports with it) turns it on.
  */
 #define ST_TOP_PROCS 640
 static struct st_top_entry {
@@ -181,7 +182,8 @@ st_prof_region(int pid, uint64_t pc)
 static void
 st_top(void)
 {
-	uint32_t on = 1;
+	/* a diagnostic: off unless asked for (startop=1), or the profiler it reports for is on (sweetspeed&16384) */
+	uint32_t on = (sweet_speed_flags() & SWEET_SPEED_PROF) != 0;
 	PE_parse_boot_argn("startop", &on, sizeof(on));
 	if (!on) {
 		return;
