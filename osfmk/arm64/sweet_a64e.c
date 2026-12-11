@@ -41,7 +41,6 @@
 #include <kern/clock.h>
 #include <os/atomic_private.h>
 
-bool sweet_a64e_emulate(arm_saved_state_t *state, uint32_t instr);
 /* sweet_a64e_fp.s: one FP add/sub of `size` (1 = H, 2 = S, 3 = D) under fpcr. */
 extern uint64_t sweet_a64e_fp_addsub(uint64_t a, uint64_t b, uint32_t op_size, uint32_t fpcr,
     uint32_t *fpsr);
@@ -49,8 +48,6 @@ extern uint64_t sweet_a64e_fp_addsub(uint64_t a, uint64_t b, uint32_t op_size, u
 uint64_t sweet_a64e_counts[8];
 
 /* Traps by process, for the STARLTE TOP report (bsd/dev/starlte_smp.c): a small open table. */
-#define SWEET_A64E_PIDS 32
-struct sweet_a64e_pid { int pid; uint64_t count; };
 struct sweet_a64e_pid sweet_a64e_pids[SWEET_A64E_PIDS];
 extern int proc_selfpid(void);
 
@@ -99,6 +96,8 @@ extern int proc_selfpid(void);
  * retried (the A55 runs it) instead of ending in SIGILL.
  */
 #include <arm64/sweet_speed.h>
+#include <arm64/sweet_a64e.h>
+#include <arm64/sweet_prof.h>
 
 /*
  * The hang watchdog's sign of life from user space (boot-arg sweetwdog, bsd/dev/herolte_ufs.c): the watchdog's check
@@ -125,8 +124,6 @@ sweet_speed_flags(void)
 /* Where the non-LSE emulations come from (PAC*, PACGA, FJCVTZS, FCADD, DOT, DIT, LRCPC2, LDRA ...): an
  * open table of user PCs with the instruction word, racy counts like the LSE sites below, read and reset
  * by the STARLTE A64E hot report (bsd/dev/starlte_smp.c). */
-#define SWEET_A64E_SITES 512
-struct sweet_a64e_site { uint64_t pc, count; uint32_t insn; };
 struct sweet_a64e_site sweet_a64e_sites[SWEET_A64E_SITES];
 
 static void
@@ -569,7 +566,6 @@ uint64_t sweet_lse_counts[4];   /* CAS, CASP, LD<op>/SWP, LDAPR */
  */
 uint64_t sweet_a55_retries;
 bool sweet_a55_native_m3_lacks(uint32_t w);
-bool sweet_a55_retry_ok(uint32_t w, thread_t th, uint64_t pc);
 bool
 sweet_a55_native_m3_lacks(uint32_t w)
 {
@@ -645,6 +641,7 @@ uint64_t sweet_m3_unpins;        /* soft pins released (sweetm3unpin) */
  */
 enum { SM3R_LDOP, SM3R_CAS, SM3R_CASP, SM3R_SWP, SM3R_LDAPR, SM3R_FP16, SM3R_FCADD, SM3R_FCMLA,
        SM3R_DOT, SM3R_RDM, SM3R_I8MM, SM3R_BF16, SM3R_SHA3, SM3R_JSCVT, SM3R_FHM, SM3R_OTHER, SM3R_N };
+_Static_assert(SM3R_N == SWEET_M3_RESIDUAL_N, "sweet_m3_residual: <arm64/sweet_a64e.h> says how many");
 uint64_t sweet_m3_residual[SM3R_N];
 const char * const sweet_m3_residual_name[SM3R_N] = {
     "ldop", "cas", "casp", "swp", "ldapr", "fp16", "fcadd", "fcmla",
@@ -685,7 +682,6 @@ sweet_m3_classify(uint32_t w)
 	return SM3R_OTHER;
 }
 
-void sweet_m3_residual_note(uint32_t w);
 void
 sweet_m3_residual_note(uint32_t w)
 {
@@ -726,9 +722,6 @@ sweet_pin_hash(thread_t th)
 {
 	return (unsigned)((((uintptr_t)th) >> 4) * 0x9E3779B1u) % SWEET_PIN_SLOTS;
 }
-
-void sweet_m3_pin_note(thread_t th);
-void sweet_m3_unpin_check(thread_t th);
 
 void
 sweet_m3_pin_note(thread_t th)
@@ -779,8 +772,6 @@ sweet_m3_unpin_check(thread_t th)
 /* Where the traps come from: an open table of user PCs (racy counts are fine), read and reset by the
  * STARLTE TOP report (bsd/dev/starlte_smp.c). Shared-cache PCs are the same in every process; a main binary's
  * (0x1...) are not, so the site keeps the pid that last trapped there ("pc:count@pid" in "STARLTE LSE hot"). */
-#define SWEET_LSE_SITES 512
-struct sweet_lse_site { uint64_t pc, count; int pid; };     /* pid: the last process that trapped there */
 struct sweet_lse_site sweet_lse_sites[SWEET_LSE_SITES];
 extern int task_pid(task_t);
 
@@ -1082,12 +1073,10 @@ emulate_fp16_m3(arm_saved_state_t *ss, uint32_t w)
 }
 
 static bool sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w);
-extern uint64_t sweet_emu_n[2], sweet_emu_abs[2];
 bool
 sweet_a64e_emulate(arm_saved_state_t *ss, uint32_t w)
 {
 	/* time spent emulating, LSE/LRCPC vs the rest (the SWEET PROF emu line): only while the profiler is on (sweetspeed&16384) */
-	extern uint32_t sweet_prof_on;
 	if (__probable(!os_atomic_load(&sweet_prof_on, relaxed))) {
 		return sweet_a64e_emulate_inner(ss, w);
 	}

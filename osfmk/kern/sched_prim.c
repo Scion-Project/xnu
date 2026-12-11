@@ -131,6 +131,9 @@
 #include <stdatomic.h>
 #include <os/atomic_private.h>
 #include <os/log.h>
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+#include <arm64/sweet_prof.h>      /* sweet_prof_running_setup */
+#endif
 
 
 struct sched_statistics PERCPU_DATA(sched_stats);
@@ -3858,7 +3861,6 @@ thread_dispatch(
 			 */
 			kperf_running_setup(processor, processor->last_dispatch);
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
-			extern void sweet_prof_running_setup(processor_t, uint64_t);
 			sweet_prof_running_setup(processor, processor->last_dispatch);
 #endif
 		}

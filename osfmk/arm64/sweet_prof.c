@@ -17,17 +17,17 @@
 #include <kern/timer_call.h>
 #include <kern/processor.h>
 #include <arm64/sweet_speed.h>
+#include <arm64/sweet_a64e.h>
+#include <arm64/sweet_prof.h>
 #include <stdint.h>
 
 #if !defined(ARM64_BOARD_CONFIG_SWEET) && !defined(ARM64_BOARD_CONFIG_A5XELTE)
 /* other machine configurations: the hooks exist (processor.c, sched_prim.c) and do nothing */
-void sweet_prof_expire(timer_call_param_t p0, timer_call_param_t p1);
 void
 sweet_prof_expire(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
 {
 }
 
-void sweet_prof_running_setup(processor_t processor, uint64_t now);
 void
 sweet_prof_running_setup(__unused processor_t processor, __unused uint64_t now)
 {
@@ -121,7 +121,6 @@ sweet_prof_sample(void)
 	sp_add(sp_key(kern, pid, pc) | (m3 ? SP_M3 : 0) | ((uint64_t)(cdp->cpu_number & 7) << 59));
 }
 
-void sweet_prof_expire(timer_call_param_t p0, timer_call_param_t p1);
 void
 sweet_prof_expire(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
 {
@@ -134,7 +133,6 @@ sweet_prof_expire(__unused timer_call_param_t p0, __unused timer_call_param_t p1
 }
 
 /* sched_prim.c thread_dispatch: a CPU leaves idle */
-void sweet_prof_running_setup(processor_t processor, uint64_t now);
 void
 sweet_prof_running_setup(processor_t processor, uint64_t now)
 {
@@ -145,7 +143,6 @@ sweet_prof_running_setup(processor_t processor, uint64_t now)
 	}
 }
 
-void sweet_prof_init(void);
 void
 sweet_prof_init(void)
 {
@@ -171,7 +168,6 @@ sp_cmp(const void *a, const void *b)
 #define SP_PIDS 64
 static struct sp_slot sp_sorted[SP_SLOTS];
 
-void sweet_prof_report(uint64_t window_ns, void (*namefn)(int pid, char *buf, int size), void (*regionfn)(int pid, uint64_t pc));
 void
 sweet_prof_report(uint64_t window_ns, void (*namefn)(int pid, char *buf, int size), void (*regionfn)(int pid, uint64_t pc))
 {
@@ -187,7 +183,6 @@ sweet_prof_report(uint64_t window_ns, void (*namefn)(int pid, char *buf, int siz
 	if (!sweet_prof_on) {
 		return;
 	}
-	extern uint64_t sweet_a55_retries;
 	printf("SWEET PROF emu: lse %llu x %llu ns = %llu ms, a64e %llu x %llu ns = %llu ms (in %llu ms); a55 retries %llu\n",
 	    en[0], en[0] ? ens[0] / en[0] : 0, ens[0] / NSEC_PER_MSEC, en[1], en[1] ? ens[1] / en[1] : 0,
 	    ens[1] / NSEC_PER_MSEC, window_ns / NSEC_PER_MSEC, sweet_a55_retries);

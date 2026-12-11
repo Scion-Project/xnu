@@ -25,6 +25,8 @@
 #include <sys/hakios.starlte_smp.h>
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
+#include <arm64/sweet_a64e.h>
+#include <arm64/sweet_prof.h>
 
 /* Project Starbite: the console's banner (ASCII only). */
 void
@@ -224,7 +226,6 @@ st_top(void)
 			}
 			printf("%s\n", line);
 			st_top_a64e(window_ns);
-			extern void sweet_prof_report(uint64_t, void (*)(int, char *, int), void (*)(int, uint64_t));
 			sweet_prof_report(window_ns, proc_name, st_prof_region);
 			st_top_mem();
 		}
@@ -273,9 +274,6 @@ st_top_mem(void)
 }
 
 /* arm64e instructions emulated in the window (osfmk/arm64/sweet_a64e.c), and by whom */
-struct sweet_a64e_pid { int pid; uint64_t count; };
-extern uint64_t sweet_a64e_counts[8];
-extern struct sweet_a64e_pid sweet_a64e_pids[32];
 
 static void
 st_top_a64e(uint64_t window_ns)
@@ -313,8 +311,6 @@ st_top_a64e(uint64_t window_ns)
 	printf("%s\n", line);
 
 	/* the hottest non-LSE emulated PCs of the window, with their instruction words */
-	struct sweet_a64e_site { uint64_t pc, count; uint32_t insn; };
-	extern struct sweet_a64e_site sweet_a64e_sites[512];
 	char ahot[400];
 	int an = snprintf(ahot, sizeof(ahot), "STARLTE A64E hot:");
 	for (unsigned k = 0; k < 10; k++) {
@@ -338,7 +334,6 @@ st_top_a64e(uint64_t window_ns)
 	bzero(sweet_a64e_sites, sizeof(sweet_a64e_sites));
 
 	/* of which LSE/LRCPC on the Mongoose M3s, and threads pinned to an A55 for another instruction */
-	extern uint64_t sweet_lse_counts[4], sweet_m3_pins, sweet_m3_unpins;
 	static uint64_t lse_last[4], pins_last;
 	uint64_t ld[4];
 	for (unsigned i = 0; i < 4; i++) {
@@ -353,8 +348,6 @@ st_top_a64e(uint64_t window_ns)
 
 	/* per-class residual: every non-ARMv8.0 insn an M3 still ran this window (0 => fully rewritten) */
 	{
-		extern uint64_t sweet_m3_residual[16];
-		extern const char * const sweet_m3_residual_name[16];
 		static uint64_t resid_last[16];
 		char rl[400]; int rn2 = snprintf(rl, sizeof(rl), "STARLTE M3 RESIDUAL (%llus):", window_ns / NSEC_PER_SEC);
 		int any = 0;
@@ -370,8 +363,6 @@ st_top_a64e(uint64_t window_ns)
 	}
 
 	/* the hottest trapping PCs of the window */
-	struct sweet_lse_site { uint64_t pc, count; int pid; };
-	extern struct sweet_lse_site sweet_lse_sites[512];
 	char hot[400];
 	int hn = snprintf(hot, sizeof(hot), "STARLTE LSE hot:");
 	for (unsigned k = 0; k < 10; k++) {

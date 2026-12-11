@@ -106,6 +106,7 @@ extern void proc_selfname(char *buf, int size);
 #include <arm64/mte_xnu.h>
 #endif /* HAS_MTE */
 #include <arm64/sweet_speed.h>
+#include <arm64/sweet_a64e.h>
 
 
 
@@ -167,7 +168,6 @@ static void sleh_interrupt_handler_prologue(arm_saved_state_t *, unsigned int ty
 static void sleh_interrupt_handler_epilogue(void);
 
 static void handle_svc(arm_saved_state_t *);
-extern volatile uint32_t sweet_wdog_mark;       /* osfmk/arm64/sweet_a64e.c: 0 while the hang watchdog waits for a system call */
 static void handle_mach_absolute_time_trap(arm_saved_state_t *);
 static void handle_mach_continuous_time_trap(arm_saved_state_t *);
 
@@ -1007,7 +1007,6 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 	/* sweet: soft M3 pins (sweetm3unpin=N ms, sweet_a64e.c): release a pinned thread N ms later */
 	if (is_user && __improbable(thread->bound_processor != PROCESSOR_NULL)) {
-		extern void sweet_m3_unpin_check(thread_t);
 		sweet_m3_unpin_check(thread);
 	}
 #endif
@@ -1333,9 +1332,8 @@ handle_uncategorized(arm_saved_state_t *state)
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 	/* arm64e (ARMv8.3+) instructions these cores lack: sweet_a64e.c. */
 	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
-		extern bool sweet_a64e_emulate(arm_saved_state_t *, uint32_t);
 		if (sweet_a64e_emulate(state, instr)) {
-			extern void sweet_m3_residual_note(uint32_t); sweet_m3_residual_note(instr); /*sm3r-emul*/
+			sweet_m3_residual_note(instr); /*sm3r-emul*/
 			return;
 		}
 		/*
@@ -1344,13 +1342,11 @@ handle_uncategorized(arm_saved_state_t *state)
 		 * instruction again there, instead of a SIGILL.
 		 */
 		if ((__builtin_arm_rsr64("MIDR_EL1") >> 24) == 0x53) {
-			extern uint64_t sweet_m3_pins;
 			int cpu = (int)(thread_tid(current_thread()) % 4);
 			processor_t little = cpu_to_processor(cpu);
 			if (little != PROCESSOR_NULL) {
 				sweet_m3_pins++; sweet_m3_residual_note(instr); /*sm3r-pin*/
 				thread_bind(little);
-				extern void sweet_m3_pin_note(thread_t);
 				sweet_m3_pin_note(current_thread());
 				/*
 				 * Pin diagnostics (boot-arg sweetspeed&16): one line per pin for the first 64, then at most one per
@@ -1378,9 +1374,8 @@ handle_uncategorized(arm_saved_state_t *state)
 			}
 		} else {
 			/* trapped on an M3, migrated to an A55 before the checks above: run it again here */
-			extern bool sweet_a55_retry_ok(uint32_t, thread_t, uint64_t);
 			if (sweet_a55_retry_ok(instr, current_thread(), get_saved_state_pc(state))) {
-				extern void sweet_m3_residual_note(uint32_t); sweet_m3_residual_note(instr); /*sm3r-retry*/
+				sweet_m3_residual_note(instr); /*sm3r-retry*/
 				return;
 			}
 		}

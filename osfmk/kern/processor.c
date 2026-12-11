@@ -105,6 +105,9 @@
 #include <mach/mach_host_server.h>
 #include <mach/processor_set_server.h>
 #include <san/kcov.h>
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+#include <arm64/sweet_prof.h>      /* sweet_prof_expire: the running timer's profiler tick */
+#endif
 
 #endif /* !SCHED_TEST_HARNESS */
 
@@ -214,9 +217,6 @@ pset_is_primary(pset_id_t pset_id)
 #if !SCHED_TEST_HARNESS
 
 struct processor        PERCPU_DATA(processor);
-#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
-extern void sweet_prof_expire(timer_call_param_t, timer_call_param_t);
-#endif
 static timer_call_func_t running_timer_funcs[] = {
 	[RUNNING_TIMER_QUANTUM] = thread_quantum_expire,
 	[RUNNING_TIMER_PREEMPT] = thread_preempt_expire,

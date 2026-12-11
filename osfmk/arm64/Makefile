@@ -54,6 +54,8 @@ EXPORT_MD_LIST = \
 	monotonic.h \
 	proc_reg.h \
 	sweet_early.h \
+	sweet_a64e.h \
+	sweet_prof.h \
 	sweet_speed.h \
 	asm.h \
 	speculation.h \
