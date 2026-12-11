@@ -1133,11 +1133,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		if (interval == 0) {
 			nanoseconds_to_absolutetime(16666667ULL, &interval);
 		}
-		next = next == 0 ? t + interval : next + interval;
-		if (next <= t + interval / 8) {
-			next = t + interval / 8;        /* late (a long present): no burst, just the next one soon */
+		if (next == 0) {
+			next = now + interval;
+		} else {
+			next += interval;
 		}
-		sender->wakeAtTime(next);
+		/* If a long present or GPU wait pushed us past the deadline, advance on the
+		 * 60 Hz grid instead of resetting to t + interval/8 (which broke phase and
+		 * fired a premature tick 2 ms later). Zero leeway avoids timer coalescing. */
+		while (next <= t + interval / 8) {
+			next += interval;
+		}
+		sender->wakeAtTime(kIOTimeOptionsWithLeeway, next, 0);
 		return;
 	}
 #endif
