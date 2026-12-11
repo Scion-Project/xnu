@@ -45,6 +45,13 @@
 #include <machine/atomic.h>
 #include <sys/msgbuf.h>
 #include <sys/hakios.input.h>
+#include <sys/hakios.a5xelte_emmc.h>
+#include <sys/hakios.herolte_ufs.h>
+#include <sys/hakios.starlte_sd.h>
+#include <sys/hakios.starlte_smp.h>
+#include <sys/hakios.starlte_warm.h>
+#include <sys/hakios.sweet_media.h>
+#include <sys/hakios.sweet_sample.h>
 #include <sys/hakios.xnu.h>
 #include "herolte_ufs_wfilter.h"
 
@@ -603,7 +610,6 @@ hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint6
  * write cache synced, so that what this kernel wrote is on the flash and the host has no command in flight when the
  * next kernel takes it over. 0, or EBUSY when the lock stays taken for 2 s (the caller then resets the phone).
  */
-int starlte_ufs_hold_for_handoff(void);
 int
 starlte_ufs_hold_for_handoff(void)
 {
@@ -952,9 +958,6 @@ static const struct cdevsw herolte_ufs_cdevsw = {
  * ring offset of byte n = n % ring size. Read it from TWRP with
  * tools/herolte-log-pull.py. Needs ufsrw=1; boot-arg herolog=0 disables it.
  */
-extern void a5xelte_log_snapshot(const char **ring, uint32_t *size, uint64_t *total);
-extern void sweet_sample_start(void);
-
 struct herolte_log_header {
 	char magic[8];
 	uint32_t version, size;
@@ -1027,7 +1030,6 @@ herolte_log_setup(void)
 	herolte_log_first = su.first_block + su.nblocks - (1 + rsize / UFS_BLOCK);
 }
 
-void herolte_log_flush_now(void);
 void
 herolte_log_flush_now(void)
 {
@@ -1202,7 +1204,6 @@ starlte_panic_to_recovery(void)
  * the pmsg ring (the loader appends its own lines after them), so that TWRP shows how far a warm restart got whatever
  * ends it. Nothing when the ring was not mapped (no sweetreboot=, sweetwdog= or console mapping at boot).
  */
-void starlte_pmsg_note(const char *hdr);
 void
 starlte_pmsg_note(const char *hdr)
 {
@@ -1214,7 +1215,6 @@ starlte_pmsg_note(const char *hdr)
  * ring is started again). For the warm restart's steps once interrupts are off, when printf may not be called (XNU
  * panics "Console I/O from interrupt-disabled context"). Nothing when the ring was not mapped.
  */
-void starlte_pmsg_append(const char *s);
 void
 starlte_pmsg_append(const char *s)
 {
@@ -1284,8 +1284,6 @@ starlte_reset_normal(void)
 		__asm__ volatile ("wfe");
 	}
 }
-
-extern void starlte_warm_from_restart(void);   /* bsd/dev/starlte_warm.c */
 
 static int
 starlte_halt_restart(unsigned int type)
@@ -1414,7 +1412,6 @@ starlte_reboot_timer_thread(__unused void *arg, __unused wait_result_t wr)
 	    secs, herolte_log_started ? "did not reset in 60 s" : "never started");
 	{
 		/* sdlog=1: the whole kernel log ring to the card's test range too (starlte_sd.c) */
-		extern int starlte_sd_dump_log(const void *, uint32_t, uint32_t);
 		int lr = starlte_sd_dump_log(msgbufp->msg_bufc, (uint32_t)msgbufp->msg_size, (uint32_t)msgbufp->msg_bufx);
 		printf("HEROLTE LOG: kernel log to card: %d\n", lr);
 	}
@@ -1658,7 +1655,6 @@ starlte_reboot_recovery(void)
 
 /* iOS 27 on STARLTE: the USB console's "return" (bsd/dev/starlte_usbcon.c loader_return):
  * the dump file, the log flushed, then the reset into TWRP, as sweetreboot does. */
-void starlte_return_to_recovery(void);
 void
 starlte_return_to_recovery(void)
 {
@@ -1721,7 +1717,6 @@ starlte_ufs_heartbeat(__unused void *arg, __unused wait_result_t wr)
 		(void)tsleep(&chan, PZERO, "ufshb", 15 * hz);
 		printf("HEROLTE UFS: hb %d: %llu cmds, last lba 0x%llx, busy 0x%x, dbr 0x%x\n",
 		    i, su.ncmds, su.last_lba, su.busy, ufs_rd(REG_UTRLDBR));
-		extern void starlte_brand_banner(bool full);
 		starlte_brand_banner(false);
 	}
 }
@@ -1820,9 +1815,6 @@ restore:
 }
 #endif
 
-/* iokit/Kernel/arm/SweetMedia.cpp */
-extern void sweet_media_publish(uint64_t bytes);
-
 static int
 herolte_ufs_init(void)
 {
@@ -1920,8 +1912,6 @@ herolte_ufs_init(void)
 }
 
 /* Boot-arg ufsprobe=1: print the host state and the LUN 0 GPT. Read only. */
-void herolte_ufs_probe(void);
-
 void
 herolte_ufs_probe(void)
 {
@@ -2010,8 +2000,6 @@ herolte_ufs_probe(void)
 }
 
 /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
-int herolte_ufs_rootdev(dev_t *dev);
-
 int
 herolte_ufs_rootdev(dev_t *dev)
 {

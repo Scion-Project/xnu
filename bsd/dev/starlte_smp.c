@@ -22,11 +22,9 @@
 #include <vm/vm_kern_xnu.h>     /* 11417: kmem_alloc_contig, KMA_* */
 #include <vm/pmap.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.starlte_smp.h>
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
-
-void starlte_smp_probe(void);
-void starlte_brand_banner(bool full);
 
 /* Project Starbite: the console's banner (ASCII only). */
 void
@@ -70,8 +68,6 @@ static const uint32_t st_park[] = {
 };
 
 /* Clock of the calling core: PMU cycle counter against the 26 MHz timer. */
-void starlte_cpu_clock_report(void);
-
 void
 starlte_cpu_clock_report(void)
 {

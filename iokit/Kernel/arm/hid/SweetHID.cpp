@@ -23,6 +23,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSArray.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.sweet_hid.h>
 
 #include "IOHIDEventService.h"
 #include "IOHIDEventServiceUserClient.h"

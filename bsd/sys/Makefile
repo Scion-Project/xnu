@@ -255,8 +255,21 @@ XNU_ONLY_EXPORTS = \
 	file_internal.h \
 	filedesc.h \
 	guarded.h \
+	hakios.a5xelte_emmc.h \
+	hakios.a5xelte_keys.h \
 	hakios.charger.h \
+	hakios.herolte_ufs.h \
 	hakios.sensors.h \
+	hakios.starlte_rtc.h \
+	hakios.starlte_sd.h \
+	hakios.starlte_smp.h \
+	hakios.starlte_touch.h \
+	hakios.starlte_usbcon.h \
+	hakios.starlte_warm.h \
+	hakios.starlte_wifi.h \
+	hakios.sweet_hid.h \
+	hakios.sweet_media.h \
+	hakios.sweet_sample.h \
 	kern_memorystatus_xnu.h \
 	mount_internal.h \
 	munge.h \

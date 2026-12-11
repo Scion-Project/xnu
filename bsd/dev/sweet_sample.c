@@ -22,9 +22,9 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#include <sys/hakios.starlte_touch.h>
+#include <sys/hakios.sweet_sample.h>
 #include <sys/hakios.xnu.h>
-
-extern void sweet_sample_start(void);
 
 static char sweet_sample_names[128];
 
@@ -104,7 +104,6 @@ struct sweet_burst_rec {
 };
 extern unsigned sweet_sample_burst(task_t task, struct sweet_burst_rec *tab, unsigned slots, uint64_t *tids, char (*names)[24],
     unsigned max_threads);
-extern unsigned long long starlte_touch_script_t0;      /* bsd/dev/starlte_touch.c */
 extern uint64_t sweet_sample_slide(task_t task, uint64_t *mh);
 
 #define SWEET_BURST_SLOTS 1024

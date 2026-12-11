@@ -58,9 +58,9 @@
 #include <libkern/libkern.h>
 #include <libkern/crc.h>
 #include <sys/hakios.exynos_acpm.h>
+#include <sys/hakios.starlte_sd.h>
+#include <sys/hakios.sweet_sample.h>
 #include <sys/hakios.xnu.h>
-
-extern void sweet_sample_start(void);
 
 #define SD_PA           0x11500000UL
 #define SD_SIZE         0x2000UL
@@ -816,7 +816,6 @@ sd_write_sectors(uint64_t sector, uint32_t count, const void *src)
  * reads megabytes of log instead of pmsg's 16 KiB tail. Block 0: "SBLOG001", ring size, write
  * index, length; then the ring. Only on the 128 GB card (249999360 sectors), only that range.
  */
-int starlte_sd_dump_log(const void *ring, uint32_t size, uint32_t bufx);
 int
 starlte_sd_dump_log(const void *ring, uint32_t size, uint32_t bufx)
 {
@@ -1480,8 +1479,6 @@ static const struct cdevsw starlte_sd_cdevsw = {
 };
 
 /* Root device for rd=sdroot0 (IOFindBSDRoot): the sdroot= range, read-only. */
-int starlte_sd_rootdev(dev_t *dev);
-
 int
 starlte_sd_rootdev(dev_t *dev)
 {
@@ -1582,8 +1579,6 @@ probe_store(uint64_t p2, uint8_t *buf, char *sum, size_t sumlen)
 	snprintf(sum + strlen(sum), sumlen - strlen(sum), " p2 SBSTORE2 %u ent used %llu hdr %s dir %s", n, used,
 	    hok ? "ok" : "BAD", dok ? "ok" : "BAD");
 }
-
-void starlte_sd_probe(void);
 
 void
 starlte_sd_probe(void)

@@ -45,6 +45,7 @@
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
 #include <sys/hakios.input.h>
+#include <sys/hakios.starlte_wifi.h>
 #include <sys/hakios.xnu.h>
 #include <vm/vm_kern_xnu.h>
 
@@ -123,7 +124,6 @@ root_there(void)
  * hakios_image_file() itself is bsd/dev/starlte_fw.c's: it looks in the device tree's /scion-firmware first (the files
  * that travel with the kernel, the sensor hub's) and asks here for what is not there.
  */
-const uint8_t *starlte_wifi_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 const uint8_t *
 starlte_wifi_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out)
 {
@@ -308,7 +308,6 @@ starlte_wifi_thread(__unused void *arg, __unused wait_result_t wr)
 }
 
 void starlte_wifi_dt_forget(void);     /* iokit/Kernel/starlte_wifi_dt.cpp */
-void starlte_wifi_init(void);
 void
 starlte_wifi_init(void)
 {

@@ -16,6 +16,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <sys/hakios.exynos_acpm.h>
+#include <sys/hakios.starlte_rtc.h>
 
 #define RTC_CTRL        0x00
 #define RTC_UPDATE      0x02
@@ -96,7 +97,6 @@ rtc_date(uint64_t t, uint32_t *y, uint32_t *mo, uint32_t *d, uint32_t *h, uint32
 
 
 /* seconds since 1970 for the platform expert's getGMTTimeOfDay(); 0 when neither boot-arg is given (the old answer) */
-long starlte_rtc_boot_time(void);
 
 long
 starlte_rtc_boot_time(void)

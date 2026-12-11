@@ -45,8 +45,10 @@
 #include <machine/machine_routines.h>
 #include <sys/hakios.cs47l93.h>
 #include <sys/hakios.exynos_abox.h>
+#include <sys/hakios.herolte_ufs.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.max98512.h>
+#include <sys/hakios.starlte_warm.h>
 #include <sys/hakios.xnu.h>
 #include <machine/atomic.h>
 #include <arm/caches_internal.h>
@@ -130,14 +132,10 @@ _Static_assert(sizeof(struct scion_reentry) == SCNR_SIZE, "scion_reentry size");
 #define WDT_SECONDS       60U
 #define WDT_COUNT         ((uint32_t)(WDT_SECONDS * 793457ULL / 1000))   /* 26 MHz / 256 / 128 */
 
-extern int starlte_ufs_hold_for_handoff(void);           /* herolte_ufs.c: its lock taken for good, the cache synced */
-extern void herolte_log_flush_now(void);
-extern void starlte_pmsg_note(const char *hdr);   /* herolte_ufs.c: a header + the console's tail into the pmsg ring */
 extern void a5xelte_gic_quiesce(void);                   /* pexpert/arm/pe_fiq.c */
 extern void hakios_shannon_quiesce(void);
 extern void hakios_usb_gadget_quiesce(void);
 extern void starlte_gpu_quiesce(char *out, size_t outlen);   /* bsd/dev/starlte_gpu.c: silent, says what it did */
-extern void starlte_pmsg_append(const char *s);   /* herolte_ufs.c: one line appended to the pmsg ring */
 
 static uint32_t warm_mode, warm_smp, warm_count;
 static volatile uint32_t warm_busy;
@@ -864,7 +862,6 @@ warm_start(uint32_t method, const char *args, bool whole_line, bool dry)
 }
 
 /* herolte_ufs.c starlte_halt_restart, kPERestartCPU: with sweetwarm=2 a restart iOS asked for is a warm one if it can be */
-void starlte_warm_from_restart(void);
 void
 starlte_warm_from_restart(void)
 {

@@ -21,8 +21,7 @@
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
-
-extern "C" void sweet_media_publish(uint64_t bytes);
+#include <sys/hakios.sweet_media.h>
 
 void
 sweet_media_publish(uint64_t bytes)

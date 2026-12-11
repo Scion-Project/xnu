@@ -391,7 +391,7 @@ IOPlatformExpert::sleepKernel(void)
 }
 
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
-extern "C" long starlte_rtc_boot_time(void);     /* bsd/dev/starlte_rtc.c: 0 unless sweetepoch= / rtc_pmic=1 */
+#include <sys/hakios.starlte_rtc.h>       /* bsd/dev/starlte_rtc.c: 0 unless sweetepoch= / rtc_pmic=1 */
 #endif
 
 long

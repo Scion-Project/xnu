@@ -56,6 +56,16 @@ extern "C" {
 #include <kdp/sk_core.h>
 #include <pexpert/device_tree.h>
 #include <kern/startup.h>
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+/* the Exynos boards' own drivers (bsd/dev), started and asked for the root below */
+#include <sys/hakios.a5xelte_emmc.h>
+#include <sys/hakios.a5xelte_keys.h>
+#include <sys/hakios.herolte_ufs.h>
+#include <sys/hakios.starlte_sd.h>
+#include <sys/hakios.starlte_smp.h>
+#include <sys/hakios.starlte_touch.h>
+#include <sys/hakios.starlte_wifi.h>
+#endif
 
 // how long to wait for matching root device, secs
 #if DEBUG
@@ -72,8 +82,6 @@ extern void di_root_ramfile(IORegistryEntry * entry);
 extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize);
 extern boolean_t cpuid_vmm_present(void);
 #if defined(ARM64_BOARD_CONFIG_A5XELTE)
-extern void a5xelte_emmc_probe(void);
-extern void a5xelte_keys_init(void);
 extern void a5xelte_touch_probe(void);
 #endif
 
@@ -807,12 +815,10 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	 * S6SY761 touch driver (starlte_touch.c); no S7 PMIC/GPU code.
 	 * Boot-arg ufsprobe=1: read-only UFS host state and LUN 0 GPT. */
 	{
-		extern void starlte_brand_banner(bool full);
 		starlte_brand_banner(true);
 	}
 	a5xelte_keys_init();
 	{
-		extern void starlte_touch_probe(void);
 		starlte_touch_probe();
 		/* Boot-arg tmu=1|2: the TMU's temperatures, read only (bsd/dev/hakios.exynos_tmu.c), before the
 		 * governor that reads them; off: nothing mapped, nothing read. */
@@ -825,7 +831,6 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		/* Boot-arg extra_ram_canary=1 (with extra_ram=1): the extra RAM's canary pages checked every 10 s (arm_vm_init.c). */
 		extern void hakios_extra_ram_canary_start(void);
 		hakios_extra_ram_canary_start();
-		extern void starlte_wifi_init(void);
 		starlte_wifi_init();       /* wifi_pcie=N: en0's options, then the link and (6) brcmfmac (bsd/dev/starlte_wifi.c) */
 		/* Boot-arg cam_s9=N: Scion's front camera driver (bsd/dev/hakios.exynos_camera.c; its lens with cam_af=N,
 		 * bsd/dev/hakios.ak737x.c); off: nothing mapped, nothing powered. */
@@ -855,8 +860,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		 * off: nothing mapped or written. */
 		extern void hakios_exynos_abox_init(void);
 		hakios_exynos_abox_init();
-		extern void starlte_smp_probe(void);   /* boot-arg starsmpprobe=1 */
-		starlte_smp_probe();
+		starlte_smp_probe();       /* boot-arg starsmpprobe=1 */
 		/* Mali-G72 read-only probe (bsd/dev/starlte_gpu.c), boot-arg stargpu=0 off. */
 		extern void starlte_gpu_probe(void);
 		starlte_gpu_probe();
@@ -867,7 +871,6 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	uint32_t sdprobe = 0;
 	PE_parse_boot_argn("sdprobe", &sdprobe, sizeof(sdprobe));
 	if (sdprobe) {
-		extern void starlte_sd_probe(void);
 		starlte_sd_probe();
 	}
 	}
@@ -875,14 +878,12 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	uint32_t ufsprobe = 0;
 	PE_parse_boot_argn("ufsprobe", &ufsprobe, sizeof(ufsprobe));
 	if (ufsprobe == 1) {
-		extern void herolte_ufs_probe(void);
 		herolte_ufs_probe();
 	}
 	}
 	/* rd=sdroot0: the sdroot= range of the microSD card (pN or lba:START,COUNT,
 	 * no default), read-only; UFS is never brought up. */
 	if (strcmp(rdBootVar, "sdroot0") == 0) {
-		extern int starlte_sd_rootdev(dev_t *dev);
 		OSSafeReleaseNULL(matching);
 		int sd_error = starlte_sd_rootdev(root);
 		if (sd_error) {
@@ -895,7 +896,6 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	}
 	/* rd=ufsroot0: the ufsroot= partition (default USERDATA), read-only. */
 	if (strcmp(rdBootVar, "ufsroot0") == 0) {
-		extern int herolte_ufs_rootdev(dev_t *dev);
 		OSSafeReleaseNULL(matching);
 		int ufs_error = herolte_ufs_rootdev(root);
 		if (ufs_error) {
@@ -932,12 +932,10 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	uint32_t ufsprobe = 0;
 	PE_parse_boot_argn("ufsprobe", &ufsprobe, sizeof(ufsprobe));
 	if (ufsprobe == 1) {
-		extern void herolte_ufs_probe(void);
 		herolte_ufs_probe();
 	}
 	}
 	if (strcmp(rdBootVar, "ufsroot0") == 0) {
-		extern int herolte_ufs_rootdev(dev_t *dev);
 		OSSafeReleaseNULL(matching);
 		int ufs_error = herolte_ufs_rootdev(root);
 		if (ufs_error) {
@@ -950,7 +948,6 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	}
 #endif
 	if (strcmp(rdBootVar, "emmcroot0") == 0) {
-		extern int a5xelte_emmc_rootdev(dev_t *dev);
 		OSSafeReleaseNULL(matching);
 		int emmc_error = a5xelte_emmc_rootdev(root);
 		if (emmc_error) {

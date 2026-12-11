@@ -33,11 +33,11 @@ extern unsigned long long sweet_fb_frames_shown;       /* iokit/Kernel/arm/Sweet
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.exynos_acpm.h>
+#include <sys/hakios.starlte_smp.h>
+#include <sys/hakios.starlte_touch.h>
+#include <sys/hakios.sweet_hid.h>
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
-
-extern void sweet_hid_touch(int finger, int down, int x, int y);
-void starlte_touch_probe(void);
 
 /*
  * Scion's touch findings (HakiOS hakios.s6sy761.c, xnu-8796), behind boot-args here (default: as before):
@@ -306,8 +306,6 @@ acpm_send(uint32_t cmd[4])
  * single-core level). Boot-arg starcpu=0: leave them; starcpu=LITTLE[,BIG] in kHz: those.
  * FREQ_GET answered 0 kHz on channel 0 earlier, so the result is judged by the clock survey.
  */
-extern void starlte_cpu_clock_report(void);
-
 static void
 st_cpu_dvfs(void)
 {
@@ -383,9 +381,6 @@ pmic_write(uint32_t type, uint32_t reg, uint8_t val)
  * same ACPM channel; the channel is looked up on first use if the touch
  * thread has not done it yet.
  */
-bool starlte_pmic_read(uint32_t type, uint32_t reg, uint8_t *val);
-bool starlte_pmic_write(uint32_t type, uint32_t reg, uint8_t val);
-
 static bool
 acpm_ready(void)
 {
@@ -411,8 +406,6 @@ starlte_pmic_write(uint32_t type, uint32_t reg, uint8_t val)
  * One ACPM DVFS request (cmd { domain, kHz, FREQ_REQ, 0 } on ipc channel index 0, as st_cpu_dvfs()):
  * for other drivers, the GPU's clock (domain g3d = 4) from bsd/dev/starlte_gpu.c.
  */
-bool starlte_acpm_dvfs(uint32_t domain, uint32_t khz);
-
 bool
 starlte_acpm_dvfs(uint32_t domain, uint32_t khz)
 {
@@ -432,10 +425,6 @@ starlte_acpm_dvfs(uint32_t domain, uint32_t khz)
  * numbers, so that the APM's mailbox has one client; no log line (the governor logs once a second). And the SRAM read, 32
  * bits, for the APM's fvmap: only above its faulting first pages (0x3000), read only.
  */
-bool starlte_acpm_dvfs_ready(void);
-bool starlte_acpm_dvfs_send(uint32_t cmd[4]);
-bool starlte_acpm_sram_read(uint32_t off, uint32_t *value);
-
 bool
 starlte_acpm_dvfs_ready(void)
 {
@@ -803,7 +792,6 @@ st_thread(__unused void *arg, __unused wait_result_t wr)
  * times had most of the script run before there was a UI). Swipes use finger 9 in panel pixels
  * through sweet_hid_touch(), like the real ones; Home goes through sweet_hid_key().
  */
-extern void sweet_hid_key(int key, int down);
 extern uint64_t sweet_fb_first_present;
 /* for sbca (backboardd), whose screenshots are to be timed like this script */
 SYSCTL_QUAD(_kern, OID_AUTO, sweet_first_present, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_fb_first_present,
@@ -1068,7 +1056,6 @@ st_con_numbers(const char *arg, int *v, unsigned most)
 	return n;
 }
 
-void hakios_input_console_touch(const char *arg);
 void
 hakios_input_console_touch(const char *arg)
 {
@@ -1102,7 +1089,6 @@ hakios_input_console_touch(const char *arg)
 	(void)st_con_start();
 }
 
-void hakios_input_console_button(const char *arg);
 void
 hakios_input_console_button(const char *arg)
 {

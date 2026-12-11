@@ -15,8 +15,9 @@
 #include <sys/hakios.exynos_abox.h>
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.max98512.h>
-
-extern void a5xelte_log_snapshot(const char **ring, uint32_t *size, uint64_t *total);
+#include <sys/hakios.a5xelte_emmc.h>
+#include <sys/hakios.herolte_ufs.h>
+#include <sys/hakios.starlte_usbcon.h>
 
 static void (*volatile starlte_usb_tap)(char c);
 static uint32_t starlte_usb_tap_lock;
@@ -43,7 +44,6 @@ tap_unlock(bool locked, uint64_t daif)
 }
 
 /* Called by a5xelte_log_append (bsd/dev/a5xelte_emmc.c) with every piece of console text. */
-void starlte_usb_tap_text(const char *c, int size);
 void
 starlte_usb_tap_text(const char *c, int size)
 {
@@ -92,7 +92,6 @@ loader_log_line(const char *line)
 }
 
 void loader_return(void);
-extern void starlte_return_to_recovery(void);
 void
 loader_return(void)
 {

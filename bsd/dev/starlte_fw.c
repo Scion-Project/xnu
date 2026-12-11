@@ -22,12 +22,10 @@
 #include <libkern/libkern.h>
 #include <pexpert/device_tree.h>
 #include <sys/hakios.input.h>
+#include <sys/hakios.starlte_wifi.h>
 #include <sys/systm.h>
 
 #define FIRMWARE_NODE   "/scion-firmware"
-
-/* bsd/dev/starlte_wifi.c: the radio's files, from a directory of the root filesystem; NULL at once without wifi_pcie=N */
-const uint8_t *starlte_wifi_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
 const uint8_t *
 hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out)

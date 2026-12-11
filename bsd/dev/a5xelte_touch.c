@@ -12,9 +12,9 @@
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.sweet_hid.h>
 #include <sys/hakios.xnu.h>
 
-extern void sweet_hid_touch(int finger, int down, int x, int y);
 void a5xelte_touch_probe(void);
 static bool a5touch_controller_init(void);
 static bool a5touch_report_packet(const uint8_t packet[34], unsigned *lines);
