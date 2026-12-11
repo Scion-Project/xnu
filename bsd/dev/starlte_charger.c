@@ -30,6 +30,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
@@ -195,17 +196,29 @@ starlte_charger_battery_dc(void)
 	return (int32_t)__atomic_load_n(&k_temp_dc, __ATOMIC_RELAXED);
 }
 
-/* for SweetBattery.cpp (sweetchg >= 1): struct starlte_chg_report in sys/hakios.charger.h */
+/*
+ * For SweetBattery.cpp (sweetchg >= 1): struct starlte_chg_report in sys/hakios.charger.h. chg_tick() (its thread call)
+ * fills a copy and publishes it whole under report_lock; starlte_chg_report() (SweetBattery's poll, thread context) copies
+ * it out under the same lock, so a reader never sees half of one tick and half of the next. report_lock is a leaf spin
+ * lock held only for the struct copy: chg_tick() takes it while it holds muic_bus_lock (starlte_muic.c), and nothing
+ * that holds report_lock takes another lock.
+ */
+static LCK_GRP_DECLARE(chg_report_grp, "starlte_chg_report");
+static LCK_SPIN_DECLARE(report_lock, &chg_report_grp);
 static struct starlte_chg_report report;
 
 int
 starlte_chg_report(struct starlte_chg_report *r)
 {
-	if (chg_mode < 1 || !report.valid) {
-		return -1;
+	int ret = -1;
+
+	lck_spin_lock(&report_lock);
+	if (chg_mode >= 1 && report.valid) {
+		*r = report;
+		ret = 0;
 	}
-	*r = report;
-	return 0;
+	lck_spin_unlock(&report_lock);
+	return ret;
 }
 
 /* ---- the chip -------------------------------------------------------------------------------------------------------- */
@@ -474,7 +487,7 @@ chg_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	/* what was read, for the console and for iOS */
 	k_type = st.type;
 	k_why = o.why;
-	k_temp_dc = in.temp_ok ? in.temp_dc : -2730;
+	__atomic_store_n(&k_temp_dc, in.temp_ok ? in.temp_dc : -2730, __ATOMIC_RELAXED);      /* read by the thermal governor */
 	k_chg_temp_dc = in.chg_temp_ok ? in.chg_temp_dc : -2730;
 	k_input_ma = (int)chg_input_ma_of(in.cnfg09);
 	k_charge_ma = (int)chg_charge_ma_of(in.cnfg02);
@@ -487,16 +500,20 @@ chg_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	k_vcell = (int)in.vcell_mv;
 	if (in.read_ok) {
 		unsigned d = in.dtls01 & 0xFu;
+		struct starlte_chg_report next;
 
-		report.type = st.type;
-		report.type_name = chg_limits[st.type].name;
-		report.external = chg_type_of_bc(in.bc) != CHG_NONE;
-		report.charging = report.external && (in.cnfg00 & CHG_CNFG00_CHG) && d <= 0x2;
-		report.full = report.external && (d == 0x3 || d == 0x4 || st.full);
-		report.temp_centi = in.temp_ok ? in.temp_dc * 10 : 2500;
-		report.input_ma = chg_input_ma_of(in.cnfg09);
-		report.vbus_mv = in.vbadc >= VBADC_9V_MIN ? 9000u : 5000u;
-		report.valid = in.temp_ok;
+		next.type = st.type;
+		next.type_name = chg_limits[st.type].name;
+		next.external = chg_type_of_bc(in.bc) != CHG_NONE;
+		next.charging = next.external && (in.cnfg00 & CHG_CNFG00_CHG) && d <= 0x2;
+		next.full = next.external && (d == 0x3 || d == 0x4 || st.full);
+		next.temp_centi = in.temp_ok ? in.temp_dc * 10 : 2500;
+		next.input_ma = chg_input_ma_of(in.cnfg09);
+		next.vbus_mv = in.vbadc >= VBADC_9V_MIN ? 9000u : 5000u;
+		next.valid = in.temp_ok;
+		lck_spin_lock(&report_lock);
+		report = next;
+		lck_spin_unlock(&report_lock);
 	}
 
 	if (o.why != last_why || st.type != last_type || o.enable != last_enable || ticks % 60 == 0) {
