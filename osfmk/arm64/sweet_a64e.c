@@ -40,6 +40,8 @@
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <os/atomic_private.h>
+#include <arm64/sweet_a64e.h>
+#include <arm64/sweet_prof.h>
 
 /* sweet_a64e_fp.s: one FP add/sub of `size` (1 = H, 2 = S, 3 = D) under fpcr. */
 extern uint64_t sweet_a64e_fp_addsub(uint64_t a, uint64_t b, uint32_t op_size, uint32_t fpcr,
@@ -96,8 +98,6 @@ extern int proc_selfpid(void);
  * retried (the A55 runs it) instead of ending in SIGILL.
  */
 #include <arm64/sweet_speed.h>
-#include <arm64/sweet_a64e.h>
-#include <arm64/sweet_prof.h>
 
 /*
  * The hang watchdog's sign of life from user space (boot-arg sweetwdog, bsd/dev/herolte_ufs.c): the watchdog's check
