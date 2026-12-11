@@ -3,10 +3,10 @@
  * (bsd/dev/hakios.exynos_cpufreq.c). From HakiOS/Scion: drivers/soc/exynos/hakios.exynos_acpm.c of Scion-Project/scion-kernel
  * (hakios_acpm_dvfs_get/set/table and their notes), ported to the Starbite iOS 27 (xnu-12377) STARLTE tree.
  *
- * One client on the APM's mailbox. This tree already has one: bsd/dev/starlte_touch.c's (its lock, its sequence numbers,
+ * One client on the APM's mailbox. This tree already has one: bsd/dev/starlte_acpm.c's (its lock, its sequence numbers,
  * the touch supplies, vdd_g3d for starlte_gpu.c, the fixed CPU rates and the GPU's DVFS). Scion's own client is NOT
  * brought in: two of them on one mailbox would take each other's answers and number their requests alike. So every request
- * here goes through starlte_touch.c (starlte_acpm_dvfs_send(): its lock, its sequence numbers, the DVFS descriptor it
+ * here goes through starlte_acpm.c (starlte_acpm_dvfs_send(): its lock, its sequence numbers, the DVFS descriptor it
  * already uses, channel index 0, as Samsung's kernel), and the fvmap is read through starlte_acpm_sram_read() (read
  * only, 32-bit, above the SRAM's faulting first pages). hakios_acpm_init() and the PMIC calls of sys/hakios.exynos_acpm.h
  * stay the stubs of starlte_usbcon.c (their callers' behaviour unchanged); only DVFS is answered here.

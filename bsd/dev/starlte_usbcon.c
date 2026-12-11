@@ -127,7 +127,7 @@ void hakios_max77705_usb_close(void) {}
 bool hakios_acpm_init(int (*say)(const char *, ...));
 bool hakios_acpm_init(__unused int (*say)(const char *, ...)) { return false; }
 /*
- * The PMIC calls of sys/hakios.exynos_acpm.h go to this tree's one ACPM client, bsd/dev/starlte_touch.c (channel 2, its
+ * The PMIC calls of sys/hakios.exynos_acpm.h go to this tree's one ACPM client, bsd/dev/starlte_acpm.c (channel 2, its
  * lock and sequence numbers; starlte_pmic_read/write, the same block numbers): the S9's audio codec (hakios.cs47l93.c,
  * cs47l93=N) powers its LDO34 through them, and the sensor hub's driver (bsd/dev/hakios.ssp.c) its supply.
  * hakios_acpm_init() stays false above, so callers that ask it first (hakios.exynos_usb.c's LDO9-14) behave as before.

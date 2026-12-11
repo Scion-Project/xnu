@@ -10,7 +10,7 @@
  *           0x1a241864 is only read. MIF / INT are never touched.
  *   pins    GPF1-0..5 function 2, no pulls, drive 4 / 3 (pinctrl_fsys1)
  *   card    detect GPA1-5 active low; rails S2MPS18 LDO31 2.8 V + LDO2 3.3 V,
- *           power-cycled as the loader's hw_sd_rails (through starlte_touch.c's
+ *           power-cycled as the loader's hw_sd_rails (through starlte_acpm.c's
  *           ACPM PMIC path)
  *   TMOUT   ~0, else every read ends in a data read timeout
  *   CLKSEL  read-modify-write of the timing fields only, as Linux

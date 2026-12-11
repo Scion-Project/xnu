@@ -5,7 +5,7 @@
  *   sweetepoch=SECONDS  a floor: the calendar starts no earlier than this (the time the image was made; mkimg writes it)
  *   rtc_pmic=1          read the S2MPS18 PMIC's real-time clock (block 2) through ACPM, READ ONLY, and use it when it is
  *                       valid and not behind sweetepoch=. Port of scion-kernel drivers/power/hakios.s2mps18_rtc.c (16.5 line),
- *                       with this tree's ACPM path (starlte_pmic_read, bsd/dev/starlte_touch.c).
+ *                       with this tree's ACPM path (starlte_pmic_read, bsd/dev/starlte_acpm.c).
  * Nothing is written to the PMIC. Log lines start with "STARLTE RTC:".
  */
 #if defined(ARM64_BOARD_CONFIG_STARLTE)

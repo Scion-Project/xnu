@@ -1,7 +1,7 @@
 /*
  * Ported to the Starbite iOS 27 (xnu-12377) STARLTE tree from HakiOS/Scion (Scion-Project/scion-kernel,
  * drivers/power/exynos/hakios.exynos_cpufreq.c, APSL), keeping Scion's notes below. What differs here:
- *   - ACPM: no client of its own. Requests go through bsd/dev/hakios.exynos_acpm_dvfs.c onto starlte_touch.c's ACPM client
+ *   - ACPM: no client of its own. Requests go through bsd/dev/hakios.exynos_acpm_dvfs.c onto starlte_acpm.c's ACPM client
  *     (one lock, one sequence numbering on the APM's mailbox); see that file.
  *   - Started from IOKitBSDInit (beside starlte_touch_probe) only with cpufreq_gov=1; the thread waits STARTUP_MS before
  *     its first ACPM request (after the touch thread has powered the panel), and starlte_touch.c does not set its fixed
@@ -206,7 +206,7 @@ static uint32_t m3off_returning_gen, m3off_seen_gen;    /* the governor's acknow
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 
-/* bsd/dev/starlte_touch.c, through hakios.exynos_acpm_dvfs.c: the ACPM client is there (starlte_acpm_dvfs_ready in hakios.exynos_acpm.h) */
+/* bsd/dev/starlte_acpm.c, through hakios.exynos_acpm_dvfs.c: the ACPM client is there (starlte_acpm_dvfs_ready in hakios.exynos_acpm.h) */
 /* cpu_to_processor, thread_bind and thread_block: <sys/hakios.xnu.h> */
 
 #define LEVELS_MOST     32

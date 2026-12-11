@@ -1,7 +1,7 @@
 /*
  * Galaxy S9 (STARLTE) S6SY761 touch screen, bsd/dev/starlte_touch.c, and the USB console's touch and
- * button commands that drive the same input path. (The ACPM mailbox, PMIC and DVFS client that also live
- * in that file are declared in <sys/hakios.exynos_acpm.h>.)
+ * button commands that drive the same input path. (The ACPM mailbox, PMIC and DVFS client it powers its
+ * supplies through is bsd/dev/starlte_acpm.c, declared in <sys/hakios.exynos_acpm.h>.)
  */
 #ifndef _SYS_HAKIOS_STARLTE_TOUCH_H_
 #define _SYS_HAKIOS_STARLTE_TOUCH_H_

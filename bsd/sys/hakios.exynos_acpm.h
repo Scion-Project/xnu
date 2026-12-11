@@ -56,7 +56,7 @@ void hakios_exynos_cpufreq_frame(void);
  */
 int hakios_acpm_stop(void);
 
-/* bsd/dev/starlte_touch.c: S9 ACPM/PMIC channel-2 and DVFS helpers */
+/* bsd/dev/starlte_acpm.c: the S9's ACPM client (PMIC channel 2 and DVFS) */
 bool starlte_pmic_read(uint32_t type, uint32_t reg, uint8_t *val);
 bool starlte_pmic_write(uint32_t type, uint32_t reg, uint8_t val);
 bool starlte_acpm_dvfs(uint32_t domain, uint32_t khz);         /* one DVFS request, logged (the GPU's clock, domain 4) */
