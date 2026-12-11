@@ -18,26 +18,53 @@
 #include <sys/hakios.a5xelte_emmc.h>
 #include <sys/hakios.herolte_ufs.h>
 #include <sys/hakios.starlte_usbcon.h>
+#include <sys/hakios.xnu.h>     /* cpu_number, panic_active */
 
 static void (*volatile starlte_usb_tap)(char c);
-static uint32_t starlte_usb_tap_lock;
 
-static bool
+/*
+ * The tap's lock. Console text arrives from any context (interrupt handlers, the panic path), so it is a spin lock
+ * taken with IRQ and FIQ masked, and it is a leaf: nothing under it takes another lock (the gadget's tap() and
+ * history() fill a lock-free single-producer ring, hakios.dwc3.c; a5xelte_log_snapshot() reads one). It keeps
+ * its holder's CPU (cpu_number() + 1, 0 when free), so that:
+ *  - the same CPU coming back in (an exception inside the critical section, which is the panic path) goes on
+ *    without waiting: the outer holder will not run again, and its text is what says why (TAP_NESTED);
+ *  - text from another CPU that cannot have the lock within the bound (1,000,000 tries, a few ms) is dropped and
+ *    counted in kern.hakios.usb_tap_dropped (TAP_SKIP): written beside the holder it would make two producers on
+ *    the gadget's single-producer ring. (Before this, it was written unlocked.) While the kernel panics it still
+ *    goes out without the lock, best effort, as before (TAP_FORCED).
+ */
+static uint32_t starlte_usb_tap_lock;
+static uint32_t starlte_usb_tap_dropped;
+
+typedef enum {
+	TAP_LOCKED,     /* this CPU holds the lock */
+	TAP_NESTED,     /* this CPU held it already: go on, do not release */
+	TAP_FORCED,     /* panicking and the lock is still held elsewhere: go on without it */
+	TAP_SKIP,       /* another CPU holds it: do not touch the ring */
+} tap_hold_t;
+
+static tap_hold_t
 tap_lock(uint64_t *daif)
 {
-	bool locked = false;
 	*daif = __builtin_arm_rsr64("DAIF");
 	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
-	for (uint32_t tries = 0; !locked && tries < 1000000; tries++) {
-		locked = os_atomic_cmpxchg(&starlte_usb_tap_lock, 0, 1, acquire);
+	uint32_t me = (uint32_t)cpu_number() + 1;       /* (interrupts are masked: no migration from here) */
+	if (os_atomic_load(&starlte_usb_tap_lock, relaxed) == me) {
+		return TAP_NESTED;
 	}
-	return locked;
+	for (uint32_t tries = 0; tries < 1000000; tries++) {
+		if (os_atomic_cmpxchg(&starlte_usb_tap_lock, 0, me, acquire)) {
+			return TAP_LOCKED;
+		}
+	}
+	return panic_active() ? TAP_FORCED : TAP_SKIP;
 }
 
 static void
-tap_unlock(bool locked, uint64_t daif)
+tap_unlock(tap_hold_t hold, uint64_t daif)
 {
-	if (locked) {
+	if (hold == TAP_LOCKED) {
 		os_atomic_store(&starlte_usb_tap_lock, 0, release);
 	}
 	__builtin_arm_wsr64("DAIF", daif);
@@ -52,15 +79,20 @@ starlte_usb_tap_text(const char *c, int size)
 	if (tap == NULL || size <= 0) {
 		return;
 	}
-	bool locked = tap_lock(&daif);
-	for (int i = 0; i < size; i++) {
-		if (c[i] != '\r') {
-			tap(c[i]);
+	tap_hold_t hold = tap_lock(&daif);
+	if (hold == TAP_SKIP) {
+		os_atomic_add(&starlte_usb_tap_dropped, (uint32_t)size, relaxed);
+	} else {
+		for (int i = 0; i < size; i++) {
+			if (c[i] != '\r') {
+				tap(c[i]);
+			}
 		}
 	}
-	tap_unlock(locked, daif);
+	tap_unlock(hold, daif);
 }
 
+/* The gadget's poll thread (thread context): the tap set, and the log so far replayed into it first. */
 uint32_t loader_log_tap_set(void (*tap)(char c), void (*history)(const char *text, uint32_t len));
 uint32_t
 loader_log_tap_set(void (*tap)(char c), void (*history)(const char *text, uint32_t len))
@@ -68,7 +100,10 @@ loader_log_tap_set(void (*tap)(char c), void (*history)(const char *text, uint32
 	const char *ring;
 	uint32_t rsize;
 	uint64_t total, daif;
-	bool locked = tap_lock(&daif);
+	tap_hold_t hold;
+	while ((hold = tap_lock(&daif)) == TAP_SKIP) {
+		tap_unlock(hold, daif);         /* interrupts back on between the rounds; the holder is not stuck outside a panic */
+	}
 	a5xelte_log_snapshot(&ring, &rsize, &total);
 	if (history != NULL && total > 0) {
 		if (total <= rsize) {
@@ -80,7 +115,7 @@ loader_log_tap_set(void (*tap)(char c), void (*history)(const char *text, uint32
 		}
 	}
 	starlte_usb_tap = tap;
-	tap_unlock(locked, daif);
+	tap_unlock(hold, daif);
 	return (uint32_t)total;
 }
 
@@ -166,6 +201,8 @@ hakios_say(const char *format, ...)
  * camera's driver, bsd/dev/hakios.exynos_camera.c, boot-arg cam_s9=6 or 7) */
 #include <sys/sysctl.h>
 SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, NULL, "hakios (USB console only)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, usb_tap_dropped, CTLFLAG_RD | CTLFLAG_LOCKED, &starlte_usb_tap_dropped, 0,
+    "console bytes not given to the USB console: another core held its tap past the bound (starlte_usbcon.c)");
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 void hakios_touch_post(__unused uint32_t type, __unused uint32_t finger, __unused uint32_t x, __unused uint32_t y) {}
 const char *hakios_exynos_iris_shot(uint32_t n);
