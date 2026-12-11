@@ -99,7 +99,7 @@ starlte_cpu_clock_report(void)
  * a cycle on the A55 and the M3 alike) timed with mach_absolute_time. The PMU line above reads a
  * cycle counter nobody enabled and says nothing.
  */
-extern processor_t thread_bind(processor_t processor);   /* (sched_prim.h: MACH_KERNEL_PRIVATE only) */
+/* thread_bind: <sys/hakios.xnu.h> (sched_prim.h has it under MACH_KERNEL_PRIVATE only) */
 
 static void st_top_a64e(uint64_t window_ns);
 extern unsigned int vm_page_free_count, vm_page_wire_count, vm_page_active_count, vm_page_inactive_count;

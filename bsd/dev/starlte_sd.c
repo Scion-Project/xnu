@@ -60,7 +60,6 @@
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.xnu.h>
 
-extern void IODelay(unsigned microseconds);
 extern void sweet_sample_start(void);
 
 #define SD_PA           0x11500000UL

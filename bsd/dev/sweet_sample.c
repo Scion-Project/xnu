@@ -24,7 +24,6 @@
 #include <mach/mach_time.h>
 #include <sys/hakios.xnu.h>
 
-extern task_t proc_task(proc_t);
 extern void sweet_sample_start(void);
 
 static char sweet_sample_names[128];

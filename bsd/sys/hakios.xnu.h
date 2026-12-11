@@ -38,6 +38,13 @@ extern uint64_t get_task_phys_footprint(task_t);
 extern int hz;
 extern void delay(int usec);
 extern void IOSleep(unsigned int milliseconds);
+extern void IODelay(unsigned microseconds);                    /* iokit/IOKit/IOLib.h */
+
+/* processors (kern/processor.h and kern/sched_prim.h keep these under MACH_KERNEL_PRIVATE, which bsd/ does not see) */
+extern uint32_t processor_avail_count;
+extern processor_t cpu_to_processor(int cpu);
+extern processor_t thread_bind(processor_t processor);
+extern wait_result_t thread_block(thread_continue_t continuation);
 
 /* pexpert, console, and BSD */
 extern vm_offset_t pe_arm_get_soc_base_phys(void);

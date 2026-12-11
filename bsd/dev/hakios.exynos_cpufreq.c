@@ -207,10 +207,7 @@ static uint32_t m3off_returning_gen, m3off_seen_gen;    /* the governor's acknow
 #include <sys/errno.h>
 
 /* bsd/dev/starlte_touch.c, through hakios.exynos_acpm_dvfs.c: the ACPM client is there (starlte_acpm_dvfs_ready in hakios.exynos_acpm.h) */
-extern void *cpu_to_processor(int cpu);
-extern void *thread_bind(void *processor);
-extern int thread_block(void *continuation);
-/* (kern/sched_prim.h, not included: its thread_block and thread_bind are declared above as this file has used them) */
+/* cpu_to_processor, thread_bind and thread_block: <sys/hakios.xnu.h> */
 
 #define LEVELS_MOST     32
 #define TARGET_LOAD     60      /* percent: the busiest core's share wanted at the new rate (gov_target=) */

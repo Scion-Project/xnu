@@ -17,6 +17,7 @@
 #include <sys/hakios.charger.h>
 #include <sys/hakios.exynos_hsi2c.h>
 #include <sys/hakios.xnu.h>
+#include <sys/hakios.log.h>
 #include <kern/locks.h>
 
 #define MUIC                    0x25
@@ -27,8 +28,6 @@
 #define OPCODE_CTRL1_W          0x06
 #define COM_USB                 0x09
 #define MUIC_BC_STATUS          0x08
-
-extern int hakios_say(const char *format, ...);
 
 static struct hakios_hsi2c bus = {
 	.name = "muic",

@@ -138,9 +138,6 @@ extern void hakios_shannon_quiesce(void);
 extern void hakios_usb_gadget_quiesce(void);
 extern void starlte_gpu_quiesce(char *out, size_t outlen);   /* bsd/dev/starlte_gpu.c: silent, says what it did */
 extern void starlte_pmsg_append(const char *s);   /* herolte_ufs.c: one line appended to the pmsg ring */
-extern unsigned int processor_avail_count;
-extern processor_t thread_bind(processor_t processor);
-extern processor_t cpu_to_processor(int cpu);
 
 static uint32_t warm_mode, warm_smp, warm_count;
 static volatile uint32_t warm_busy;
