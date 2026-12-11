@@ -48,6 +48,7 @@
 #include <sys/hakios.herolte_ufs.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.max98512.h>
+#include <sys/hakios.starlte_reboot.h>
 #include <sys/hakios.starlte_warm.h>
 #include <sys/hakios.xnu.h>
 #include <machine/atomic.h>
