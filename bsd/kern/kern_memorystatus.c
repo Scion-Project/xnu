@@ -91,6 +91,7 @@
 #include <sys/kdebug_triage.h>
 #include <sys/file_internal.h>
 #include <net/necp.h>
+#include <kern/sweet_diag.h>
 
 errno_t mach_to_bsd_errno(kern_return_t mach_err);
 extern uint32_t vm_compressor_pool_size(void);
@@ -9919,8 +9920,6 @@ memorystatus_cmd_increase_jetsam_task_limit(pid_t pid, uint32_t byte_increase)
  * sweet: memorystatus's side of the "SWEET VM:" line (osfmk/vm/vm_pageout.c, boot-arg sweet_vmlog): available pages,
  * the pressure level, the health flags the memorystatus thread acts on, the processes per jetsam band, and the kills.
  */
-void sweet_memstat_summary(char *buf, size_t len);
-
 static unsigned int
 sweet_memstat_kills(void)
 {

@@ -259,6 +259,9 @@ XNU_ONLY_EXPORTS = \
 	hakios.a5xelte_keys.h \
 	hakios.a5xelte_touch.h \
 	hakios.charger.h \
+	hakios.exynos_acpm.h \
+	hakios.exynos_dpu.h \
+	hakios.exynos_tmu_driver.h \
 	hakios.herolte_gpu.h \
 	hakios.herolte_touch.h \
 	hakios.herolte_ufs.h \

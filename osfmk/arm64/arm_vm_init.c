@@ -60,6 +60,7 @@
 #include <libkern/section_keywords.h>
 
 #include <san/kasan.h>
+#include <arm64/hakios_extra_ram.h>
 
 #if __ARM_KERNEL_PROTECT__
 /*
@@ -499,7 +500,6 @@ hakios_extra_ram_canary_fill(pmap_paddr_t pa)
 	FlushPoC_DcacheRegion((vm_offset_t)w, ARM_PGBYTES);
 }
 
-void hakios_extra_ram_canary_start(void);
 static void
 hakios_extra_ram_canary_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -1935,7 +1935,6 @@ arm_vm_prot_finalize(boot_args * args __unused)
 	 * so that jetsam's and the pageout daemon's levels count it.
 	 */
 	for (unsigned int i = 0; i < hakios_extra_ram_count; i++) {
-		extern void hakios_extra_ram_give(ppnum_t first, ppnum_t end);
 		for (pmap_paddr_t pa = hakios_extra_ram[i].pa; hakios_extra_ram_canary_stride != 0 && pa < hakios_extra_ram[i].end;
 		    pa += ptoa((pmap_paddr_t)hakios_extra_ram_canary_stride)) {
 			hakios_extra_ram_canary_fill(pa);

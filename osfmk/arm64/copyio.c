@@ -37,6 +37,7 @@
 #include <san/kasan.h>
 #include <arm/pmap.h>
 #include <arm64/speculation.h>
+#include <arm64/sweet_a64e.h>
 
 #undef copyin
 #undef copyout
@@ -519,9 +520,6 @@ copyin_atomic64(const user_addr_t user_addr, uint64_t *kernel_addr)
 extern int _sweet_cas64(user_addr_t addr, uint64_t expected, uint64_t desired, uint64_t *old);
 extern int _sweet_cas128(user_addr_t addr, uint64_t exp_lo, uint64_t exp_hi, uint64_t new_lo,
     uint64_t new_hi, uint64_t old[2]);
-int sweet_copy_cas64(user_addr_t user_addr, uint64_t expected, uint64_t desired, uint64_t *old);
-int sweet_copy_cas128(user_addr_t user_addr, const uint64_t expected[2], const uint64_t desired[2],
-    uint64_t old[2]);
 
 /* sweet: user-memory compare-and-swap for the M3's LSE emulation (sweet_a64e.c); *old = the value seen */
 int

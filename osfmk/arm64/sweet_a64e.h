@@ -46,6 +46,10 @@ extern uint64_t sweet_a55_retries;
 /* 0 while the hang watchdog (boot-arg sweetwdog=) waits for a system call; the trap path sets it back to 1 */
 extern volatile uint32_t sweet_wdog_mark;
 
+/* user-memory compare-and-swap for the LSE emulation (copyio.c): 0 or an errno; *old (old[2]) = the value seen */
+int sweet_copy_cas64(user_addr_t user_addr, uint64_t expected, uint64_t desired, uint64_t *old);
+int sweet_copy_cas128(user_addr_t user_addr, const uint64_t expected[2], const uint64_t desired[2], uint64_t old[2]);
+
 #ifdef __cplusplus
 }
 #endif

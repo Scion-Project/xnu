@@ -182,6 +182,7 @@
 #include <sys/hakios.scion_gov.h>
 #include "hakios.exynos_cpufreq_ceiling.h"
 #include <sys/hakios.thermal_gov.h>
+#include <sys/hakios.exynos_tmu_driver.h>
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
 
@@ -223,16 +224,6 @@ static uint32_t m3off_returning_gen, m3off_seen_gen;    /* the governor's acknow
 #define LATE_MS         25      /* one and a half refreshes at 60 Hz */
 #define MOVING_MS       50      /* frames closer than this are moving something */
 #define STARTUP_MS      3000    /* (Starbite) the thread's wait before its first request: after the touch thread's ACPM start */
-
-/*
- * (Starbite) the TMU driver, bsd/dev/hakios.exynos_tmu.c (Scion's, steps 1-2): its last reading of a zone, how old it is,
- * and a zone read now; NOT_READ_MC (and an age of UINT64_MAX) without tmu= or before its first reading.
- */
-extern int32_t hakios_exynos_tmu_zone_mc(unsigned zone);
-extern uint64_t hakios_exynos_tmu_age_ms(void);
-extern int32_t hakios_exynos_tmu_zone_now_mc(unsigned zone);
-/* bsd/dev/hakios.exynos_tmu.c: the thermal governor's level and caps now (false: off, or no tmu=) */
-extern bool hakios_thermal_gov_caps(struct tgov_caps *caps, uint32_t *level, uint32_t *m3_keep, bool *stale);
 
 /* (Starbite) a core's cluster: phys id bits 23:16 (A55s 0x000-0x300, M3s 0x10100-0x10103; SweetCPU.cpp) */
 static inline uint32_t

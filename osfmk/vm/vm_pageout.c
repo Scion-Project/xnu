@@ -132,6 +132,7 @@
 
 #if UPL_DEBUG
 #include <libkern/OSDebug.h>
+#include <kern/sweet_diag.h>
 #endif
 
 os_log_t vm_log_handle = OS_LOG_DEFAULT;
@@ -1815,7 +1816,6 @@ extern struct memory_object_pager_ops shared_region_pager_ops;
  * what memorystatus sees (available pages, pressure level, jetsam bands, kills); then what vm_pageout_scan did with the
  * pages it looked at since the last line. Sizes are MiB, except the targets ("p" = pages).
  */
-extern void sweet_memstat_summary(char *buf, size_t len);
 static int sweet_vmlog_secs = -1;
 static unsigned int sweet_vmlog_tick;
 static struct vm_pageout_vminfo sweet_vmlog_last;

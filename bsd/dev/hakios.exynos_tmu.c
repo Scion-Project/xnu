@@ -98,6 +98,7 @@
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.exynos_tmu.h>
 #include <sys/hakios.thermal_gov.h>
+#include <sys/hakios.exynos_tmu_driver.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 
@@ -155,8 +156,6 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, thermal_max_mc, CTLFLAG_RD | CTLFLAG_LOCKED, 
 static volatile int32_t last_zone_mc[TMU_NZONES] = { NOT_READ_MC, NOT_READ_MC, NOT_READ_MC, NOT_READ_MC };
 static volatile uint64_t last_zone_at;
 
-int32_t hakios_exynos_tmu_zone_mc(unsigned zone);
-
 int32_t
 hakios_exynos_tmu_zone_mc(unsigned zone)
 {
@@ -164,8 +163,6 @@ hakios_exynos_tmu_zone_mc(unsigned zone)
 }
 
 /* for the CPU governor's fall-back: how long ago the zones were last read, ms */
-uint64_t hakios_exynos_tmu_age_ms(void);
-
 uint64_t
 hakios_exynos_tmu_age_ms(void)
 {
@@ -247,8 +244,6 @@ describe(void)
 	}
 }
 
-int32_t hakios_exynos_tmu_zone_now_mc(unsigned zone);
-
 /*
  * A zone's hottest sensor, read now, for the CPU governor above its all-core rates: two M3s at 2314000 kHz go from 46 C to 92 C
  * in the few seconds that a reading a second sees five of (phone 2, 5 November). Registers only; nothing changes.
@@ -326,8 +321,6 @@ tg_caps_of(uint32_t level, uint32_t *m3_keep)
  * For the CPU governor, every window: the level its caps come from (0: none, thermgov=0, or no tmu=) and those caps; at
  * least the fail-safe level when this driver has not stepped the governor for 5 s. Returns whether the governor is on.
  */
-bool hakios_thermal_gov_caps(struct tgov_caps *caps, uint32_t *level, uint32_t *m3_keep, bool *stale);
-
 bool
 hakios_thermal_gov_caps(struct tgov_caps *caps, uint32_t *level, uint32_t *m3_keep, bool *stale)
 {
@@ -636,8 +629,6 @@ tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 }
 
 /* (Starbite) from IOKitBSDInit, before hakios_exynos_cpufreq_gov_start(); with no tmu= (or tmu=0) nothing at all */
-void hakios_exynos_tmu_start(void);
-
 void
 hakios_exynos_tmu_start(void)
 {

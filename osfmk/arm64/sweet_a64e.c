@@ -551,9 +551,6 @@ emulate_sha3_sha512(uint32_t w)
 
 /* ---- LSE and LRCPC for the Mongoose M3 ------------------------------------------------------ */
 
-extern int sweet_copy_cas64(user_addr_t user_addr, uint64_t expected, uint64_t desired, uint64_t *old);
-extern int sweet_copy_cas128(user_addr_t user_addr, const uint64_t expected[2], const uint64_t desired[2],
-    uint64_t old[2]);
 extern int copyin_atomic64(const user_addr_t user_addr, uint64_t *kernel_addr);
 
 uint64_t sweet_lse_counts[4];   /* CAS, CASP, LD<op>/SWP, LDAPR */

@@ -54,6 +54,7 @@ EXPORT_MD_LIST = \
 	monotonic.h \
 	proc_reg.h \
 	sweet_early.h \
+	hakios_extra_ram.h \
 	sweet_a64e.h \
 	sweet_c2.h \
 	sweet_m3off.h \

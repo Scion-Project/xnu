@@ -60,6 +60,10 @@ extern "C" {
 /* the Exynos boards' own drivers (bsd/dev), started and asked for the root below */
 #include <sys/hakios.a5xelte_emmc.h>
 #include <sys/hakios.a5xelte_keys.h>
+#include <sys/hakios.exynos_acpm.h>
+#include <sys/hakios.exynos_dpu.h>
+#include <sys/hakios.exynos_tmu_driver.h>
+#include <arm64/hakios_extra_ram.h>
 #include <sys/hakios.a5xelte_touch.h>
 #include <sys/hakios.herolte_gpu.h>
 #include <sys/hakios.herolte_touch.h>
@@ -823,14 +827,11 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		starlte_touch_probe();
 		/* Boot-arg tmu=1|2: the TMU's temperatures, read only (bsd/dev/hakios.exynos_tmu.c), before the
 		 * governor that reads them; off: nothing mapped, nothing read. */
-		extern void hakios_exynos_tmu_start(void);
 		hakios_exynos_tmu_start();
 		/* Boot-arg cpufreq_gov=1: the CPU governor (bsd/dev/hakios.exynos_cpufreq.c); off: nothing. */
-		extern bool hakios_exynos_cpufreq_gov_start(void);
 		(void)hakios_exynos_cpufreq_gov_start();
 		/* Boot-arg wifi_pcie=N (1-5): Scion's Wi-Fi stage 1, PCIe channel 0 to the BCM4361 (bsd/dev/hakios.exynos_pcie.c). */
 		/* Boot-arg extra_ram_canary=1 (with extra_ram=1): the extra RAM's canary pages checked every 10 s (arm_vm_init.c). */
-		extern void hakios_extra_ram_canary_start(void);
 		hakios_extra_ram_canary_start();
 		starlte_wifi_init();       /* wifi_pcie=N: en0's options, then the link and (6) brcmfmac (bsd/dev/starlte_wifi.c) */
 		/* Boot-arg cam_s9=N: Scion's front camera driver (bsd/dev/hakios.exynos_camera.c; its lens with cam_af=N,
@@ -846,7 +847,6 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		extern void hakios_shannon_init(void);
 		hakios_shannon_init();
 		/* Boot-arg dpu_probe=1: Scion's DPU scan-out service, its read-only probe (bsd/dev/hakios.exynos_dpu.c). */
-		extern void hakios_exynos_dpu_boot_probe(void);
 		hakios_exynos_dpu_boot_probe();
 		/* Boot-arg bt=N (1-7): Scion's S9 Bluetooth, BCM4361 on UART_BT (bsd/dev/hakios.bcm4361_bt.c); off: nothing. */
 		extern void hakios_bcm4361_bt_init(void);

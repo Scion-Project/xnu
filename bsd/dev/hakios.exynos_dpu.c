@@ -81,6 +81,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/hakios.exynos9810_mem.h>
+#include <sys/hakios.exynos_dpu.h>
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -765,7 +766,6 @@ hakios_scanout_attach(int want, const uint64_t *phys, unsigned count, uint32_t w
 }
 
 /* (Starbite) boot-arg dpu_probe=1: the read-only probe at start, so a run's log says how S-Boot left the DECON */
-void hakios_exynos_dpu_boot_probe(void);
 void
 hakios_exynos_dpu_boot_probe(void)
 {

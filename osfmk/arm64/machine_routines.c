@@ -124,6 +124,7 @@ SECURITY_READ_ONLY_LATE(uint64_t) cluster_pio_ro_ctl_mask_glb = 0;
 
 #if CONFIG_CPU_COUNTERS
 #include <kern/kpc.h>
+#include <arm64/hakios_extra_ram.h>
 #endif /* CONFIG_CPU_COUNTERS */
 
 #define MPIDR_CPU_ID(mpidr_el1_val)             (((mpidr_el1_val) & MPIDR_AFF0_MASK) >> MPIDR_AFF0_SHIFT)
@@ -2224,7 +2225,6 @@ ml_release_deferred_pages(void)
  * counted every page of max_mem not free then as wired, these with them: they are taken off again, as ml_static_mfree()
  * does for its pages.
  */
-void hakios_extra_ram_give(ppnum_t first, ppnum_t end);
 extern unsigned int hakios_extra_ram_canary_stride;     /* arm_vm_init.c: pages kept out as canaries, one in this many */
 void
 hakios_extra_ram_give(ppnum_t first, ppnum_t end)

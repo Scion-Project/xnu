@@ -19,6 +19,7 @@
 #include <kern/startup.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
+#include <kern/sweet_diag.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOPlatformExpert.h>        /* PE_halt_restart, kPE* (sweethalt=) */
@@ -47,7 +48,6 @@
 #define STARLTE_PMSG_DATA       0x3F00u         /* the loader's cap, clear of the UEFI latches */
 static volatile uint32_t *starlte_pmu_va;
 static volatile uint8_t *starlte_pmsg_va;
-extern void (*sweet_panic_hook)(void);
 extern char *debug_buf_base;
 extern char *debug_buf_ptr;
 
