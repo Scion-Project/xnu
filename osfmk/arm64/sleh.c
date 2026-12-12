@@ -108,6 +108,7 @@ extern void proc_selfname(char *buf, int size);
 #endif /* HAS_MTE */
 #include <arm64/sweet_speed.h>
 #include <arm64/sweet_a64e.h>
+#include <arm64/sweet_cntfrq.h>
 
 
 
@@ -1026,6 +1027,13 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
 		break;
 
 	case ESR_EC_MSR_TRAP:
+#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+		/* sweetcntfrq: emulate an EL0 read of CNTFRQ/CNTPCT/CNTVCT_EL0 that the
+		 * cleared CNTKCTL enables made trap (sweet_cntfrq.h); off by default */
+		if (is_user && sweet_cntfrq_try_emulate(state, esr)) {
+			break;
+		}
+#endif
 		handle_msr_trap(state, esr);
 		break;
 /**
