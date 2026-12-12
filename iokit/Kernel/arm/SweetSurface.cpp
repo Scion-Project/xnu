@@ -25,10 +25,14 @@
  * Values, notifications, accelerators and shared events are accepted and
  * ignored (logged once per selector). Wrapping client memory (sel 6/7)
  * wires the caller's pages (IOMemoryDescriptor::withAddressRange).
+ * Apple's compressed pixel-format spellings ('&BGA', '&RhA', ...) are
+ * refused at create with kIOReturnUnsupported, so the caller retries linear
+ * (sweetsurfcomp=N; scion-kernel drivers/display/sweetsurf/hakios.sweetsurf_format.h).
  */
 #include "SweetSurface.h"
 
 #if defined(SWEET)
+#include "hakios.sweetsurf_format.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
@@ -78,6 +82,7 @@ static SweetSurface *sweet_surface_table[SWEET_SURFACE_MAX_ID];
 static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
 static uint32_t      sweet_surface_next_id = 1;
 static uint32_t      sweet_surface_creates_logged;
+static volatile SInt32 sweet_surface_refusals;  /* creates refused for a compressed spelling */
 static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
 
@@ -852,6 +857,19 @@ sweet_surface_wrap_memory(SweetSurface *s, task_t task, uint64_t address, uint64
 	return kIOReturnSuccess;
 }
 
+/* sweetsurfcomp=N: which of Apple's compressed spellings create refuses (hakios.sweetsurf_format.h); read once */
+static uint32_t
+sweet_surface_comp_mode(void)
+{
+	static int mode = -1;
+	if (mode < 0) {
+		uint32_t v = 0;
+		boolean_t found = PE_parse_boot_argn("sweetsurfcomp", &v, sizeof(v));
+		mode = (int)ssf_mode(found ? 1 : 0, v);
+	}
+	return (uint32_t)mode;
+}
+
 IOReturn
 IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 {
@@ -890,6 +908,23 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	}
 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
 	ret = sweet_surface_layout(s, props);
+	bool refused = false;
+	if (ret == kIOReturnSuccess && ssf_refused(sweet_surface_comp_mode(), s->pixelFormat)) {
+		/*
+		 * A GPU-compressed layout: nothing here compresses or decompresses its tiles, so a linear
+		 * surface under that name reads back blank. Unsupported makes the caller retry linear.
+		 */
+		ret = kIOReturnUnsupported;
+		refused = true;
+		uint32_t n = (uint32_t)OSIncrementAtomic(&sweet_surface_refusals) + 1;
+		if (ssf_log_refusal(n)) {
+			char name[32], cc[5];
+			proc_selfname(name, sizeof(name));
+			ssf_fourcc(s->pixelFormat, cc);
+			IOLog("SWEET SURF: %s create %ux%u fmt '%s' (0x%x): a compressed spelling, refused -> 0x%x "
+			    "(refusal %u; sweetsurfcomp=0 accepts)\n", name, s->width, s->height, cc, s->pixelFormat, ret, n);
+		}
+	}
 	OSNumber *client = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
 	if (ret == kIOReturnSuccess && client != NULL) {
 		/*
@@ -940,7 +975,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			}
 		}
 	}
-	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64) {
+	if (!refused && (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64)) {
 		char name[32];
 		proc_selfname(name, sizeof(name));
 		sweet_surface_creates_logged++;
