@@ -53,6 +53,7 @@
 #include <sys/hakios.starlte_haptic.h>
 #include <sys/hakios.xnu.h>
 #include "hakios.dev_strict.h"
+#include "hakios.exynos_gpio.h"
 #include "hakios.max77705_haptic.h"
 
 #define PWM_TCFG0               0x00
@@ -69,11 +70,14 @@
 #define CMU_QCH                 0x3010          /* the PWM's Q-channel */
 #define GPP3                    0x060           /* pin 1: the PWM's output (function 2, TOUT1) */
 #define GPG1                    0x0A0           /* pin 7: the motor's boost, an output */
+#define BOOST_PIN               7
+#define TOUT1_PIN               1
 #define TICK_US                 2000u           /* the thread's step while the motor may run */
 
 static int mode;                                /* 0 off, 1 the motor, 2 a dry run */
 static bool boost_hold;
-static vm_offset_t pwm, peric0_gpio, peric0_cmu;
+static vm_offset_t pwm, peric0_cmu;
+static bool boost_ready;                        /* the boost's pin set up through the SoC's pin helper */
 static uint32_t pwm_count;
 static bool motor_ready, motor_broken, motor_on;
 static volatile uint64_t heard_us;
@@ -157,15 +161,19 @@ pwm_duty(uint32_t strength)
 	}
 }
 
+/*
+ * The boost's pin shares GPG1's data register with other pins, and a bank has no set or clear register: every change is a
+ * read and a write of the whole register. So it goes through hakios.exynos_gpio.h (scion-kernel drivers/soc/exynos), which
+ * holds the bank's lock across the two; a private read and write here could undo another driver's pin, or have this one
+ * undone (the motor's boost left high).
+ */
 static void
 boost(bool high)
 {
-	volatile uint32_t *dat = (volatile uint32_t *)(peric0_gpio + GPG1 + 4);
-
 	if (high) {
-		*dat |= 1u << 7;
+		(void)hakios_exynos_gpio_set(EXYNOS_GPIO_PERIC0_PA + GPG1, BOOST_PIN, true);
 	} else if (!boost_hold) {
-		*dat &= ~(1u << 7);
+		(void)hakios_exynos_gpio_set(EXYNOS_GPIO_PERIC0_PA + GPG1, BOOST_PIN, false);
 	}
 }
 
@@ -315,26 +323,20 @@ motor_setup(void)
 	uint32_t tcfg0, tcfg1, prescale, divider, tick_hz;
 
 	pwm = ml_io_map(EXYNOS_PWM_PA, 0x1000);
-	peric0_gpio = ml_io_map(EXYNOS_GPIO_PERIC0_PA, 0x1000);
 	peric0_cmu = ml_io_map(EXYNOS_CMU_PERIC0_PA, 0x4000);
-	if (!pwm || !peric0_gpio || !peric0_cmu) {
-		printf("STARLTE HAPTIC: the PWM or its pins could not be mapped: no motor\n");
+	if (!pwm || !peric0_cmu) {
+		printf("STARLTE HAPTIC: the PWM could not be mapped: no motor\n");
 		return false;
 	}
 	*(volatile uint32_t *)(peric0_cmu + CMU_GATE) |= (1u << 20) | (1u << 21);
 	*(volatile uint32_t *)(peric0_cmu + CMU_QCH) |= 3u;
-	{
-		volatile uint32_t *con = (volatile uint32_t *)(peric0_gpio + GPP3);
-
-		*con = (*con & ~(0xfu << 4)) | (2u << 4);                       /* gpp3-1: TOUT1 */
-		con = (volatile uint32_t *)(peric0_gpio + GPG1);
-		if (boost_hold) {
-			*(volatile uint32_t *)(peric0_gpio + GPG1 + 4) |= 1u << 7;
-		} else {
-			*(volatile uint32_t *)(peric0_gpio + GPG1 + 4) &= ~(1u << 7);
-		}
-		*con = (*con & ~(0xfu << 28)) | (1u << 28);                     /* gpg1-7: an output */
+	/* gpp3-1: TOUT1; gpg1-7: an output at its level (the data first, then the function), under the bank's lock */
+	if (!hakios_exynos_gpio_function(EXYNOS_GPIO_PERIC0_PA + GPP3, TOUT1_PIN, 2) ||
+	    !hakios_exynos_gpio_out(EXYNOS_GPIO_PERIC0_PA + GPG1, BOOST_PIN, boost_hold)) {
+		printf("STARLTE HAPTIC: the PWM's pins could not be set: no motor\n");
+		return false;
 	}
+	boost_ready = true;
 	/* channel 1's clock as it is set (timers 0 and 1 share the prescaler: left alone), its own divider 1 */
 	tcfg0 = *(volatile uint32_t *)(pwm + PWM_TCFG0);
 	*(volatile uint32_t *)(pwm + PWM_TCFG1) &= ~(0xfu << 4);
@@ -411,8 +413,8 @@ starlte_haptic_quiesce(void)
 	if (pwm != 0) {
 		*(volatile uint32_t *)(pwm + PWM_TCON) &= ~(TCON1_START | TCON1_RELOAD);
 	}
-	if (peric0_gpio != 0) {
-		*(volatile uint32_t *)(peric0_gpio + GPG1 + 4) &= ~(1u << 7);
+	if (boost_ready) {
+		(void)hakios_exynos_gpio_set(EXYNOS_GPIO_PERIC0_PA + GPG1, BOOST_PIN, false);
 	}
 	motor_ready = false;
 }
