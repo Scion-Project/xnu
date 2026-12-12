@@ -281,6 +281,7 @@ XNU_ONLY_EXPORTS = \
 	hakios.starlte_usbcon.h \
 	hakios.starlte_warm.h \
 	hakios.starlte_wifi.h \
+	hakios.sweet_fb.h \
 	hakios.sweet_hid.h \
 	hakios.sweet_media.h \
 	hakios.sweet_sample.h \

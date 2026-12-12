@@ -48,6 +48,7 @@
 #include <sys/hakios.herolte_ufs.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.max98512.h>
+#include <sys/hakios.starlte_gpu.h>
 #include <sys/hakios.starlte_reboot.h>
 #include <sys/hakios.starlte_warm.h>
 #include <sys/hakios.xnu.h>
@@ -137,7 +138,6 @@ _Static_assert(sizeof(struct scion_reentry) == SCNR_SIZE, "scion_reentry size");
 
 extern void hakios_shannon_quiesce(void);
 extern void hakios_usb_gadget_quiesce(void);
-extern void starlte_gpu_quiesce(char *out, size_t outlen);   /* bsd/dev/starlte_gpu.c: silent, says what it did */
 
 static uint32_t warm_mode, warm_smp, warm_count;
 static volatile uint32_t warm_busy;

@@ -24,10 +24,7 @@
 
 #include <sys/hakios.herolte_gpu.h>
 #include <sys/hakios.herolte_touch.h>
-/* GPU present, for iokit/Kernel/arm/SweetFramebuffer.cpp. */
-int herolte_gpu_present_slot(uint32_t id, uint64_t first_pa);
-int herolte_gpu_present_map(uint32_t id, const uint64_t *pages, unsigned n);
-bool herolte_gpu_present_draw(int s, uint32_t off, uint32_t stride, uint32_t w, uint32_t h);
+#include <sys/hakios.sweet_fb.h>
 
 #define HG_PMU_PA       0x105c0000u
 #define HG_PMU_G3D_CONF 0x4060u
@@ -490,10 +487,6 @@ hg_job_fragment_rt(uint64_t pixels_va, uint32_t w, uint32_t h, uint32_t stride, 
 	return hg_run(0, what);
 }
 
-/* SweetFramebuffer.cpp skips its CPU copies until this mach time. */
-extern uint64_t sweet_fb_hold_until;
-extern bool sweet_fb_last_surface(uint64_t *pages, unsigned max_pages, unsigned *npages,
-    uint32_t *offset, uint32_t *stride, uint32_t *width, uint32_t *height, uintptr_t *kva);
 
 static uint64_t
 hg_us_since(uint64_t start)

@@ -100,9 +100,8 @@
 #include <sys/hakios.thermal_gov.h>
 #include <sys/hakios.exynos_tmu_driver.h>
 #include <sys/hakios.log.h>
+#include <sys/hakios.starlte_gpu.h>     /* starlte_gpu_thermal(): the GPU's clock down when hot */
 #include <sys/hakios.xnu.h>
-
-extern void starlte_gpu_thermal(int32_t g3d_mc, unsigned at_least);    /* bsd/dev/starlte_gpu.c: the GPU's clock down when hot */
 
 SYSCTL_DECL(_kern_hakios);
 

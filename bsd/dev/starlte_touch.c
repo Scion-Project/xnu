@@ -22,7 +22,6 @@
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 /* when the scripted input (sweetspeed&4096) saw the first frame, 0 before: read by the burst sampler */
 unsigned long long starlte_touch_script_t0;
-extern unsigned long long sweet_fb_frames_shown;       /* iokit/Kernel/arm/SweetFramebuffer.cpp: frames presented since boot */
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
@@ -36,6 +35,7 @@ extern unsigned long long sweet_fb_frames_shown;       /* iokit/Kernel/arm/Sweet
 #include <sys/hakios.starlte_smp.h>
 #include <sys/hakios.starlte_touch.h>
 #include <sys/hakios.starlte_display_power.h>
+#include <sys/hakios.sweet_fb.h>
 #include <sys/hakios.sweet_hid.h>
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
@@ -504,7 +504,6 @@ st_thread(__unused void *arg, __unused wait_result_t wr)
  * times had most of the script run before there was a UI). Swipes use finger 9 in panel pixels
  * through sweet_hid_touch(), like the real ones; Home goes through sweet_hid_key().
  */
-extern uint64_t sweet_fb_first_present;
 /* for sbca (backboardd), whose screenshots are to be timed like this script */
 SYSCTL_QUAD(_kern, OID_AUTO, sweet_first_present, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_fb_first_present,
     "mach_absolute_time() of the first frame on the panel, 0 before");

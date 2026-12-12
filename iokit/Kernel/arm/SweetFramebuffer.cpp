@@ -60,7 +60,11 @@ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/proc.h>
-extern "C" uint32_t sweet_speed_flags(void);     /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
+#include <sys/hakios.herolte_gpu.h>
+#include <sys/hakios.starlte_gpu.h>
+#include <sys/hakios.sweet_fb.h>
+#include <sys/hakios.starlte_touch.h>        /* starlte_touch_script_t0 (bsd/dev/starlte_touch.c) */
+#include <arm64/sweet_speed.h>          /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
 /*
  * boot-arg sweetfb_prof=1 (off by default): where a frame waits, in the ten-second lines the gap histogram is printed with
  * ("A5XELTE FB prof: ..."): how long a swap call was held (for the chains of the swap before it), how long the tick that
@@ -69,7 +73,7 @@ extern "C" uint32_t sweet_speed_flags(void);     /* boot-arg sweetspeed (osfmk/a
  * was doing: held in a swap call, GPU chains of it queued or running (the frame is being drawn, its swap has not come), or
  * nothing of it on the GPU at all (it is computing, or waiting for something else). Counters only: two clock reads a swap.
  */
-static uint32_t sweet_fb_prof; extern "C" uint64_t sweet_fb_first_present; /* defined under HEROLTE below, at the end for FRANKEL */
+static uint32_t sweet_fb_prof;  /* (sweet_fb_first_present is defined under HEROLTE below, at the end for FRANKEL) */
 static volatile int32_t sweet_fb_pf_inswap;
 static struct {
 	uint64_t swaps, held_ns, held_max;                      /* swap calls, and how long they were held */
@@ -106,12 +110,10 @@ static struct {
 static uint64_t sweet_fb_tr_t0;         /* kern.hakios.sweetfb_trace_go: when the ring was started (0: the scripted input's) */
 static volatile uint32_t sweet_fb_tr_n;
 static bool sweet_fb_tr_dumped;
-extern "C" unsigned long long starlte_touch_script_t0;         /* bsd/dev/starlte_touch.c */
-extern "C" void sweet_fb_trace_event(char what, uint32_t arg);
 /* every frame presented since boot (one thread counts): bsd/dev/starlte_touch.c prints it between the scripted input's steps */
 extern "C" { unsigned long long sweet_fb_frames_shown; }
 
-extern "C" void
+void
 sweet_fb_trace_event(char what, uint32_t arg)
 {
 	if (!sweet_fb_trace || sweet_fb_tr_dumped) {
@@ -150,14 +152,14 @@ sweet_fb_trace_dump(void)
 }
 
 /* whether the ring takes events now (StarbiteMali.cpp asks before it looks up a waiting thread's name) */
-extern "C" bool
+bool
 sweet_fb_trace_active(void)
 {
 	return sweet_fb_trace != 0 && !sweet_fb_tr_dumped;
 }
 
 /* kern.hakios.sweetfb_trace_go (bsd/dev/starlte_gpu.c): start the ring now, print it S seconds later */
-extern "C" void
+void
 sweet_fb_trace_go(uint32_t s)
 {
 	sweet_fb_tr_dumped = true;              /* (no events while it is reset) */
@@ -172,7 +174,6 @@ sweet_fb_trace_go(uint32_t s)
 	__atomic_store_n(&sweet_fb_tr_dumped, s == 0, __ATOMIC_RELEASE);
 	IOLog("FBT: started at mach_absolute_time %llu, printed in %u s\n", sweet_fb_tr_t0, s);
 }
-extern "C" unsigned starlte_gpu_user_pending(void);            /* bsd/dev/starlte_gpu.c: app chains queued or running */
 
 static uint32_t sweet_fb_gaps[5];       /* vsync ticks between presented frames (sweetspeed&16384, see the present path) */
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
@@ -244,19 +245,15 @@ sweet_fb_is_brightness(const char *key)
 #if defined(ARM64_BOARD_CONFIG_HEROLTE)
 static void sweet_fb_copy_init(void);
 /* No CPU copies to the panel before this mach time (herolte_gpu.c). */
-extern "C" uint64_t sweet_fb_hold_until;
 uint64_t sweet_fb_hold_until;
 /* Last surface copied full-screen to the panel (GPU copy test). */
 static uint32_t sweet_fb_last_surface_id;
 /* mach_absolute_time() of the first swap that put pixels on the panel (0: none yet), for scripted
  * test input (starlte_touch.c, sweetswipe=1) */
-extern "C" uint64_t sweet_fb_first_present;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 extern "C" void hakios_exynos_cpufreq_frame(void);     /* bsd/dev/hakios.exynos_cpufreq.c: the frame boost */
 #endif
 uint64_t sweet_fb_first_present;
-extern "C" bool sweet_fb_last_surface(uint64_t *pages, unsigned max_pages, unsigned *npages,
-    uint32_t *offset, uint32_t *stride, uint32_t *width, uint32_t *height, uintptr_t *kva);
 /* bsd/dev/herolte_gpu.c: the Mali scales a surface to the whole panel. On
  * STARLTE (whose board config also defines HEROLTE) the S9's Mali-G72 does
  * it instead: bsd/dev/starlte_gpu.c, ready once its boot-time GPU tests
@@ -265,14 +262,7 @@ extern "C" bool sweet_fb_last_surface(uint64_t *pages, unsigned max_pages, unsig
 #define herolte_gpu_present_slot starlte_gpu_present_slot
 #define herolte_gpu_present_map starlte_gpu_present_map
 #define herolte_gpu_present_draw starlte_gpu_present_draw
-extern "C" int starlte_gpu_present_ready(void);
-extern "C" uint64_t starlte_gpu_user_seq(void);
-extern "C" int starlte_gpu_user_wait_seq(uint64_t seq, bool block);
-extern "C" uint64_t starlte_gpu_user_done(void);
 #endif
-extern "C" int herolte_gpu_present_slot(uint32_t id, uint64_t first_pa);
-extern "C" int herolte_gpu_present_map(uint32_t id, const uint64_t *pages, unsigned n);
-extern "C" bool herolte_gpu_present_draw(int s, uint32_t off, uint32_t stride, uint32_t w, uint32_t h);
 #define SWEET_FB_GPU_MAX_PAGES 3072     /* one 12 MiB GPU slot (starlte_gpu.c): 1242x2208 x 5120 B */
 #endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
@@ -306,13 +296,6 @@ extern "C" bool herolte_gpu_present_draw(int s, uint32_t off, uint32_t stride, u
  * (sweetfb_noconsole=1 is how it is anyway with the GUI) and a panic's screen. The USB console's "shot" reads the
  * buffer VGF0 shows (hakios_fb_scanned(), 828 x 1702, unscaled).
  */
-extern "C" int starlte_gpu_present_scan_map(uint64_t pa, uint64_t bytes);
-extern "C" bool starlte_gpu_present_copy(int s, uint32_t off, uint32_t stride, uint32_t w, uint32_t h, uint64_t dst_off,
-    uint32_t dst_stride);
-extern "C" bool starlte_gpu_present_from_scan(uint64_t src_off, uint32_t stride, uint32_t w, uint32_t h);
-extern "C" uint32_t sweet_fb_dpp_want, sweet_fb_dpp_rearm;     /* bsd/dev/starlte_gpu.c (the sysctl) */
-extern "C" uint32_t sweet_fb_hold_us;                          /* bsd/dev/starlte_gpu.c: kern.hakios.sweetfb_hold */
-extern "C" uint64_t sweet_fb_hold_n, sweet_fb_hold_timeouts, sweet_fb_hold_ns, sweet_fb_hold_max_ns;
 extern "C" int hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t rowbytes);
 extern "C" int hakios_scanout_memory(uint64_t bytes, unsigned count, uint64_t *phys);
 extern "C" int hakios_scanout_attach(int mode, const uint64_t *phys, unsigned count, uint32_t width, uint32_t height,
@@ -793,8 +776,7 @@ AppleCLCD::start(IOService *provider)
  * The panel's memory for the USB console's "shot" (drivers/usb/hakios.dwc3.c): this board has no vinfo for it to fall
  * back on (the shot failed with "a picture of 0x0"). 1 ("the shown buffer"), or 0 before the framebuffer has started.
  */
-extern "C" int hakios_fb_scanned(uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes, unsigned *index);
-extern "C" int
+int
 hakios_fb_scanned(uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes, unsigned *index)
 {
 	if (sweet_fb_scan_base == 0) {
@@ -2129,8 +2111,6 @@ AppleCLCD::present(const uint8_t *rec)
 		 */
 		if (layer > 0 && src != 0 && w <= 256 && h <= 256) {	/* the pointer: whichever upper layer holds it */
 			/* 0397: where the pointer layer is drawn (logical), for the touch driver's direct touch */
-			extern volatile int32_t sweet_fb_cur_x, sweet_fb_cur_y;
-			extern volatile uint32_t sweet_fb_cur_seq;
 			sweet_fb_cur_x = dx - sx;      /* unclipped origin: sx grew by what the left edge cut */
 			sweet_fb_cur_y = dy - sy;
 			__atomic_fetch_add(&sweet_fb_cur_seq, 1, __ATOMIC_RELEASE);
@@ -2496,7 +2476,7 @@ AppleCLCD::dppLeave(const char *why, bool restore, int how)
  * of the last full-screen iOS surface, its layout and kernel address. The
  * surface stays alive in the id table while iOS uses it; the test runs once.
  */
-extern "C" bool
+bool
 sweet_fb_last_surface(uint64_t *pages, unsigned max_pages, unsigned *npages,
     uint32_t *offset, uint32_t *stride, uint32_t *width, uint32_t *height, uintptr_t *kva)
 {

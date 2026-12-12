@@ -27,17 +27,16 @@
 #include <kern/locks.h>
 #include <sys/errno.h>
 #include <sys/hakios.exynos_acpm.h>
+#include <sys/hakios.starlte_gpu.h>
+#include <sys/hakios.starlte_touch.h>
+#include <sys/hakios.sweet_fb.h>
+#include <sys/hakios.xnu.h>
+#include <arm64/sweet_speed.h>
+#include <pexpert/arm64/sweet_gic.h>
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-extern bool starlte_pmic_read(uint32_t type, uint32_t reg, uint8_t *val);
-extern bool starlte_pmic_write(uint32_t type, uint32_t reg, uint8_t val);
-extern bool starlte_acpm_dvfs(uint32_t domain, uint32_t khz);
 static void sg_clock_up(void);
 static uint32_t sg_boot_khz;            /* the rate sg_clock_up() got from the APM; 0: the clock was never raised */
 static unsigned sg_cool_level;          /* starlte_gpu_thermal(): 0 the boot's rate, 1 455 MHz at most, 2 260 MHz */
-/* SweetFramebuffer.cpp: no CPU copies to the panel before this mach time. */
-extern uint64_t sweet_fb_hold_until;
-#include <sys/hakios.starlte_gpu.h>
 
 #define SG_PMU_G3D_PA   0x14064000u     /* page with CONFIGURATION +0x40, STATUS +0x44 */
 #define SG_PMU_G3D_CONF 0x40u
@@ -651,11 +650,6 @@ static uint64_t sgp_frames, sgp_ns_sum, sgp_ns_max;
 static LCK_GRP_DECLARE(sg_lck_grp, "starlte_gpu");
 static LCK_MTX_DECLARE(sg_lock, &sg_lck_grp);
 
-int starlte_gpu_present_ready(void);
-int starlte_gpu_present_slot(uint32_t id, uint64_t first_pa);
-int starlte_gpu_present_map(uint32_t id, const uint64_t *pages, unsigned n);
-bool starlte_gpu_present_draw(int s, uint32_t off, uint32_t stride, uint32_t w, uint32_t h);
-
 static bool
 sgp_as_idle(void)
 {
@@ -887,11 +881,6 @@ starlte_gpu_present_draw(int s, uint32_t off, uint32_t stride, uint32_t w, uint3
 static uint64_t sgp_scan_bytes;                 /* mapped at SGP_SCAN_VA, 0 none */
 static uint64_t sgp_copy_frames, sgp_copy_ns_sum, sgp_copy_ns_max, sgp_copy_window;
 
-int starlte_gpu_present_scan_map(uint64_t pa, uint64_t bytes);
-bool starlte_gpu_present_copy(int s, uint32_t off, uint32_t stride, uint32_t w, uint32_t h, uint64_t dst_off,
-    uint32_t dst_stride);
-bool starlte_gpu_present_from_scan(uint64_t src_off, uint32_t stride, uint32_t w, uint32_t h);
-
 /* The DPP's buffers [pa, pa + bytes) at SGP_SCAN_VA, once. 0, or -1 (nothing changed). The vsync thread only. */
 int
 starlte_gpu_present_scan_map(uint64_t pa, uint64_t bytes)
@@ -1120,7 +1109,6 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_hold, CTLTYPE_INT | CTLFLAG_RW | CTL
     sweet_fb_hold_sysctl, "I", "a swap waits up to US microseconds for the tick to take the frame before it (0: replaces it)");
 
 /* kern.hakios.sweetfb_trace_go=S: the framebuffer's event ring (sweetfb_trace) started now and printed S seconds later */
-extern void sweet_fb_trace_go(uint32_t s);
 static void sgu_pc_go(void);
 static int
 sweet_fb_trace_go_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -1177,14 +1165,6 @@ static uint16_t sgu_l3_free[SGU_L3_TABLES];
 static unsigned sgu_l3_nfree, sgu_l3_live, sgu_l3_said;
 static bool sgu_ready;
 static uint64_t sgu_jobs, sgu_faults;
-
-int starlte_gpu_user_ready(void);
-bool starlte_gpu_user_param(uint32_t param, uint64_t *value);
-bool starlte_gpu_user_map(uint64_t va, const uint64_t *pages, unsigned n);
-bool starlte_gpu_user_map_prot(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes);
-void starlte_gpu_user_unmap(uint64_t va, unsigned n);
-int starlte_gpu_user_submit(uint64_t jc, uint32_t requirements);
-extern void starbite_mali_publish(void);        /* iokit/Kernel/arm/StarbiteMali.cpp */
 
 static bool
 sgu_as_wait(unsigned as)
@@ -1989,9 +1969,7 @@ sgu_pc_take(uint32_t req, uint64_t ns)
 #define SGU_DUMP_ROWS 480
 static struct { uint32_t us, gap; uint8_t fragment, idle; } sgu_dump_row[SGU_DUMP_ROWS];
 static unsigned sgu_dump_n;
-extern unsigned long long starlte_touch_script_t0;      /* bsd/dev/starlte_touch.c */
 extern int proc_selfpid(void);
-extern void sweet_fb_trace_event(char what, uint32_t arg);     /* iokit/Kernel/arm/SweetFramebuffer.cpp (sweetfb_trace) */
 static uint32_t sg_clock_khz(void);
 static uint32_t sgu_trace_run;                                  /* chains run since the queue was last empty */
 static unsigned sgu_q_head, sgu_q_count, sgu_q_deepest;
@@ -2039,7 +2017,6 @@ static uint32_t sgu_flushred;
 #define SGU_INTID_GPU           315             /* SPI 283 */
 #define SGU_MMU_BITS            0x00030003u     /* AS0 and AS1: page fault (n) and bus error (n + 16) */
 #define SGU_GPU_BITS            0x81u           /* GPU_FAULT and MULTIPLE_GPU_FAULTS, what the polled path looks at */
-extern kern_return_t starlte_gic_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 static uint32_t sgu_irq_want;
 static uint32_t sgu_irq_us = 1000;
 static volatile bool sgu_irq_live;
@@ -2078,7 +2055,6 @@ static struct {
 	uint64_t bin_n[SGU_TM_BINS], bin_gpu[SGU_TM_BINS];
 } sgu_tm_k[2];
 static uint64_t sgu_tm_gap, sgu_tm_gaps, sgu_tm_gap_max, sgu_tm_cpu_big, sgu_tm_cpu_lit;
-extern int cpu_number(void);
 
 /* `us` microseconds, spun (see sgu_busyspin) */
 static void
@@ -2189,11 +2165,8 @@ sgu_irq_attach(void)
 /* sgu_pri: kern/sched.h's BASEPRI_KERNEL (81) and MAXPRI_KERNEL (95), which a BSD file does not see */
 #define SGU_PRI_KERNEL  81
 #define SGU_PRI_MOST    95
-extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
-    thread_t *new_thread);
 static LCK_MTX_DECLARE(sgu_q_lock, &sg_lck_grp);
 static LCK_MTX_DECLARE(sgu_q_nap_lock, &sg_lck_grp);
-extern uint32_t sweet_speed_flags(void);                /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
 
 /* sg_lock held. 0: nothing on the GPU any more; EBUSY: still running (block false); EIO: failed. */
 static int
@@ -2284,9 +2257,6 @@ sgu_retire_locked(bool block)
 	}
 	return ok ? 0 : EIO;
 }
-
-int starlte_gpu_user_submit2(uint64_t jc, uint32_t requirements, bool async, uint64_t *seq);
-int starlte_gpu_user_wait_seq(uint64_t seq, bool block);
 
 /* A slot's next chain: where it starts, every shader core, AS1 with its cache flushes. */
 static void
@@ -2825,7 +2795,6 @@ sgu_q_enqueue(uint64_t jc, uint32_t requirements)
 }
 
 /* How many app chains are queued or running (the framebuffer's sweetfb_prof asks at a tick that has no new frame). */
-unsigned starlte_gpu_user_pending(void);
 unsigned
 starlte_gpu_user_pending(void)
 {
@@ -2837,7 +2806,6 @@ starlte_gpu_user_pending(void)
  * read without a lock by the framebuffer's vsync tick (sweetfb_nowait), which never sleeps for the GPU. The worker writes it
  * as it retires each chain, woken by the GPU's job interrupt with sgu_irq=1, so the tick sees a frame done by a load.
  */
-uint64_t starlte_gpu_user_done(void);
 uint64_t
 starlte_gpu_user_done(void)
 {
@@ -2845,7 +2813,6 @@ starlte_gpu_user_done(void)
 }
 
 /* The number of the last chain an app has submitted (0: none, or no queue): what a frame shown now must wait for. */
-uint64_t starlte_gpu_user_seq(void);
 uint64_t
 starlte_gpu_user_seq(void)
 {
@@ -2939,7 +2906,6 @@ starlte_gpu_user_wait_seq(uint64_t seq, bool block)
  * number of the last chain finished). 0: that chain is done. For a client whose fences each stand for a chain of its own
  * (StarbiteMali's WAIT_SEQ): a wait for the whole queue holds a thread for work that is not its own.
  */
-int starlte_gpu_user_wait_seq_for(uint64_t seq, uint64_t timeout_ns, uint64_t *done);
 int
 starlte_gpu_user_wait_seq_for(uint64_t seq, uint64_t timeout_ns, uint64_t *done)
 {
@@ -3172,8 +3138,6 @@ sg_clock_up(void)
 #define SG_COOL_HYST_MC 5000
 #define SG_NOT_READ_MC  (-273000)
 
-void starlte_gpu_thermal(int32_t g3d_mc, unsigned at_least);
-
 void
 starlte_gpu_thermal(int32_t g3d_mc, unsigned at_least)
 {
@@ -3342,7 +3306,6 @@ starlte_gpu_probe(void)
  * written into `out` instead. The same registers and order as sg_soft_reset() and sg_cores_off(). Nothing when this
  * driver never mapped the GPU.
  */
-void starlte_gpu_quiesce(char *out, size_t outlen);
 void
 starlte_gpu_quiesce(char *out, size_t outlen)
 {

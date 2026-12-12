@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
+#include <sys/hakios.starlte_gpu.h>
 
 /* the kernel log ring the S9 keeps for its UFS/SD log (osfmk/console/serial_console.c, starlte_usbcon.c) */
 void sweet_log_append(const char *c, int size);
@@ -62,19 +63,12 @@ sweet_ufs_rootdev(dev_t *dev)
 }
 
 /* the S9's Mali-G72 (StarbiteMali.cpp): no GPU on this board yet (the Pixel's is a PowerVR) */
-int starlte_gpu_user_ready(void);
 int starlte_gpu_user_ready(void) { return 0; }
-bool starlte_gpu_user_param(uint32_t param, uint64_t *value);
 bool starlte_gpu_user_param(uint32_t param, uint64_t *value) { (void)param; (void)value; return false; }
-bool starlte_gpu_user_map(uint64_t va, const uint64_t *pages, unsigned n);
 bool starlte_gpu_user_map(uint64_t va, const uint64_t *pages, unsigned n) { (void)va; (void)pages; (void)n; return false; }
-bool starlte_gpu_user_map_prot(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes);
 bool starlte_gpu_user_map_prot(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes) { (void)va; (void)pages; (void)n; (void)gpu_writes; return false; }
-void starlte_gpu_user_unmap(uint64_t va, unsigned n);
 void starlte_gpu_user_unmap(uint64_t va, unsigned n) { (void)va; (void)n; }
-int starlte_gpu_user_submit(uint64_t jc, uint32_t requirements);
 int starlte_gpu_user_submit(uint64_t jc, uint32_t requirements) { (void)jc; (void)requirements; return ENODEV; }
-int starlte_gpu_user_submit2(uint64_t jc, uint32_t requirements, bool async, uint64_t *seq);
 int
 starlte_gpu_user_submit2(uint64_t jc, uint32_t requirements, bool async, uint64_t *seq)
 {
@@ -84,9 +78,7 @@ starlte_gpu_user_submit2(uint64_t jc, uint32_t requirements, bool async, uint64_
 	}
 	return ENODEV;
 }
-int starlte_gpu_user_wait_seq(uint64_t seq, bool block);
 int starlte_gpu_user_wait_seq(uint64_t seq, bool block) { (void)seq; (void)block; return 0; }
-int starlte_gpu_user_wait_seq_for(uint64_t seq, uint64_t timeout_ns, uint64_t *done);
 int
 starlte_gpu_user_wait_seq_for(uint64_t seq, uint64_t timeout_ns, uint64_t *done)
 {
@@ -96,7 +88,6 @@ starlte_gpu_user_wait_seq_for(uint64_t seq, uint64_t timeout_ns, uint64_t *done)
 	}
 	return 0;
 }
-uint64_t starlte_gpu_user_seq(void);
 uint64_t starlte_gpu_user_seq(void) { return 0; }
 
 /* the S9's PMIC over ACPM (starlte_usbcon.c): refused. No PMIC access on this board, read or write. */

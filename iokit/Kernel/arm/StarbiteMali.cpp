@@ -31,31 +31,16 @@
 
 #include "SweetSurface.h"
 #include <pexpert/pexpert.h>
+#include <sys/hakios.starlte_gpu.h>     /* bsd/dev/starlte_gpu.c: the GPU for apps, and the fault hunt's counters it prints */
+#include <sys/hakios.sweet_fb.h>        /* iokit/Kernel/arm/SweetFramebuffer.cpp: the event ring (sweetfb_trace) */
+#include <arm64/sweet_speed.h>          /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
 
 /* boot-arg sweetspeed&64 lets clients that ask (SBM_ASYNC) have their submits return at once */
-extern "C" uint32_t sweet_speed_flags(void);
 static bool sbm_async_ok;
 
 extern "C" void sweet_memstat_gpu_client(struct proc *p);  /* bsd/kern/kern_memorystatus.c */
 extern "C" void *get_bsdtask_info(task_t);
 extern "C" void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr);
-
-extern "C" {
-int starlte_gpu_user_ready(void);
-bool starlte_gpu_user_param(uint32_t param, uint64_t *value);
-bool starlte_gpu_user_map(uint64_t va, const uint64_t *pages, unsigned n);
-bool starlte_gpu_user_map_prot(uint64_t va, const uint64_t *pages, unsigned n, bool gpu_writes);
-void starlte_gpu_user_unmap(uint64_t va, unsigned n);
-int starlte_gpu_user_submit(uint64_t jc, uint32_t requirements);
-int starlte_gpu_user_submit2(uint64_t jc, uint32_t requirements, bool async, uint64_t *seq);
-int starlte_gpu_user_wait_seq(uint64_t seq, bool block);
-int starlte_gpu_user_wait_seq_for(uint64_t seq, uint64_t timeout_ns, uint64_t *done);
-uint64_t starlte_gpu_user_seq(void);
-void starbite_mali_publish(void);
-/* the GPU fault hunt's counters (bsd/dev/starlte_gpu.c prints them) */
-extern uint64_t starlte_gpu_va_soon, starlte_gpu_va_soonest_us, starlte_gpu_kept, starlte_gpu_leaked;
-extern uint32_t starlte_gpu_va_soon_ms;
-}
 
 /* panfrost_drm.h layouts. */
 struct sbm_submit {
@@ -1160,8 +1145,6 @@ static int sbm_prof_checked;
 static struct { uint64_t tid, n, ns; char name[24]; } sbm_waiter[8];
 static uint64_t sbm_wait_kind_n[3], sbm_wait_kind_ns[3];
 extern "C" uint64_t thread_tid(thread_t thread);
-extern "C" void sweet_fb_trace_event(char what, uint32_t arg);  /* iokit/Kernel/arm/SweetFramebuffer.cpp (sweetfb_trace) */
-extern "C" bool sweet_fb_trace_active(void);
 extern "C" void bsd_getthreadname(void *uth, char *buffer);
 extern "C" void *current_uthread(void);
 

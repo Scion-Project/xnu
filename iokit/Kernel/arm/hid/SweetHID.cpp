@@ -24,6 +24,7 @@
 #include <libkern/c++/OSArray.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.sweet_hid.h>
+#include <sys/hakios.sweet_fb.h>        /* where the pointer layer is drawn (sweet_fb_cur_*) */
 
 #include "IOHIDEventService.h"
 #include "IOHIDEventServiceUserClient.h"
@@ -679,8 +680,6 @@ SweetHIDTouch::touchTestFired(OSObject *owner, IOTimerEventSource *sender)
  * difference, once per drawn frame. The hotspot is measured once: the pointer pushed into the top-left
  * corner (position 0,0) is drawn at -hotspot.
  */
-extern volatile int32_t sweet_fb_cur_x, sweet_fb_cur_y;
-extern volatile uint32_t sweet_fb_cur_seq;
 static struct {
 	int primary, lastX, lastY, travel, accX, accY;
 	uint32_t downMask;
