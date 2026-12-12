@@ -11,8 +11,9 @@
  *      Q-channels; the SysMMUs read (and set to pass addresses through if they do not); the block's version read.
  *   3  2, and the firmware: mfc_fw.bin read from the phone's own VENDOR partition (read only, never mounted), checked,
  *      copied to the window, the block's processor started on it, SYS_INIT, and the firmware's date read.
- * A step that fails stops there and the block is not touched again this boot. An mfc=2 or 3 boot leaves the domain on
- * until the next boot (nothing here turns it off yet): a test setting.
+ * A step that fails stops there: if the block's processor had been started it is stopped again (RISC_ON 0), and nothing
+ * else of the block is touched again this boot. An mfc=2 or 3 boot leaves the domain and its clocks on until the next
+ * boot (nothing here turns them off yet): a test setting, and not a boot to measure idle power on.
  *
  * The firmware is Samsung's and travels with nothing of ours: it is read at boot from /firmware/mfc_fw.bin of VENDOR
  * (the phone's Android's /vendor/firmware/mfc_fw.bin) through the read-only ext4 reader the modem's driver uses for EFS
@@ -368,6 +369,20 @@ wait_answer(uint32_t ms, uint32_t *error)
 	return 0;
 }
 
+/*
+ * The end of a start, once RISC_ON has been written 1: every ending but a running firmware stops the block's processor
+ * again (hakios.mfc_fw.h: mfc_start_must_stop), and says what RISC_ON then reads. True only for a firmware left running.
+ */
+static bool
+firmware_ended(enum mfc_start end)
+{
+	if (mfc_start_must_stop(end)) {
+		wr(regs, RISC_ON, 0);
+		mfc_say("3: %s: the block's processor stopped again (RISC_ON %#x)\n", mfc_start_name(end), rd(regs, RISC_ON));
+	}
+	return end == MFC_START_RUNS;
+}
+
 static bool
 firmware_start(void)
 {
@@ -439,10 +454,9 @@ firmware_start(void)
 	wr(regs, MFC_OFF, 0);
 	answer = wait_answer(2000, &error);
 	if (answer != R2H_FW_STATUS) {
-		mfc_say("3: the block's processor started: answer %u, wanted %u, error %#x; RISC_ON %#x: stopped again\n", answer,
+		mfc_say("3: the block's processor started: answer %u, wanted %u, error %#x; RISC_ON %#x\n", answer,
 		    R2H_FW_STATUS, error, rd(regs, RISC_ON));
-		wr(regs, RISC_ON, 0);
-		return false;
+		return firmware_ended(MFC_START_SILENT);
 	}
 	wr(regs, CONTEXT_MEM_ADDR, layout.context);
 	wr(regs, CONTEXT_MEM_SIZE, MFC_FW_DEV_CONTEXT);
@@ -453,13 +467,13 @@ firmware_start(void)
 	if (answer != R2H_SYS_INIT) {
 		mfc_say("3: SYS_INIT: answer %u, wanted %u, error %#x%s\n", answer, R2H_SYS_INIT, error,
 		    answer == 0 ? " (nothing in 2 s)" : "");
-		return false;
+		return firmware_ended(MFC_START_NO_INIT);
 	}
 	fw_reg = rd(regs, FW_VERSION);
 	v = mfc_fw_version(fw_reg);
 	mfc_say("3: the firmware runs: its date %02u-%02u-%02u (kind %c)%s, register %#x; the block's version %#x\n", v.year, v.month,
 	    v.day, v.kind, v.plausible ? "" : ", WHICH IS NO DATE", fw_reg, rd(regs, MFC_VERSION));
-	return v.plausible;
+	return firmware_ended(mfc_start_end(true, true, v.plausible));
 }
 
 static void
@@ -473,7 +487,7 @@ mfc_thread(void *arg __unused, wait_result_t w __unused)
 		ok = firmware_start();
 	}
 	mfc_say("mfc=%u done%s; nothing is decoded by this stage: video stays in software\n", steps,
-	    ok ? "" : ": A STEP FAILED, THE BLOCK IS LEFT ALONE");
+	    ok ? "" : ": A STEP FAILED; the block's processor is not running, what was switched on stays on until the restart");
 	thread_terminate(current_thread());
 }
 
