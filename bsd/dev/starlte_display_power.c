@@ -27,6 +27,7 @@
 #include <sys/hakios.starlte_display_power.h>
 #include <sys/hakios.s6e3ha8.h>
 #include <sys/hakios.exynos_acpm.h>
+#include <sys/hakios.sensors.h>
 
 static LCK_GRP_DECLARE(starlte_display_grp, "starlte_display");
 static LCK_MTX_DECLARE(starlte_display_lock, &starlte_display_grp);
@@ -51,6 +52,7 @@ starlte_display_power_set(bool on)
 	    panel == ENODEV ? "" : panel == 0 ? "; the panel told (panel_sleep)" : "; the panel NOT told (panel_sleep: EIO)");
 	lck_mtx_unlock(&starlte_display_lock);
 	hakios_exynos_cpufreq_screen(on);       /* (nothing unless a screen-off rule of the governor is asked for) */
+	hakios_ssp_screen(on);                  /* (a time stamped; the hub is told only with shub_lcd=) */
 }
 
 bool
