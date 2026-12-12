@@ -4175,6 +4175,10 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
 		if (exchangedata_on) {
 			cap->capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_EXCHANGEDATA;
 		}
+		/* clonefile(2) is supported on HFS+, as a full copy (hfs_vnop_clonefile) */
+		if ((hfsmp->hfs_flags & HFS_STANDARD) == 0) {
+			cap->capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_CLONE;
+		}
 
 		cap->capabilities[VOL_CAPABILITIES_RESERVED1] = 0;
 		cap->capabilities[VOL_CAPABILITIES_RESERVED2] = 0;
@@ -4233,6 +4237,7 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
 
 		/* HFS always supports exchangedata and searchfs in the on-disk format natively */
 		cap->valid[VOL_CAPABILITIES_INTERFACES] |= (VOL_CAP_INT_SEARCHFS | VOL_CAP_INT_EXCHANGEDATA);
+		cap->valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_CLONE;
 
 
 		cap->valid[VOL_CAPABILITIES_RESERVED1] = 0;

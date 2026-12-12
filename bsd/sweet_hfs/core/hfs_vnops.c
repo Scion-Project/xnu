@@ -156,6 +156,7 @@ int hfs_vnop_rename(struct vnop_rename_args*);
 int hfs_vnop_renamex(struct vnop_renamex_args*);
 int hfs_vnop_rmdir(struct vnop_rmdir_args*);
 int hfs_vnop_symlink(struct vnop_symlink_args*);
+int hfs_vnop_clonefile(struct vnop_clonefile_args*);
 int hfs_vnop_setattr(struct vnop_setattr_args*);
 int hfs_vnop_readlink(struct vnop_readlink_args *);
 int hfs_vnop_pathconf(struct vnop_pathconf_args *);
@@ -5638,6 +5639,363 @@ out:
 }
 
 
+/*
+ * clonefile(2) support.
+ *
+ * HFS+ has no shared extents, so a clone here is a real copy of the file:
+ * the target is created with hfs_makenode (hfs_vnop_symlink for a symlink),
+ * then the data fork, the resource fork and the extended attributes are
+ * copied through the ordinary VNOPs.  Each write therefore allocates in its
+ * own journal transaction, exactly as write(2) would, and no transaction
+ * spans the copy.  The timestamps and BSD flags of the source are applied
+ * last, so that an immutable or append-only source cannot stop the copy.
+ *
+ * Only iocounts are held across the copy: every VNOP used below takes its
+ * own cnode locks, and no two cnode locks are ever held at the same time.
+ *
+ * Directories are not cloned (ENOTSUP); copyfile(3) and other callers fall
+ * back to a regular copy on ENOTSUP.
+ */
+#define HFS_CLONE_IOSIZE	(256 * 1024)
+
+/* Copy the data fork of fvp into tvp. */
+static int
+hfs_clone_data(vnode_t fvp, vnode_t tvp, caddr_t buf, vfs_context_t ctx)
+{
+	kauth_cred_t cred = vfs_context_ucred(ctx);
+	proc_t p = vfs_context_proc(ctx);
+	off_t offset = 0;
+	int resid = 0;
+	int len;
+	int error;
+
+	for (;;) {
+		error = vn_rdwr(UIO_READ, fvp, buf, HFS_CLONE_IOSIZE, offset,
+		                UIO_SYSSPACE, IO_NOAUTH, cred, &resid, p);
+		if (error)
+			return (error);
+		len = HFS_CLONE_IOSIZE - resid;
+		if (len <= 0)
+			return (0);	/* EOF */
+
+		error = vn_rdwr(UIO_WRITE, tvp, buf, len, offset,
+		                UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, cred, &resid, p);
+		if (error)
+			return (error);
+		if (resid != 0)
+			return (EIO);
+		offset += len;
+	}
+}
+
+/* Copy the resource fork of fvp into tvp, in chunks. */
+static int
+hfs_clone_rsrc(vnode_t fvp, vnode_t tvp, caddr_t buf, uio_t uio, vfs_context_t ctx)
+{
+	size_t size = 0;
+	size_t dummy = 0;
+	size_t len;
+	off_t offset;
+	int error;
+
+	error = VNOP_GETXATTR(fvp, XATTR_RESOURCEFORK_NAME, NULL, &size,
+	                      XATTR_NOSECURITY, ctx);
+	if (error)
+		return (error);
+
+	for (offset = 0; offset < (off_t)size; offset += (off_t)len) {
+		len = MIN(size - (size_t)offset, (size_t)HFS_CLONE_IOSIZE);
+
+		uio_reset(uio, offset, UIO_SYSSPACE, UIO_READ);
+		uio_addiov(uio, CAST_USER_ADDR_T(buf), len);
+		error = VNOP_GETXATTR(fvp, XATTR_RESOURCEFORK_NAME, uio, &dummy,
+		                      XATTR_NOSECURITY, ctx);
+		if (error)
+			return (error);
+		len -= (size_t)uio_resid(uio);
+		if (len == 0)
+			return (0);	/* the fork shrank under us */
+
+		uio_reset(uio, offset, UIO_SYSSPACE, UIO_WRITE);
+		uio_addiov(uio, CAST_USER_ADDR_T(buf), len);
+		error = VNOP_SETXATTR(tvp, XATTR_RESOURCEFORK_NAME, uio,
+		                      XATTR_NOSECURITY, ctx);
+		if (error)
+			return (error);
+	}
+	return (0);
+}
+
+/* Copy one extended attribute (other than the resource fork). */
+static int
+hfs_clone_one_xattr(vnode_t fvp, vnode_t tvp, const char *name, caddr_t buf,
+                    uio_t uio, vfs_context_t ctx)
+{
+	size_t attrsize = 0;
+	size_t bufsize = 0;
+	caddr_t attrbuf = buf;
+	int error;
+
+	error = VNOP_GETXATTR(fvp, name, NULL, &attrsize, XATTR_NOSECURITY, ctx);
+	if (error)
+		return (error);
+	if (attrsize > HFS_XATTR_MAXSIZE)
+		return (E2BIG);
+	if (attrsize > HFS_CLONE_IOSIZE) {
+		bufsize = attrsize;
+		attrbuf = hfs_malloc_data(bufsize);
+		if (attrbuf == NULL)
+			return (ENOMEM);
+	}
+
+	uio_reset(uio, 0, UIO_SYSSPACE, UIO_READ);
+	uio_addiov(uio, CAST_USER_ADDR_T(attrbuf), attrsize);
+	error = VNOP_GETXATTR(fvp, name, uio, &attrsize, XATTR_NOSECURITY, ctx);
+	if (error == 0) {
+		attrsize -= (size_t)uio_resid(uio);
+		uio_reset(uio, 0, UIO_SYSSPACE, UIO_WRITE);
+		uio_addiov(uio, CAST_USER_ADDR_T(attrbuf), attrsize);
+		error = VNOP_SETXATTR(tvp, name, uio, XATTR_NOSECURITY, ctx);
+	}
+
+	if (bufsize)
+		hfs_free_data(attrbuf, bufsize);
+	return (error);
+}
+
+/*
+ * Copy the extended attributes of fvp to tvp.  listxattr does not return
+ * the protected com.apple.system.* names (the ACL comes with the a_vap of
+ * VNOP_CLONEFILE instead), and on a compressed file it hides the decmpfs
+ * attribute and the resource fork, matching the decompressed data copied.
+ */
+static int
+hfs_clone_xattrs(vnode_t fvp, vnode_t tvp, caddr_t buf, vfs_context_t ctx)
+{
+	struct vnop_listxattr_args largs;
+	uio_t uio = NULL;
+	char *names = NULL;
+	size_t namesize = 0;
+	size_t listed = 0;
+	size_t namelen;
+	char *name;
+	int error;
+
+	largs.a_desc = &vnop_listxattr_desc;
+	largs.a_vp = fvp;
+	largs.a_uio = NULL;
+	largs.a_size = &namesize;
+	largs.a_options = XATTR_NOSECURITY;
+	largs.a_context = ctx;
+	error = hfs_vnop_listxattr(&largs);
+	if (error || namesize == 0)
+		return (error);
+
+	names = hfs_malloc_data(namesize);
+	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+	if (names == NULL || uio == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	uio_addiov(uio, CAST_USER_ADDR_T(names), namesize);
+	largs.a_uio = uio;
+	largs.a_size = &listed;
+	error = hfs_vnop_listxattr(&largs);
+	if (error)
+		goto out;
+	listed = namesize - (size_t)uio_resid(uio);
+
+	for (name = names; name < names + listed; name += namelen + 1) {
+		namelen = strnlen(name, (size_t)(names + listed - name));
+		if (namelen == 0 || name + namelen >= names + listed)
+			break;
+
+		if (strcmp(name, XATTR_RESOURCEFORK_NAME) == 0)
+			error = hfs_clone_rsrc(fvp, tvp, buf, uio, ctx);
+		else
+			error = hfs_clone_one_xattr(fvp, tvp, name, buf, uio, ctx);
+
+		/* An attribute removed since the listing is not an error. */
+		if (error == ENOATTR)
+			error = 0;
+		if (error)
+			break;
+	}
+out:
+	if (uio)
+		uio_free(uio);
+	if (names)
+		hfs_free_data(names, namesize);
+	return (error);
+}
+
+/* Create the symlink *vpp in dvp with the target of the symlink fvp. */
+static int
+hfs_clone_symlink(vnode_t fvp, vnode_t dvp, vnode_t *vpp, struct componentname *cnp,
+                  struct vnode_attr *vap, caddr_t buf, vfs_context_t ctx)
+{
+	struct vnop_readlink_args rargs;
+	struct vnop_symlink_args sargs;
+	uio_t uio;
+	int error;
+
+	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+	if (uio == NULL)
+		return (ENOMEM);
+	uio_addiov(uio, CAST_USER_ADDR_T(buf), MAXPATHLEN);
+	rargs.a_desc = &vnop_readlink_desc;
+	rargs.a_vp = fvp;
+	rargs.a_uio = uio;
+	rargs.a_context = ctx;
+	error = hfs_vnop_readlink(&rargs);
+	if (error == 0) {
+		buf[MAXPATHLEN - uio_resid(uio)] = '\0';
+
+		sargs.a_desc = &vnop_symlink_desc;
+		sargs.a_dvp = dvp;
+		sargs.a_vpp = vpp;
+		sargs.a_cnp = cnp;
+		sargs.a_vap = vap;
+		sargs.a_target = buf;
+		sargs.a_context = ctx;
+		error = hfs_vnop_symlink(&sargs);
+	}
+	uio_free(uio);
+	return (error);
+}
+
+int
+hfs_vnop_clonefile(struct vnop_clonefile_args *ap)
+{
+	vnode_t fvp = ap->a_fvp;
+	vnode_t dvp = ap->a_dvp;
+	vnode_t tvp = NULL;
+	struct componentname *cnp = ap->a_cnp;
+	struct vnode_attr *vap = ap->a_vap;
+	vfs_context_t ctx = ap->a_context;
+	struct vnode_attr va;
+	struct timespec times[4];
+	int have_times[4] = { 0 };
+	caddr_t buf = NULL;
+	uint32_t bsdflags = 0;
+	int setflags = 0;
+	int error;
+
+	*ap->a_vpp = NULL;
+
+	/* HFS standard disks don't support clones */
+	if (VTOVCB(dvp)->vcbSigWord != kHFSPlusSigWord)
+		return (ENOTSUP);
+	/* No recursive copy: directory clones are left to user space. */
+	if (vnode_isdir(fvp))
+		return (ENOTSUP);
+	if (!vnode_isreg(fvp) && !vnode_islnk(fvp))
+		return (EINVAL);
+	if (vnode_mount(fvp) != vnode_mount(dvp))
+		return (EXDEV);
+
+	/* The source timestamps, applied to the clone once it is filled in. */
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_create_time);
+	VATTR_WANTED(&va, va_access_time);
+	VATTR_WANTED(&va, va_modify_time);
+	VATTR_WANTED(&va, va_backup_time);
+	if ((error = vnode_getattr(fvp, &va, ctx)))
+		return (error);
+	if (VATTR_IS_SUPPORTED(&va, va_create_time)) {
+		times[0] = va.va_create_time;
+		have_times[0] = 1;
+	}
+	if (VATTR_IS_SUPPORTED(&va, va_access_time)) {
+		times[1] = va.va_access_time;
+		have_times[1] = 1;
+	}
+	if (VATTR_IS_SUPPORTED(&va, va_modify_time)) {
+		times[2] = va.va_modify_time;
+		have_times[2] = 1;
+	}
+	if (VATTR_IS_SUPPORTED(&va, va_backup_time)) {
+		times[3] = va.va_backup_time;
+		have_times[3] = 1;
+	}
+
+	buf = hfs_malloc_data(HFS_CLONE_IOSIZE);
+	if (buf == NULL)
+		return (ENOMEM);
+
+	/*
+	 * Create the clone without its BSD flags: they are set at the end,
+	 * after the copy.  The data copied is what read(2) returns, so a
+	 * compressed source gives an uncompressed clone.
+	 */
+	if (VATTR_IS_ACTIVE(vap, va_flags)) {
+		bsdflags = vap->va_flags;
+#if HFS_COMPRESSION
+		bsdflags &= ~UF_COMPRESSED;
+#endif
+		VATTR_CLEAR_ACTIVE(vap, va_flags);
+		setflags = 1;
+	}
+
+	if (vnode_islnk(fvp))
+		error = hfs_clone_symlink(fvp, dvp, &tvp, cnp, vap, buf, ctx);
+	else
+		error = hfs_makenode(dvp, &tvp, cnp, vap, ctx);
+	if (error) {
+		tvp = NULL;
+		goto out;
+	}
+
+	if (vnode_isreg(tvp))
+		error = hfs_clone_data(fvp, tvp, buf, ctx);
+	if (error == 0)
+		error = hfs_clone_xattrs(fvp, tvp, buf, ctx);
+	if (error == 0) {
+		VATTR_INIT(&va);
+		if (have_times[0])
+			VATTR_SET(&va, va_create_time, times[0]);
+		if (have_times[1])
+			VATTR_SET(&va, va_access_time, times[1]);
+		if (have_times[2])
+			VATTR_SET(&va, va_modify_time, times[2]);
+		if (have_times[3])
+			VATTR_SET(&va, va_backup_time, times[3]);
+		if (setflags)
+			VATTR_SET(&va, va_flags, bsdflags);
+		if (va.va_active)
+			error = vnode_setattr(tvp, &va, ctx);
+	}
+
+	if (error) {
+		/* Remove the partial clone. */
+		struct vnop_remove_args rargs;
+		int rerror;
+
+		rargs.a_desc = &vnop_remove_desc;
+		rargs.a_dvp = dvp;
+		rargs.a_vp = tvp;
+		rargs.a_cnp = cnp;
+		rargs.a_flags = 0;
+		rargs.a_context = ctx;
+		rerror = hfs_vnop_remove(&rargs);
+		if (rerror)
+			printf("hfs: clonefile: could not remove partial clone %s (%d)\n",
+			       cnp->cn_nameptr, rerror);
+		vnode_put(tvp);
+		tvp = NULL;
+	}
+out:
+	if (setflags) {
+		VATTR_SET_ACTIVE(vap, va_flags);
+		if (error == 0)
+			VATTR_SET_SUPPORTED(vap, va_flags);
+	}
+	hfs_free_data(buf, HFS_CLONE_IOSIZE);
+	*ap->a_vpp = tvp;
+	return (error);
+}
+
+
 /* structures to hold a "." or ".." directory entry */
 struct hfs_stddotentry {
 	u_int32_t	d_fileno;   /* unique file number */
@@ -7416,6 +7774,7 @@ const struct vnodeopv_entry_desc hfs_vnodeop_entries[] = {
     { &vnop_pagein_desc, (VOPFUNC)hfs_vnop_pagein },		/* pagein */
     { &vnop_pageout_desc,(VOPFUNC) hfs_vnop_pageout },		/* pageout */
     { &vnop_copyfile_desc, (VOPFUNC)err_copyfile },		/* copyfile */
+    { &vnop_clonefile_desc, (VOPFUNC)hfs_vnop_clonefile },	/* clonefile */
     { &vnop_blktooff_desc, (VOPFUNC)hfs_vnop_blktooff },		/* blktooff */
     { &vnop_offtoblk_desc, (VOPFUNC)hfs_vnop_offtoblk },		/* offtoblk */
     { &vnop_blockmap_desc, (VOPFUNC)hfs_vnop_blockmap },			/* blockmap */
