@@ -689,7 +689,9 @@ st_script_thread(void *arg, __unused wait_result_t wr)
  * swipe or a key press from the host, so that a flow can be driven and looked at ("shot") with nobody at the phone.
  * X and Y are thousandths of the screen (0 0 top left, 1000 1000 bottom right) and go to panel pixels as the picture
  * does: the 828 x 1792 canvas is drawn 1368 wide from x = 36, full height. A tap holds for 70 ms; a swipe takes MS
- * (default 300, 50 to 5000) with the eased samples of the scripted input above, finger 9, through sweet_hid_touch()
+ * (default 300, 50 to 5000) with the eased samples of the scripted input above, finger 9, through sweet_hid_touch();
+ * a "swipe" that ends where it starts ("touch X Y X Y MS") is a press held there for MS (a long press: the keyboard's
+ * accents, an icon's menu)
  * like a real one; a button is down for MS (default 80, up to 3000: a long press). One at a time; each runs on a
  * thread of its own and says "STARLTE TOUCH: console ..." when it starts and when it is done.
  */
@@ -709,7 +711,8 @@ st_con_thread(__unused void *arg, __unused wait_result_t wr)
 		st_msleep(st_con_job.ms);
 		sweet_hid_key(st_con_job.key, 0);
 	} else if (st_con_job.x0 == st_con_job.x1 && st_con_job.y0 == st_con_job.y1) {
-		for (unsigned t = 0; t < 70; t += 6) {
+		/* a tap (70 ms), or a press held for MS: the samples go on as a finger that stays down does */
+		for (unsigned t = 0; t < st_con_job.ms; t += 6) {
 			sweet_hid_touch(f, 1, st_con_job.x0, st_con_job.y0);
 			st_msleep(6);
 		}
@@ -774,7 +777,7 @@ hakios_input_console_touch(const char *arg)
 	int v[5] = { 0, 0, 0, 0, 300 };
 	unsigned n = st_con_numbers(arg, v, 5);
 	if (n != 2 && n != 4 && n != 5) {
-		printf("usb: touch X Y [X2 Y2 [MS]]: thousandths of the screen; two numbers are a tap, four a swipe (MS 50 to 5000, 300)\n");
+		printf("usb: touch X Y [X2 Y2 [MS]]: thousandths of the screen; two numbers are a tap, four a swipe (MS 50 to 5000, 300); X2 Y2 = X Y: a press held for MS\n");
 		return;
 	}
 	if (n == 2) {
@@ -795,9 +798,10 @@ hakios_input_console_touch(const char *arg)
 	st_con_job.y0 = v[1] * 2959 / 1000;
 	st_con_job.x1 = 36 + v[2] * 1368 / 1000;
 	st_con_job.y1 = v[3] * 2959 / 1000;
-	st_con_job.ms = v[4] < 50 ? 50 : v[4] > 5000 ? 5000 : (unsigned)v[4];
-	printf("STARLTE TOUCH: console %s %d,%d -> %d,%d (panel pixels) in %u ms\n", n == 2 ? "tap" : "swipe", st_con_job.x0,
-	    st_con_job.y0, st_con_job.x1, st_con_job.y1, n == 2 ? 70 : st_con_job.ms);
+	st_con_job.ms = n == 2 ? 70 : v[4] < 50 ? 50 : v[4] > 5000 ? 5000 : (unsigned)v[4];
+	bool still = n != 2 && st_con_job.x0 == st_con_job.x1 && st_con_job.y0 == st_con_job.y1;
+	printf("STARLTE TOUCH: console %s %d,%d -> %d,%d (panel pixels) in %u ms\n", n == 2 ? "tap" : still ? "press" : "swipe",
+	    st_con_job.x0, st_con_job.y0, st_con_job.x1, st_con_job.y1, st_con_job.ms);
 	(void)st_con_start();
 }
 
