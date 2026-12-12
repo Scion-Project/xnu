@@ -70,6 +70,7 @@
 #include "hfs_kdebug.h"
 #include "hfs_cprotect.h"
 #include "sweet_hfs_pclass.h"
+#include <dev/hakios.sweet_hfs_swap.h>	/* renamex_np(RENAME_SWAP): the plan, host-tested in scion-kernel */
 
 #if HFS_CONFIG_KEY_ROLL
 #include "hfs_key_roll.h"
@@ -154,6 +155,7 @@ int hfs_vnop_open(struct vnop_open_args*);
 int hfs_vnop_readdir(struct vnop_readdir_args*);
 int hfs_vnop_rename(struct vnop_rename_args*);
 int hfs_vnop_renamex(struct vnop_renamex_args*);
+static int hfs_vnop_renamex_swap(struct vnop_renamex_args *ap);
 int hfs_vnop_rmdir(struct vnop_rmdir_args*);
 int hfs_vnop_symlink(struct vnop_symlink_args*);
 int hfs_vnop_clonefile(struct vnop_clonefile_args*);
@@ -4551,6 +4553,11 @@ hfs_vnop_renamex(struct vnop_renamex_args *ap)
 	
 	/* Check the flags first, so we can avoid grabbing locks if necessary */
 	if (ap->a_flags) {
+		/* RENAME_SWAP: the two names trade items (hfs_vnop_renamex_swap) */
+		if ((ap->a_flags & VFS_RENAME_FLAGS_MASK) == VFS_RENAME_SWAP) {
+			return hfs_vnop_renamex_swap(ap);
+		}
+
 		/* These are the only flags we support for now */
 		if ((ap->a_flags & (VFS_RENAME_EXCL)) == 0) {
 			return ENOTSUP;	
@@ -5638,6 +5645,416 @@ out:
 	return (error);
 }
 
+
+/*
+ * renamex_np(RENAME_SWAP): the item at fdvp/fcnp (A) and the item at tdvp/tcnp (B) trade names. Each keeps its own
+ * catalog id (st_ino), contents, attributes and document id; only the two names move. Files, symlinks and directories,
+ * in any mix, in one directory or two, on this volume (the VFS refuses two volumes).
+ *
+ * The catalog has a record per name, so the swap is three cat_rename() moves in ONE journal transaction with the
+ * catalog lock held exclusively (the order, the undo of a failed move and its host test are in hakios.sweet_hfs_swap.h):
+ *   A: pa/fname -> pb/<temporary>,  B: pb/tname -> pa/fname,  A: pb/<temporary> -> pb/tname.
+ * A transaction reaches the disk whole or not at all, so a crash shows the names as before or swapped, never the
+ * temporary one. The temporary name is never in the name cache and nobody can look it up: the lookups that would see
+ * it need the catalog lock this holds.
+ *
+ * Locks: the four cnodes (hfs_lockfour, address order, as rename), then the transaction, then the catalog lock; the
+ * directory loop check walks the catalog inside that same catalog lock, so no other rename can reshape the tree
+ * between the check and the moves (every cat_rename also re-checks its own move). No truncate lock: nothing is removed
+ * and no fork changes size.
+ */
+struct hfs_swap_ctx {
+	struct hfsmount *hfsmp;
+	struct cat_desc *pa_dir;        /* fdcp->c_desc */
+	struct cat_desc *pb_dir;        /* tdcp->c_desc */
+	cnid_t pb_id;                   /* tdcp->c_fileid */
+	struct cat_desc a;              /* A where it was: pa/fname, A's record id */
+	struct cat_desc b;              /* B where it was: pb/tname, B's record id */
+	struct cat_desc out_a;          /* A's descriptor at pb/tname, after TMP_TO_B */
+	struct cat_desc out_b;          /* B's descriptor at pa/fname, after B_TO_A */
+	char tmp[64];
+};
+
+static int
+hfs_swap_parent(void *arg, uint32_t cnid, uint32_t *parent)
+{
+	struct hfs_swap_ctx *sc = arg;
+	struct cat_desc desc;
+	int error;
+
+	bzero(&desc, sizeof(desc));
+	error = cat_idlookup(sc->hfsmp, cnid, 1, 0, &desc, NULL, NULL);
+	if (error == 0) {
+		*parent = desc.cd_parentcnid;
+		cat_releasedesc(&desc);
+	}
+	return error;
+}
+
+/* One move of the plan: cat_rename() from 'from' to 'to' in 'todir'; the result descriptor is kept in *out if given. */
+static int
+hfs_swap_cat_move(struct hfs_swap_ctx *sc, struct cat_desc *from, struct cat_desc *todir, struct cat_desc *to,
+                  struct cat_desc *out)
+{
+	struct cat_desc result;
+	int error;
+
+	bzero(&result, sizeof(result));
+	error = cat_rename(sc->hfsmp, from, todir, to, &result);
+	if (error == 0 && out != NULL) {
+		cat_releasedesc(out);
+		bcopy(&result, out, sizeof(result));
+	} else {
+		cat_releasedesc(&result);
+	}
+	return error;
+}
+
+static int
+hfs_swap_move(void *arg, enum shs_move move, unsigned tmp_try)
+{
+	struct hfs_swap_ctx *sc = arg;
+	struct cat_desc tmp_desc, at;
+
+	(void) shs_tmpname(sc->tmp, sizeof(sc->tmp), sc->a.cd_cnid, tmp_try);
+	tmp_desc = sc->a;
+	tmp_desc.cd_nameptr = (const u_int8_t *)sc->tmp;
+	tmp_desc.cd_namelen = (int)strlen(sc->tmp);
+	tmp_desc.cd_parentcnid = sc->pb_id;
+	tmp_desc.cd_hint = 0;
+
+	switch (move) {
+	case SHS_A_TO_TMP:
+		return hfs_swap_cat_move(sc, &sc->a, sc->pb_dir, &tmp_desc, NULL);
+	case SHS_B_TO_A:
+		at = sc->a;                     /* the name pa/fname ... */
+		at.cd_cnid = sc->b.cd_cnid;     /* ... for B's record */
+		at.cd_flags = sc->b.cd_flags;
+		at.cd_hint = 0;
+		return hfs_swap_cat_move(sc, &sc->b, sc->pa_dir, &at, &sc->out_b);
+	case SHS_TMP_TO_B:
+		at = sc->b;                     /* the name pb/tname ... */
+		at.cd_cnid = sc->a.cd_cnid;     /* ... for A's record */
+		at.cd_flags = sc->a.cd_flags;
+		at.cd_hint = 0;
+		return hfs_swap_cat_move(sc, &tmp_desc, sc->pb_dir, &at, &sc->out_a);
+	case SHS_UNDO_B:
+		at = sc->a;
+		at.cd_cnid = sc->b.cd_cnid;
+		at.cd_flags = sc->b.cd_flags;
+		at.cd_hint = 0;
+		cat_releasedesc(&sc->out_b);
+		return hfs_swap_cat_move(sc, &at, sc->pb_dir, &sc->b, NULL);
+	case SHS_UNDO_A:
+		return hfs_swap_cat_move(sc, &tmp_desc, sc->pa_dir, &sc->a, NULL);
+	}
+	return EINVAL;
+}
+
+/* A hard link's own record id under this name (the cnode's descriptor may name another link): as hfs_vnop_renamex. */
+static int
+hfs_swap_record_cnid(struct hfsmount *hfsmp, struct cnode *dcp, struct cnode *cp, struct componentname *cnp,
+                     cnid_t *cnid)
+{
+	struct cat_desc tmpdesc;
+	int lockflags;
+	int error;
+
+	*cnid = cp->c_cnid;
+	if ((cp->c_flag & C_HARDLINK) == 0) {
+		return 0;
+	}
+	bzero(&tmpdesc, sizeof(tmpdesc));
+	tmpdesc.cd_nameptr = (const u_int8_t *)cnp->cn_nameptr;
+	tmpdesc.cd_namelen = cnp->cn_namelen;
+	tmpdesc.cd_parentcnid = dcp->c_fileid;
+	tmpdesc.cd_hint = dcp->c_childhint;
+	tmpdesc.cd_flags = cp->c_desc.cd_flags & CD_ISDIR;
+	lockflags = hfs_systemfile_lock(hfsmp, SFL_CATALOG, HFS_SHARED_LOCK);
+	error = cat_lookup(hfsmp, &tmpdesc, 0, 0, NULL, NULL, NULL, cnid);
+	hfs_systemfile_unlock(hfsmp, lockflags);
+	return error;
+}
+
+/* The name of a resource fork vnode follows its file's: "<name>/..namedfork/rsrc" (as hfs_vnop_renamex). */
+static void
+hfs_swap_rsrc_name(struct cnode *cp, vnode_t vp, struct componentname *cnp)
+{
+	char *rsrc_path;
+	int len;
+
+	if (cp->c_rsrc_vp == NULLVP) {
+		return;
+	}
+	rsrc_path = hfs_malloc_data(MAXPATHLEN);
+	len = snprintf(rsrc_path, MAXPATHLEN, "%s%s", cnp->cn_nameptr, _PATH_RSRCFORKSPEC);
+	len = MIN(len, MAXPATHLEN);
+	vnode_update_identity(cp->c_rsrc_vp, vp, rsrc_path, len, 0, (VNODE_UPDATE_NAME | VNODE_UPDATE_CACHE));
+	hfs_free_data(rsrc_path, MAXPATHLEN);
+}
+
+/* A directory moving into a new parent: carry its "has a directory hard link below" bit up the new chain. */
+static void
+hfs_swap_childlink(struct hfsmount *hfsmp, int isdir, struct cnode *cp, struct cnode *newdcp)
+{
+	if (isdir && (cp->c_attr.ca_recflags & kHFSHasChildLinkMask) &&
+	    !(newdcp->c_attr.ca_recflags & kHFSHasChildLinkMask)) {
+		newdcp->c_attr.ca_recflags |= kHFSHasChildLinkMask;
+		if (cat_set_childlinkbit(hfsmp, newdcp->c_parentcnid)) {
+			printf("hfs: rename swap: error updating parent chain for %u\n", newdcp->c_cnid);
+		}
+	}
+}
+
+static int
+hfs_vnop_renamex_swap(struct vnop_renamex_args *ap)
+{
+	struct vnode *fdvp = ap->a_fdvp, *fvp = ap->a_fvp;
+	struct vnode *tdvp = ap->a_tdvp, *tvp = ap->a_tvp;
+	struct componentname *fcnp = ap->a_fcnp, *tcnp = ap->a_tcnp;
+	vfs_context_t ctx = ap->a_context;
+	struct proc *p = vfs_context_proc(ctx);
+	struct hfsmount *hfsmp = VTOHFS(tdvp);
+	struct cnode *fdcp, *fcp, *tdcp, *tcp;
+	struct hfs_swap_ctx sc;
+	struct shs_item a, b;
+	cat_cookie_t cookie;
+	enum shs_result res;
+	int started_tr = 0, got_cookie = 0, moved = 0;
+	int lockflags;
+	int dpa, dpb;
+	int error;
+
+	if (tvp == NULLVP) {
+		return ENOENT;
+	}
+	if (VTOVCB(tdvp)->vcbSigWord != kHFSPlusSigWord) {
+		return ENOTSUP;
+	}
+	if (fvp == tvp) {
+		return 0;       /* two names of one item (hard links, or case variants): nothing to trade */
+	}
+	/* an item cannot go into itself: fvp would land in tdvp == fvp, or tvp in fdvp == tvp */
+	if (fvp == tdvp || tvp == fdvp || fvp == fdvp || tvp == tdvp) {
+		return EINVAL;
+	}
+
+	bzero(&sc, sizeof(sc));
+	bzero(&cookie, sizeof(cookie));
+
+	error = hfs_lockfour(VTOC(fdvp), VTOC(fvp), VTOC(tdvp), VTOC(tvp), HFS_EXCLUSIVE_LOCK, NULL);
+	if (error) {
+		return error;
+	}
+	fdcp = VTOC(fdvp);
+	fcp = VTOC(fvp);
+	tdcp = VTOC(tdvp);
+	tcp = VTOC(tvp);
+
+	/* Raced with rmdir/unlink/rename: both names must still name these items (hfs_vnop_renamex's checks). */
+	if ((fdcp->c_flag & (C_NOEXISTS | C_DELETED)) || (tdcp->c_flag & (C_NOEXISTS | C_DELETED)) ||
+	    (fcp->c_flag & (C_NOEXISTS | C_DELETED)) || (tcp->c_flag & (C_NOEXISTS | C_DELETED))) {
+		error = ENOENT;
+		goto unlock;
+	}
+	if (!hfs_valid_cnode(hfsmp, fdvp, fcnp, fcp->c_fileid, NULL, &error) ||
+	    !hfs_valid_cnode(hfsmp, tdvp, tcnp, tcp->c_fileid, NULL, &error)) {
+		error = ENOENT;
+		goto unlock;
+	}
+	if (hfs_is_journal_file(hfsmp, fcp) || hfs_is_journal_file(hfsmp, tcp)) {
+		error = EPERM;
+		goto unlock;
+	}
+	/* Sticky parents: as for the target of rename(2), each item must be ours (or its parent's) unless root. */
+	if (suser(vfs_context_ucred(ctx), NULL)) {
+		kauth_cred_t cred = vfs_context_ucred(ctx);
+		uid_t uid = kauth_cred_getuid(cred);
+
+		if (((tdcp->c_mode & S_ISTXT) && uid != tdcp->c_uid && hfs_owner_rights(hfsmp, tcp->c_uid, cred, p, false)) ||
+		    ((fdcp->c_mode & S_ISTXT) && uid != fdcp->c_uid && hfs_owner_rights(hfsmp, fcp->c_uid, cred, p, false))) {
+			error = EPERM;
+			goto unlock;
+		}
+	}
+
+	fdcp->c_flag |= C_DIR_MODIFICATION;
+	if (fdcp != tdcp) {
+		tdcp->c_flag |= C_DIR_MODIFICATION;
+	}
+
+	bzero(&a, sizeof(a));
+	a.parent = fdcp->c_fileid;
+	a.isdir = vnode_isdir(fvp);
+	a.dirlink = a.isdir && (fcp->c_flag & C_HARDLINK);
+	a.immutable = (fcp->c_bsdflags & (IMMUTABLE | APPEND)) != 0;
+	a.parent_append = (fdcp->c_bsdflags & APPEND) != 0;
+	bzero(&b, sizeof(b));
+	b.parent = tdcp->c_fileid;
+	b.isdir = vnode_isdir(tvp);
+	b.dirlink = b.isdir && (tcp->c_flag & C_HARDLINK);
+	b.immutable = (tcp->c_bsdflags & (IMMUTABLE | APPEND)) != 0;
+	b.parent_append = (tdcp->c_bsdflags & APPEND) != 0;
+
+	if ((error = hfs_swap_record_cnid(hfsmp, fdcp, fcp, fcnp, &a.cnid)) ||
+	    (error = hfs_swap_record_cnid(hfsmp, tdcp, tcp, tcnp, &b.cnid))) {
+		goto out;
+	}
+	error = shs_check(&a, &b);
+	if (error == -1) {
+		error = 0;      /* one item under two names */
+		goto out;
+	}
+	if (error) {
+		goto out;
+	}
+
+	/* Preflighting done: take both out of the name space. */
+	cache_purge(fvp);
+	cache_purge(tvp);
+
+	sc.hfsmp = hfsmp;
+	sc.pa_dir = &fdcp->c_desc;
+	sc.pb_dir = &tdcp->c_desc;
+	sc.pb_id = tdcp->c_fileid;
+	sc.a.cd_nameptr = (const u_int8_t *)fcnp->cn_nameptr;
+	sc.a.cd_namelen = fcnp->cn_namelen;
+	sc.a.cd_parentcnid = fdcp->c_fileid;
+	sc.a.cd_flags = fcp->c_desc.cd_flags & ~(CD_HASBUF | CD_DECOMPOSED);
+	sc.a.cd_cnid = a.cnid;
+	sc.b.cd_nameptr = (const u_int8_t *)tcnp->cn_nameptr;
+	sc.b.cd_namelen = tcnp->cn_namelen;
+	sc.b.cd_parentcnid = tdcp->c_fileid;
+	sc.b.cd_flags = tcp->c_desc.cd_flags & ~(CD_HASBUF | CD_DECOMPOSED);
+	sc.b.cd_cnid = b.cnid;
+
+	if ((error = hfs_start_transaction(hfsmp)) != 0) {
+		goto out;
+	}
+	started_tr = 1;
+
+	/* A directory with a directory hard link below it may not move under one (hfs_vnop_renamex, in the transaction). */
+	if (a.parent != b.parent) {
+		lockflags = hfs_systemfile_lock(hfsmp, SFL_CATALOG, HFS_SHARED_LOCK);
+		if ((a.isdir && (fcp->c_attr.ca_recflags & kHFSHasChildLinkMask) && cat_check_link_ancestry(hfsmp, b.parent, 0)) ||
+		    (b.isdir && (tcp->c_attr.ca_recflags & kHFSHasChildLinkMask) && cat_check_link_ancestry(hfsmp, a.parent, 0))) {
+			error = EPERM;
+		}
+		hfs_systemfile_unlock(hfsmp, lockflags);
+		if (error) {
+			goto out;
+		}
+	}
+
+	/* B-tree space for the three moves, so that only an I/O error can fail one of them. */
+	if ((error = cat_preflight(hfsmp, 3 * CAT_RENAME, &cookie, p))) {
+		goto out;
+	}
+	got_cookie = 1;
+
+	lockflags = hfs_systemfile_lock(hfsmp, SFL_CATALOG, HFS_EXCLUSIVE_LOCK);
+	error = shs_tree_check(&a, &b, hfs_swap_parent, &sc);
+	if (error == 0) {
+		res = shs_run(hfs_swap_move, &sc, &error, NULL);
+		if (res == SHS_DONE) {
+			moved = 1;
+		} else if (res == SHS_BROKEN) {
+			printf("hfs: rename swap: could not undo a failed swap of %s and %s (%d)\n",
+			       fcnp->cn_nameptr, tcnp->cn_nameptr, error);
+			hfs_mark_inconsistent(hfsmp, HFS_ROLLBACK_FAILED);
+		}
+	}
+	hfs_systemfile_unlock(hfsmp, lockflags);
+	if (!moved) {
+		goto out;
+	}
+
+	/* The cnodes take their new descriptors. */
+	replace_desc(fcp, &sc.out_a);
+	fcp->c_parentcnid = tdcp->c_fileid;
+	fcp->c_hint = 0;
+	replace_desc(tcp, &sc.out_b);
+	tcp->c_parentcnid = fdcp->c_fileid;
+	tcp->c_hint = 0;
+	if (fdcp != tdcp || !ISSET(fcp->c_attr.ca_recflags, kHFSHasDateAddedMask)) {
+		fcp->c_flag |= C_NEEDS_DATEADDED;
+	}
+	if (fdcp != tdcp || !ISSET(tcp->c_attr.ca_recflags, kHFSHasDateAddedMask)) {
+		tcp->c_flag |= C_NEEDS_DATEADDED;
+	}
+	fcp->c_touch_chgtime = TRUE;
+	tcp->c_touch_chgtime = TRUE;
+	(void) hfs_update(fvp, 0);
+	(void) hfs_update(tvp, 0);
+
+	/* The parents: same entry counts; folder counts change only for a file/directory pair across two parents. */
+	shs_foldercount(&a, &b, &dpa, &dpb);
+	if (fdcp != tdcp) {
+		if (dpa > 0) {
+			INC_FOLDERCOUNT(hfsmp, fdcp->c_attr);
+		} else if (dpa < 0) {
+			DEC_FOLDERCOUNT(hfsmp, fdcp->c_attr);
+		}
+		if (dpb > 0) {
+			INC_FOLDERCOUNT(hfsmp, tdcp->c_attr);
+		} else if (dpb < 0) {
+			DEC_FOLDERCOUNT(hfsmp, tdcp->c_attr);
+		}
+		hfs_swap_childlink(hfsmp, a.isdir, fcp, tdcp);
+		hfs_swap_childlink(hfsmp, b.isdir, tcp, fdcp);
+		if (ISSET(fcp->c_flag, C_HARDLINK)) {
+			hfs_relorigin(fcp, fdcp->c_fileid);
+			if (fdcp->c_fileid != fdcp->c_cnid) {
+				hfs_relorigin(fcp, fdcp->c_cnid);
+			}
+		}
+		if (ISSET(tcp->c_flag, C_HARDLINK)) {
+			hfs_relorigin(tcp, tdcp->c_fileid);
+			if (tdcp->c_fileid != tdcp->c_cnid) {
+				hfs_relorigin(tcp, tdcp->c_cnid);
+			}
+		}
+		tdcp->c_dirchangecnt++;
+		tdcp->c_flag |= C_MODIFIED;
+		tdcp->c_touch_chgtime = TRUE;
+		tdcp->c_touch_modtime = TRUE;
+		hfs_incr_gencount(tdcp);
+		(void) hfs_update(tdvp, 0);
+	}
+	fdcp->c_dirchangecnt++;
+	fdcp->c_flag |= C_MODIFIED;
+	fdcp->c_touch_chgtime = TRUE;
+	fdcp->c_touch_modtime = TRUE;
+	hfs_incr_gencount(fdcp);
+	(void) hfs_update(fdvp, 0);
+	hfs_volupdate(hfsmp, VOL_UPDATE, 0);
+
+	/* The vnodes' names: A is now tdvp/tname, B is fdvp/fname. */
+	vnode_update_identity(fvp, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, tcnp->cn_hash,
+	                      (VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME));
+	vnode_update_identity(tvp, fdvp, fcnp->cn_nameptr, fcnp->cn_namelen, fcnp->cn_hash,
+	                      (VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME));
+	hfs_swap_rsrc_name(fcp, fvp, tcnp);
+	hfs_swap_rsrc_name(tcp, tvp, fcnp);
+out:
+	cat_releasedesc(&sc.out_a);
+	cat_releasedesc(&sc.out_b);
+	if (got_cookie) {
+		cat_postflight(hfsmp, &cookie, p);
+	}
+	if (started_tr) {
+		hfs_end_transaction(hfsmp);
+	}
+	fdcp->c_flag &= ~C_DIR_MODIFICATION;
+	wakeup((caddr_t)&fdcp->c_flag);
+	if (fdcp != tdcp) {
+		tdcp->c_flag &= ~C_DIR_MODIFICATION;
+		wakeup((caddr_t)&tdcp->c_flag);
+	}
+unlock:
+	hfs_unlockfour(VTOC(fdvp), VTOC(fvp), VTOC(tdvp), VTOC(tvp));
+	return error;
+}
 
 /*
  * clonefile(2) support.

@@ -4179,6 +4179,10 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
 		if ((hfsmp->hfs_flags & HFS_STANDARD) == 0) {
 			cap->capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_CLONE;
 		}
+		/* renamex_np(RENAME_SWAP) on HFS+: hfs_vnop_renamex_swap */
+		if ((hfsmp->hfs_flags & HFS_STANDARD) == 0) {
+			cap->capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_RENAME_SWAP;
+		}
 
 		cap->capabilities[VOL_CAPABILITIES_RESERVED1] = 0;
 		cap->capabilities[VOL_CAPABILITIES_RESERVED2] = 0;
@@ -4238,6 +4242,7 @@ hfs_vfs_getattr(struct mount *mp, struct vfs_attr *fsap, __unused vfs_context_t 
 		/* HFS always supports exchangedata and searchfs in the on-disk format natively */
 		cap->valid[VOL_CAPABILITIES_INTERFACES] |= (VOL_CAP_INT_SEARCHFS | VOL_CAP_INT_EXCHANGEDATA);
 		cap->valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_CLONE;
+		cap->valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_RENAME_SWAP;
 
 
 		cap->valid[VOL_CAPABILITIES_RESERVED1] = 0;
