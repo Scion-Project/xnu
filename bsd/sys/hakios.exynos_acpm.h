@@ -50,6 +50,8 @@ void hakios_exynos_cpufreq_touch(void);
 /* how many fingers are down now, after a change: the touch screen's thread, as above */
 void hakios_exynos_cpufreq_fingers(uint32_t down);
 void hakios_exynos_cpufreq_frame(void);
+/* the screen came on or went off (starlte_display_power.c): the governor looks at once when it came on */
+void hakios_exynos_cpufreq_screen(bool on);
 /*
  * Ask the APM to stop before the phone is powered off (Samsung's acpm_enter_wfi(), from exynos_acpm_reboot()): the firmware
  * goes to WFI and no longer answers. Only on the way to PS_HOLD (drivers/power/exynos/hakios.exynos_poweroff.c). 0, or an errno.
