@@ -119,6 +119,7 @@ bsd/dev/herolte_touch.c	optional scion_generic_arm64
 bsd/dev/starlte_touch.c	optional scion_generic_arm64
 bsd/dev/starlte_acpm.c	optional scion_generic_arm64
 bsd/dev/starlte_smp.c	optional scion_generic_arm64
+bsd/dev/starlte_cntfrq.c	optional scion_generic_arm64
 bsd/dev/starlte_c2.c	optional scion_generic_arm64
 bsd/dev/starlte_mct.c	optional scion_generic_arm64
 bsd/dev/hakios.dwc3.c	optional scion_generic_arm64
