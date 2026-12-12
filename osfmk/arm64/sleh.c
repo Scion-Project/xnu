@@ -2953,7 +2953,10 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
 }
 
 
+/* Returns only for an instruction emulated by sweetucache (SWEET, A5XELTE): noreturn otherwise. */
+#if !defined(ARM64_BOARD_CONFIG_SWEET) && !defined(ARM64_BOARD_CONFIG_A5XELTE)
 __attribute__((noreturn))
+#endif
 static void
 handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
 {
@@ -2969,6 +2972,23 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
 	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
 		panic("MSR/MRS trap (ESR 0x%llx) from kernel", esr);
 	}
+
+#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+	/* sweetucache: EL0's cache maintenance by VA, trapped on the M3s, done here (sweet_ucache.h) */
+	{
+		uint64_t fault_addr = 0;
+		int done = sweet_ucache_emulate(state, esr, &fault_addr);
+		if (done > 0) {
+			return;
+		}
+		if (done < 0) {
+			codes[0] = KERN_INVALID_ADDRESS;
+			codes[1] = fault_addr;
+			exception_triage(EXC_BAD_ACCESS, codes, numcodes);
+			__builtin_unreachable();
+		}
+	}
+#endif
 
 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
 	codes[1] = instr;

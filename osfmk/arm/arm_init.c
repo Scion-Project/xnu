@@ -60,6 +60,7 @@
 #include <arm64/proc_reg.h>
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
 #include <arm64/sweet_early.h>
+#include <arm64/sweet_a64e.h>
 #endif
 #include <arm/pmap.h>
 #include <arm/caches_internal.h>
@@ -1239,6 +1240,9 @@ arm_init_idle_cpu(
 {
 #if __ARM_PAN_AVAILABLE__
 	__builtin_arm_wsr("pan", 1);
+#endif
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+	sweet_ucache_cpu_init();        /* the reset put SCTLR_EL1 back to its default (sweetucache, sweet_ucache.h) */
 #endif
 
 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
