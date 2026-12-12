@@ -6,7 +6,7 @@
  * (the loader's boot record marked when user space is up).
  *
  * Contract: <sys/hakios.starlte_reboot.h> for the warm restart's notes into the pmsg ring; starlte_reboot_priv.h for
- * the UFS root driver (bsd/dev/herolte_ufs.c), whose persistent log thread resets through here and whose console dump
+ * the persistent log (bsd/dev/herolte_log.c, on the UFS root), whose thread resets through here and whose console dump
  * (sweetdumpfile=) and log state this file reads. Everything that must work inside a panic or from the timer interrupt
  * is mapped at boot (STARTUP hooks); nothing here allocates or takes a lock on those paths.
  * (Split out of bsd/dev/herolte_ufs.c.)

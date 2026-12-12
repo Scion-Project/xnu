@@ -1,5 +1,5 @@
 /*
- * Between bsd/dev/herolte_ufs.c (the UFS root and its persistent console log) and bsd/dev/starlte_reboot.c (the S9's
+ * Between bsd/dev/herolte_log.c (the persistent console log on the UFS root) and bsd/dev/starlte_reboot.c (the S9's
  * resets, pmsg ring and watchdog): the log thread's sweetreboot= reset goes through starlte_reboot.c, whose own
  * sweetreboot timer reads the log's state and prints the sweetdumpfile= dump first. Thread context.
  */
@@ -8,7 +8,7 @@
 
 #include <stdbool.h>
 
-/* herolte_ufs.c */
+/* herolte_log.c */
 bool herolte_log_is_started(void);      /* herolte_log_start() started the flash log thread */
 void starlte_dump_file(void);           /* boot-arg sweetdumpfile=<path>: that file's last 128 KiB into the console */
 

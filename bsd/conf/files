@@ -111,6 +111,7 @@ bsd/dev/hakios.ufshc.c	optional scion_frankel
 bsd/dev/hakios.lga_dpu.c	optional scion_frankel
 bsd/dev/hakios.lga_panel.c	optional scion_frankel
 bsd/dev/herolte_ufs.c	optional scion_generic_arm64
+bsd/dev/herolte_log.c	optional scion_generic_arm64
 bsd/dev/starlte_reboot.c	optional scion_generic_arm64
 bsd/dev/herolte_touch.c	optional scion_generic_arm64
 bsd/dev/starlte_touch.c	optional scion_generic_arm64

@@ -848,7 +848,7 @@ warm_start(uint32_t method, const char *args, bool whole_line, bool dry)
 	return why == NULL ? 0 : EIO;
 }
 
-/* herolte_ufs.c starlte_halt_restart, kPERestartCPU: with sweetwarm=2 a restart iOS asked for is a warm one if it can be */
+/* starlte_reboot.c starlte_halt_restart, kPERestartCPU: with sweetwarm=2 a restart iOS asked for is a warm one if it can be */
 void
 starlte_warm_from_restart(void)
 {

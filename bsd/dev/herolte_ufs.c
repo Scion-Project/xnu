@@ -44,16 +44,14 @@
 #include <machine/atomic.h>
 #include <sys/msgbuf.h>
 #include <sys/hakios.input.h>
-#include <sys/hakios.a5xelte_emmc.h>
 #include <sys/hakios.herolte_ufs.h>
 #include <sys/hakios.starlte_sd.h>
 #include <sys/hakios.starlte_smp.h>
 #include <sys/hakios.starlte_warm.h>
 #include <sys/hakios.sweet_media.h>
-#include <sys/hakios.sweet_sample.h>
 #include <sys/hakios.xnu.h>
 #include "herolte_ufs_wfilter.h"
-#include "starlte_reboot_priv.h"
+#include "herolte_ufs_priv.h"
 
 #define REG_CAP         0x00
 #define REG_IS          0x20
@@ -95,8 +93,6 @@
 #define HCS_UTRLRDY     (1u << 1)
 #define CAP_64AS        (1u << 24)              /* 64-bit DMA addressing */
 
-#define UFS_BLOCK       4096u
-#define BOUNCE_SIZE     (1u << 20)
 #define PRDT_CHUNK      4096u                   /* Exynos PRDT_SET_SIZE(12) */
 #define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
 #define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
@@ -148,7 +144,7 @@ static struct {
 } su;
 
 static LCK_GRP_DECLARE(herolte_ufs_grp, "herolte_ufs");
-static LCK_MTX_DECLARE(herolte_ufs_lock, &herolte_ufs_grp);
+LCK_MTX_DECLARE(herolte_ufs_lock, &herolte_ufs_grp);   /* herolte_ufs_priv.h: the persistent log takes it too */
 
 static inline uint32_t
 ufs_rd(uint32_t off)
@@ -357,8 +353,8 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
  * WRITE(10) of count device blocks from the bounce buffer to lba. The range
  * must lie inside the partition: this is the only place data goes out.
  */
-static int
-ufs_write_blocks(uint64_t lba, uint32_t count)
+int
+herolte_ufs_write_blocks(uint64_t lba, uint32_t count)
 {
 	/* the decision is herolte_ufs_wf_allows()'s (herolte_ufs_wfilter.h, host-tested in tools/tests/herolte_ufs_wfilter) */
 	if (!herolte_ufs_wf_allows(su.writable, su.first_block, su.nblocks, lba, count, BOUNCE_SIZE / UFS_BLOCK)) {
@@ -391,8 +387,8 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
 #endif
 }
 
-static int
-ufs_sync_cache(void)
+int
+herolte_ufs_sync_cache(void)
 {
 	static const uint8_t cdb[10] = { 0x35 };       /* SYNCHRONIZE CACHE(10), whole LUN */
 	return ufs_scsi(cdb, sizeof(cdb), 0, false);
@@ -616,7 +612,7 @@ starlte_ufs_hold_for_handoff(void)
 	for (int i = 0; i < 2000; i++) {
 		if (lck_mtx_try_lock(&herolte_ufs_lock)) {
 			if (su.ready && su.lun == 0) {
-				(void)ufs_sync_cache();
+				(void)herolte_ufs_sync_cache();
 			}
 			return 0;
 		}
@@ -817,7 +813,7 @@ herolte_ufs_strategy(buf_t bp)
 			}
 			if (!error) {
 				memcpy((char *)bounce + skip, vaddr + done, want);
-				error = ufs_write_blocks(su.first_block + lba, blocks);
+				error = herolte_ufs_write_blocks(su.first_block + lba, blocks);
 			}
 		}
 		if (error) {
@@ -871,7 +867,7 @@ herolte_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fla
 			return 0;
 		}
 		lck_mtx_lock(&herolte_ufs_lock);
-		int error = ufs_sync_cache();
+		int error = herolte_ufs_sync_cache();
 		lck_mtx_unlock(&herolte_ufs_lock);
 		return error;
 	}
@@ -950,228 +946,23 @@ static const struct cdevsw herolte_ufs_cdevsw = {
 	.d_type       = D_DISK,
 };
 
-/*
- * Persistent console log ("herolog"): the console ring (a5xelte_emmc.c) is
- * copied every 10 s to the last 4 MiB + 4 KiB of the root partition, beyond
- * the HFSX volume, and the device cache is flushed. Block 0 of that area:
- *   "HEROLOG1" | u32 version 1 | u32 ring size | u64 total bytes | u64 seq
- * ring offset of byte n = n % ring size. Read it from TWRP with
- * tools/herolte-log-pull.py. Needs ufsrw=1; boot-arg herolog=0 disables it.
- */
-struct herolte_log_header {
-	char magic[8];
-	uint32_t version, size;
-	uint64_t total, seq;
-};
-
-static int herolte_log_chan;
-static uint64_t herolte_log_first, herolte_log_flushed, herolte_log_seq;
-static bool herolte_log_started;      /* herolte_log_start() decided to log */
+/* For the persistent log (bsd/dev/herolte_log.c), herolte_ufs_priv.h. */
+uint8_t *
+herolte_ufs_bounce(void)
+{
+	return (uint8_t *)(su.dma + DMA_BOUNCE);
+}
 
 bool
-herolte_log_is_started(void)
+herolte_ufs_root_part(uint64_t *first, uint64_t *nblocks)
 {
-	return herolte_log_started;
-}
-
-/* Copy what the console ring gained since the last flush, then the header. */
-static int
-herolte_log_write(void)
-{
-	const char *ring;
-	uint32_t rsize;
-	uint64_t total;
-	uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
-	a5xelte_log_snapshot(&ring, &rsize, &total);
-	if (total == herolte_log_flushed) {
-		return 0;
+	if (first != NULL) {
+		*first = su.first_block;
 	}
-	uint64_t first = herolte_log_first;
-	uint64_t pos = total - herolte_log_flushed >= rsize ? total - rsize : herolte_log_flushed;
-	uint64_t left = total - pos;
-	int error = 0;
-	lck_mtx_lock(&herolte_ufs_lock);
-	while (left && !error) {
-		uint32_t blk = (uint32_t)((pos % rsize) / UFS_BLOCK);
-		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
-		uint32_t n = (uint32_t)MIN((uint64_t)(BOUNCE_SIZE / UFS_BLOCK),
-		    MIN((uint64_t)(rsize / UFS_BLOCK - blk), (left + skip + UFS_BLOCK - 1) / UFS_BLOCK));
-		memcpy(bounce, ring + (size_t)blk * UFS_BLOCK, (size_t)n * UFS_BLOCK);
-		error = ufs_write_blocks(first + 1 + blk, n);
-		uint64_t adv = (uint64_t)n * UFS_BLOCK - skip;
-		pos += adv;
-		left -= MIN(adv, left);
+	if (nblocks != NULL) {
+		*nblocks = su.nblocks;
 	}
-	if (!error) {
-		struct herolte_log_header h = {
-			.magic = { 'H', 'E', 'R', 'O', 'L', 'O', 'G', '1' },
-			.version = 1, .size = rsize, .total = total, .seq = ++herolte_log_seq,
-		};
-		bzero(bounce, UFS_BLOCK);
-		memcpy(bounce, &h, sizeof(h));
-		error = ufs_write_blocks(first, 1);
-	}
-	if (!error) {
-		error = ufs_sync_cache();
-	}
-	lck_mtx_unlock(&herolte_ufs_lock);
-	if (!error) {
-		herolte_log_flushed = total;
-	}
-	return error;
-}
-
-/*
- * Synchronous flush for proc_handle_critical_exit (kern_exit.c): launchd's
- * death panics within ~30 s of boot, before the 10 s thread's first flush
- * landed (xnu-11417 bring-up). Thread context, before the panic.
- */
-static void
-herolte_log_setup(void)
-{
-	const char *ring;
-	uint32_t rsize;
-	uint64_t total;
-	a5xelte_log_snapshot(&ring, &rsize, &total);
-	herolte_log_first = su.first_block + su.nblocks - (1 + rsize / UFS_BLOCK);
-}
-
-void
-herolte_log_flush_now(void)
-{
-	/* An init that dies within moments of the root mount can beat the log
-	 * thread's start: set the area up here then (needs the writable root). */
-	if (herolte_log_first == 0 && su.writable && herolte_log_started) {
-		herolte_log_setup();
-	}
-	if (herolte_log_first == 0) {
-		printf("HEROLTE LOG: no flash log to flush\n");
-		return;
-	}
-	int error = herolte_log_write();
-	printf("HEROLTE LOG: flushed before the critical-exit panic (%d)\n", error);
-	(void)herolte_log_write();      /* the line above */
-}
-
-/*
- * Boot-arg sweetdumpfile=<path>: right before the sweetreboot reset, print
- * the last 128 KiB of that file line by line into the console (and so the
- * persistent log).  Daemons whose os_log is mirrored to a file with
- * ACTIVITY_LOG_STDERR=1 + StandardErrorPath become readable this way.
- */
-void
-starlte_dump_file(void)
-{
-	static char path[128];
-	vnode_t vp = NULLVP;
-	vfs_context_t ctx = vfs_context_kernel();
-	off_t size = 0, off;
-	char *buf, line[400];
-	size_t ln = 0;
-
-	if (!PE_parse_boot_argn("sweetdumpfile", path, sizeof(path))) {
-		return;
-	}
-	if (vnode_open(path, FREAD, 0, 0, &vp, ctx) != 0) {
-		printf("SWEET DUMP: cannot open %s\n", path);
-		return;
-	}
-	(void)vnode_size(vp, &size, ctx);
-	off = size > 131072 ? size - 131072 : 0;
-	printf("SWEET DUMP: %s, %lld bytes, from offset %lld\n", path, size, off);
-	buf = kalloc_data(4096, Z_WAITOK | Z_ZERO);
-	for (; buf != NULL && off < size; off += 4096) {
-		int resid = 0;
-		int n = (int)MIN(4096, size - off);
-		if (vn_rdwr(UIO_READ, vp, buf, n, off, UIO_SYSSPACE, 0,
-		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) != 0) {
-			break;
-		}
-		for (int i = 0; i < n - resid; i++) {
-			char c = buf[i];
-			if (c == '\n' || ln == sizeof(line) - 1) {
-				line[ln] = '\0';
-				printf("DUMP| %s\n", line);
-				ln = 0;
-				if (c == '\n') {
-					continue;
-				}
-			}
-			line[ln++] = (c >= 0x20 && c < 0x7f) ? c : '.';
-		}
-	}
-	if (ln) {
-		line[ln] = '\0';
-		printf("DUMP| %s\n", line);
-	}
-	if (buf) {
-		kfree_data(buf, 4096);
-	}
-	(void)vnode_close(vp, FREAD, ctx);
-	printf("SWEET DUMP: end\n");
-}
-
-/* sweetreboot=, sweethalt=, sweetwdog=, scionup= and the pmsg ring: bsd/dev/starlte_reboot.c */
-#if !defined(ARM64_BOARD_CONFIG_STARLTE)
-static void
-starlte_reboot_recovery(void)
-{
-	printf("HEROLTE LOG: sweetreboot is STARLTE only\n");
-}
-#endif
-
-/* iOS 27 on STARLTE: the USB console's "return" (bsd/dev/starlte_usbcon.c loader_return):
- * the dump file, the log flushed, then the reset into TWRP, as sweetreboot does. */
-void
-starlte_return_to_recovery(void)
-{
-	printf("HEROLTE LOG: return asked on the USB console: flushing and rebooting to recovery\n");
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
-	starlte_dump_file();
-#endif
-	herolte_log_flush_now();
-	starlte_reboot_recovery();
-}
-
-static void
-herolte_log_thread(__unused void *arg, __unused wait_result_t wr)
-{
-	const char *ring;
-	uint32_t rsize;
-	uint64_t total;
-	uint32_t ticks = 0;
-	a5xelte_log_snapshot(&ring, &rsize, &total);
-	if (herolte_log_first == 0) {
-		herolte_log_setup();
-	}
-	printf("HEROLTE LOG: %u KiB ring at partition block %llu\n",
-	    rsize >> 10, herolte_log_first - su.first_block);
-	uint32_t reboot_s = 0;
-	PE_parse_boot_argn("sweetreboot", &reboot_s, sizeof(reboot_s));
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
-	if (reboot_s != 0 && !starlte_reboot_pmu_mapped()) {
-		starlte_reboot_setup();
-	}
-#endif
-	for (;;) {
-		(void)tsleep(&herolte_log_chan, PZERO, "herolog", hz * 10);
-		/* Heartbeat: gaps between these lines show CPU starvation. */
-		if (++ticks % 6 == 0) {
-			printf("HEROLTE LOG: alive %u s\n", ticks * 10);
-		}
-		if (reboot_s != 0 && ticks * 10 >= reboot_s) {
-			printf("HEROLTE LOG: sweetreboot=%u reached, flushing and rebooting to recovery\n", reboot_s);
-			starlte_dump_file();
-			(void)herolte_log_write();
-			starlte_reboot_recovery();
-		}
-		int error = herolte_log_write();
-		if (error) {
-			printf("HEROLTE LOG: write failed (%d), stopping\n", error);
-			herolte_log_first = 0;
-			return;
-		}
-	}
+	return su.writable;
 }
 
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
@@ -1187,37 +978,20 @@ starlte_ufs_heartbeat(__unused void *arg, __unused wait_result_t wr)
 		starlte_brand_banner(false);
 	}
 }
-#endif
 
+/* Boot-arg ufshb=1: the heartbeat above; started just before the persistent log (herolte_log_start()). */
 static void
-herolte_log_start(void)
+starlte_ufs_heartbeat_start(void)
 {
-	uint32_t on = 1;
-	thread_t thread;
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
 	uint32_t hb = 0;
+	thread_t thread;
 	if (PE_parse_boot_argn("ufshb", &hb, sizeof(hb)) && hb != 0 &&
 	    kernel_thread_start(starlte_ufs_heartbeat, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
-	if (!su.writable) {
-		/* Read-only root: no flash log, but sample the processes named
-		 * in boot-arg sweetsample (bsd/dev/sweet_sample.c). */
-		sweet_sample_start();
-		return;
-	}
-#endif
-	PE_parse_boot_argn("herolog", &on, sizeof(on));
-	if (!on || !su.writable || su.nblocks < 2 * (1 + (4u << 20) / UFS_BLOCK)) {
-		return;
-	}
-	herolte_log_started = true;
-	if (kernel_thread_start(herolte_log_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_deallocate(thread);
-	}
-	/* Thread backtraces of SpringBoard/backboardd (bsd/dev/sweet_sample.c). */
-	sweet_sample_start();
 }
+#endif
+
 
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 /*
@@ -1372,6 +1146,9 @@ herolte_ufs_init(void)
 	printf("HEROLTE UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	starlte_ufs_heartbeat_start();
+#endif
 	herolte_log_start();
 	/* "disk0" in the IORegistry: iOS 27's MobileGestalt reads the disk's size from there (Settings > General > About > Capacity). */
 	if (su.disk_blocks) {

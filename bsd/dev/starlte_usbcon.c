@@ -136,7 +136,7 @@ loader_return(void)
 	hakios_exynos_abox_quiesce();
 	starlte_return_to_recovery();
 }
-/* (the front camera is powered down on the way: starlte_reboot_recovery(), bsd/dev/herolte_ufs.c) */
+/* (the front camera is powered down on the way: starlte_reboot_recovery(), bsd/dev/starlte_reboot.c) */
 /* hakios_wifi_stop/_report, hakios_sta_console_scan, hakios_net_console_*: the Wi-Fi drivers' own (bsd/dev/starlte_wifi.c) */
 void hakios_var_save_on_return(void);
 void hakios_var_save_on_return(void) {}
