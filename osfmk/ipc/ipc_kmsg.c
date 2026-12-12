@@ -134,6 +134,7 @@
 #if __has_feature(ptrauth_calls)
 #include <libkern/ptrauth_utils.h>
 #endif
+#include <kern/sweet_diag.h>
 
 
 /*
@@ -4747,11 +4748,9 @@ ipc_kmsg_deflate(
  * dictionaries (keys, strings, error descriptions) can be read off the
  * console without os_log.
  */
-extern bool sweet_trace_match(const char *, int);
 extern int proc_selfpid(void);
 extern void proc_selfname(char *, int);
 
-void sweet_msg_dump(const char *dir, mach_vm_address_t uaddr, mach_msg_size_t size);
 
 /* Append the printable runs (>= 5 chars) of buf[0..n) to out; returns new o. */
 static size_t

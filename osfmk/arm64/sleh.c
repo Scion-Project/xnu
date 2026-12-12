@@ -77,6 +77,7 @@
 #include <sys/code_signing.h>
 #include <sys/reason.h>
 #include <kperf/kperf.h>
+#include <pexpert/arm64/sweet_gic.h>
 
 extern int proc_selfpid(void);
 extern void proc_selfname(char *buf, int size);
@@ -3166,8 +3167,6 @@ sleh_irq(arm_saved_state_t *state)
 	 */
 	uint64_t iar;
 #if defined(A5XELTE)
-	extern uint32_t a5xelte_irq_ack(void);
-	extern void a5xelte_irq_eoi(uint32_t);
 	iar = a5xelte_irq_ack();
 	#define A5_IRQ_EOI(value) a5xelte_irq_eoi((uint32_t)(value))
 	const uint32_t timer_intid = A5XELTE_VTIMER_INTID;
@@ -3204,7 +3203,6 @@ sleh_irq(arm_saved_state_t *state)
 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
 #if defined(STARLTE)
 		/* a device interrupt an S9 driver has attached (pexpert/arm/pe_fiq.c, starlte_gic_spi_attach) */
-		extern bool starlte_gic_spi_handle(uint32_t intid);
 		if (intid >= 32 && starlte_gic_spi_handle(intid)) {
 			/* handled */
 		} else

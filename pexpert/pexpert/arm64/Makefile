@@ -52,7 +52,8 @@ INSTALL_KF_MD_LCL_LIST = $(PRIVATE_KERNELFILES)
 
 EXPORT_ONLY_FILES =	\
 			platform.h \
-			apt_msg.h
+			apt_msg.h \
+			sweet_gic.h
 
 # Headers used to compile xnu
 EXPORT_MD_LIST = $(PRIVATE_KERNELFILES) $(EXPORT_ONLY_FILES)

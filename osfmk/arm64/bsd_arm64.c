@@ -56,6 +56,7 @@
 #if CONFIG_MACF
 #include <security/mac_mach_internal.h>
 #endif
+#include <kern/sweet_diag.h>
 
 extern void throttle_lowpri_io(int);
 void mach_syscall(struct arm_saved_state*);
@@ -298,8 +299,6 @@ mach_syscall(struct arm_saved_state *state)
 	retval = mach_call(&args);
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 	{
-		extern int sweet_trace_left(void);
-		extern bool sweet_trace_match(const char *, int);
 		extern int proc_selfpid(void);
 		extern void proc_selfname(char *, int);
 		char comm[17];

@@ -280,7 +280,7 @@ _cnputc(char c, bool poll)
 extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c */
 #endif
 #if defined(ARM64_BOARD_CONFIG_A5XELTE)
-extern void a5xelte_log_append(const char *c, int size); /* bsd/dev/a5xelte_emmc.c */
+#include <console/sweet_console.h>                      /* a5xelte_log_append(): bsd/dev/a5xelte_emmc.c */
 #endif
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 /*

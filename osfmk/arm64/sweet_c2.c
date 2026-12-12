@@ -48,6 +48,7 @@
 #include <arm64/proc_reg.h>
 #include <pexpert/pexpert.h>
 #include <os/atomic_private.h>
+#include <pexpert/arm64/sweet_gic.h>
 
 #if defined(STARLTE)
 #define C2_NAME "STARLTE C2"
@@ -299,7 +300,6 @@ c2_pmu_exit(unsigned int cpu)
 	c2_pmu_give();
 }
 
-extern uint32_t a5xelte_gic_cpu_lost(void);
 #else
 static inline void
 c2_pmu_enter(__unused unsigned int cpu)

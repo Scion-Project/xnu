@@ -165,6 +165,7 @@ void dtrace_proc_exit(proc_t p);
 #include <sys/syscall.h>
 #endif /* CONFIG_MACF */
 #include <sys/hakios.herolte_ufs.h>        /* Scion: herolte_log_flush_now() */
+#include <kern/sweet_diag.h>                 /* Scion: the crash logger, sweettrace, the exit log */
 
 #ifdef CONFIG_EXCLAVES
 void
@@ -2011,7 +2012,6 @@ proc_handle_critical_exit(proc_t p, int rv)
 	 * for the critical process here, then save the console to flash. */
 	if (p == current_proc()) {
 		struct uthread *ut = current_uthread();
-		extern void sweet_crash_log(const char *, int, int, uint64_t, uint64_t);
 		sweet_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
 		    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
 	}
@@ -2054,7 +2054,6 @@ sweet_crash_images(proc_t p)
 {
 	static int limit = -1;
 	static uint32_t done;
-	extern unsigned sweet_crash_frames(uint64_t *out, unsigned max, uint64_t *slide);
 	static const char *const what[] = { "pc", "lr", "bt0", "bt1", "bt2", "bt3", "bt4", "bt5", "bt6", "bt7", "bt8", "bt9" };
 	uint64_t f[12], slide;
 	unsigned n;
@@ -2126,7 +2125,6 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	{
 		/* how the traced process (sweettracename=) ended: status and exit reason (first 30) */
-		extern bool sweet_trace_match(const char *, int);
 		static int left = 30;
 		if (left > 0 && p != initproc && sweet_trace_match(p->p_comm, proc_getpid(p))) {
 			left--;
@@ -2137,7 +2135,6 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 			    p->p_exit_reason ? p->p_exit_reason->osr_code : 0ULL, d ? d : "-");
 			if (WEXITSTATUS(rv) != 0 && current_proc() == p) {
 				/* where exit() was called from: the crash logger's user backtrace */
-				extern void sweet_crash_log(const char *, int, int, uint64_t, uint64_t);
 				sweet_crash_log(p->p_comm, proc_getpid(p), 0, (uint64_t)rv, 0);
 			}
 		}
@@ -2147,7 +2144,6 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	{
 		/* how every process ends (boot-arg sweetspeed&32) */
-		extern int sweet_exitlog_on(void);
 		static int eleft = 400;
 		if (eleft > 0 && p != initproc && sweet_exitlog_on()) {
 			eleft--;
@@ -2204,7 +2200,6 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 		if (p == current_proc()) {
-			extern void sweet_crash_log(const char *, int, int, uint64_t, uint64_t);
 			sweet_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
 			    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
 			sweet_crash_images(p);

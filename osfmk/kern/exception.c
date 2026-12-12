@@ -101,6 +101,7 @@
 #include <libkern/coreanalytics/coreanalytics.h>
 
 #include <sys/code_signing.h> /* for developer mode state */
+#include <kern/sweet_diag.h>
 
 bool panic_on_exception_triage = false;
 
@@ -974,7 +975,6 @@ exception_triage(
  * header (offset = pc - mh). Called from proc_prepareexit on the exiting
  * (crashing) thread.
  */
-void sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
 /* sweet (0309): which mapping holds addr (descending into the shared
  * region submap), and the first 32 bytes there. */
 /*
@@ -1029,7 +1029,6 @@ static void sweet_crash_strings(const char *name);
  * walk as the "bt" line of sweet_crash_log), and the shared cache's slide, for sweet_crash_images() in
  * bsd/kern/kern_exit.c (boot-arg sweetcrashimg=, off by default). Returns how many addresses it put in out[].
  */
-unsigned sweet_crash_frames(uint64_t *out, unsigned max, uint64_t *slide);
 unsigned
 sweet_crash_frames(uint64_t *out, unsigned max, uint64_t *slide)
 {
@@ -1089,7 +1088,6 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
 			terse = 0;
 			PE_parse_boot_argn("sweetcrashterse", &terse, sizeof(terse));
 		}
-		extern bool sweet_trace_match(const char *, int);
 		if (terse && !sweet_trace_match(name, pid)) {   /* the traced process keeps the full log */
 			printf("CRASH %s pc 0x%llx lr 0x%llx\n", name, get_saved_state_pc(ss), get_saved_state_lr(ss));
 			return;
@@ -1248,7 +1246,6 @@ sweet_crash_strings(const char *name)
  * SWEET process sampler (bsd/dev/sweet_sample.c): user pc/lr/sp and a frame
  * pointer backtrace of every thread of a task, from the saved user state.
  */
-void sweet_sample_task(const char *name, int pid, task_t task);
 
 void
 sweet_sample_task(const char *name, int pid, task_t task)
@@ -1328,7 +1325,6 @@ sweet_sample_task(const char *name, int pid, task_t task)
 }
 
 
-uint64_t sweet_sample_slide(task_t task, uint64_t *mh);
 
 uint64_t
 sweet_sample_slide(task_t task, uint64_t *mh)
@@ -1349,12 +1345,6 @@ sweet_sample_slide(task_t task, uint64_t *mh)
  * user registers are exact: where it waits, and for whom. A runnable thread's are stale and are not recorded: it is
  * counted as running (on a CPU or waiting for one); where its CPU time goes is the profiler's question (SWEET PROF).
  */
-struct sweet_burst_rec {
-	uint64_t tid, key, pc, lr, bt[10];
-	uint32_t count, running, nbt, pad;
-};
-unsigned sweet_sample_burst(task_t task, struct sweet_burst_rec *tab, unsigned slots, uint64_t *tids, char (*names)[24],
-    unsigned max_threads);
 
 unsigned
 sweet_sample_burst(task_t task, struct sweet_burst_rec *tab, unsigned slots, uint64_t *tids, char (*names)[24],

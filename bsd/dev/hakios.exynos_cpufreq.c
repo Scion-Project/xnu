@@ -194,6 +194,7 @@
  * two cannot carry the load, at 75 C (a stop for the rest of the boot), or on any failure (the same).
  */
 #include <arm64/sweet_m3off.h>
+#include <pexpert/arm64/sweet_gic.h>
 static bool m3off_returning;            /* cores are coming back: the M3s at 1794000 at most until they have */
 static uint32_t m3off_returning_gen, m3off_seen_gen;    /* the governor's acknowledgement of it (a window decided since) */
 #include <sys/param.h>
@@ -528,7 +529,6 @@ temp_fresh(const struct cluster *c)
 
 
 /* (Starbite) the over-current guard's ties to this tree: the PMIC through starlte_touch.c's ACPM client, SPIs through pe_fiq.c */
-extern kern_return_t starlte_gic_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 #define OCPG_PMIC_READ(reg, v)  (starlte_pmic_read(1, (reg), (v)) ? 0 : EIO)
 #define OCPG_SPI_ATTACH         starlte_gic_spi_attach
 #define OCPG_CPU_CLUSTER(cpu)   cpu_affinity(cpu)

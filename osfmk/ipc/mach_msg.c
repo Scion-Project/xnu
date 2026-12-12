@@ -113,6 +113,7 @@
 
 #include <sys/kdebug.h>
 #include <sys/proc_ro.h>
+#include <kern/sweet_diag.h>
 
 #ifndef offsetof
 #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
@@ -722,7 +723,6 @@ mach_msg_trap_send(
 	}
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 	{
-		extern void sweet_msg_dump(const char *, mach_vm_address_t, mach_msg_size_t);
 		sweet_msg_dump(">", (mach_vm_address_t)send_uctx->send_msg_addr, send_uctx->send_msg_size);
 	}
 #endif

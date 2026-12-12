@@ -131,6 +131,7 @@
 #if CONFIG_MACF
 #include <security/mac_framework.h>
 #endif
+#include <kern/sweet_diag.h>
 
 /*
  * Missing prototypes that Mach should export
@@ -1582,7 +1583,6 @@ out_failed_copyin:
 #include <pexpert/pexpert.h>
 /* Diagnostics (boot-arg sweetspeed&32): who signals whom, and how processes end (kern_exit.c); a kernel backtrace of
  * every SIGKILL a process sends itself (psignal_internal) */
-int sweet_exitlog_on(void);
 int
 sweet_exitlog_on(void)
 {
@@ -2132,7 +2132,6 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
 		{
 			/* kernel backtrace of self-sent SIGKILLs (boot-arg sweetspeed&32) */
 			static int btleft = 80;
-			extern int sweet_exitlog_on(void);
 			if (signum == SIGKILL && current_proc() == p && btleft > 0 && sweet_exitlog_on()) {
 				uintptr_t bt[12] = {0};
 				unsigned int n = backtrace(bt, 12, NULL, NULL);

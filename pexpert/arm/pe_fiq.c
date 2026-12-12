@@ -9,6 +9,7 @@
 #include <arm64/proc_reg.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#include <pexpert/arm64/sweet_gic.h>
 #include <machine/atomic.h>
 #include <machine/machine_routines.h>
 #include <pexpert/device_tree.h>
@@ -300,11 +301,6 @@ static struct {
 	uint64_t count;
 } starlte_spi[STARLTE_SPI_MOST];
 
-kern_return_t starlte_gic_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
-void starlte_gic_spi_detach(uint32_t intid);
-uint64_t starlte_gic_spi_count(uint32_t intid);
-bool starlte_gic_spi_handle(uint32_t intid);
-
 /* Thread context. KERN_SUCCESS; KERN_FAILURE when the enable bit does not read back (a Group 0 line, the secure world's). */
 kern_return_t
 starlte_gic_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
@@ -457,7 +453,6 @@ pe_init_fiq(void)
  * pe_init_fiq() made for this core are gone. bit 0: GICC_CTLR's enable; bit 1: GICC_PMR; bit 2: the banked enables
  * of the virtual timer and SGI 1. The GIC-400 is outside the cores, so the answer is expected to be 0.
  */
-uint32_t a5xelte_gic_cpu_lost(void);
 uint32_t
 a5xelte_gic_cpu_lost(void)
 {
@@ -481,7 +476,6 @@ a5xelte_gic_cpu_lost(void)
  * interface is off; the next kernel's pe_init_fiq() enables the distributor, the interface and what it uses again.
  * GICD_TYPER's ITLinesNumber says how many lines there are. SGIs' pending bits clear through GICD_CPENDSGIR.
  */
-void a5xelte_gic_quiesce(void);
 void
 a5xelte_gic_quiesce(void)
 {

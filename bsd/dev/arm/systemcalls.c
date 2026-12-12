@@ -35,6 +35,7 @@
 #if CONFIG_MACF
 #include <security/mac_framework.h>
 #endif
+#include <kern/sweet_diag.h>
 
 #if CONFIG_DTRACE
 extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
@@ -46,7 +47,6 @@ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * p
 
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 /* Remaining trace lines (boot-arg sweettrace, default 0 = off). */
-int sweet_trace_left(void);
 int
 sweet_trace_left(void)
 {
@@ -63,7 +63,6 @@ sweet_trace_left(void)
  * Which process the trace follows: pid 1, or every process whose p_comm
  * matches boot-arg sweettracename=<name> (first MAXCOMLEN characters).
  */
-bool sweet_trace_match(const char *comm, int pid);
 bool
 sweet_trace_match(const char *comm, int pid)
 {
@@ -253,8 +252,6 @@ unix_syscall(
 	/* sweet (0309): boot-arg sweettrace=N logs pid 1's first N syscalls and
 	 * Mach traps (bsd_arm64.c), with arguments and results. */
 	{
-		extern int sweet_trace_left(void);
-		extern bool sweet_trace_match(const char *, int);
 		extern const char *syscallnames[];
 		/* iOS 27 on STARLTE: boot-arg sweeteacces=1: every process's filesystem calls failing with
 		 * EACCES or EPERM, with the path (first 300) */

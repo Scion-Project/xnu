@@ -25,6 +25,7 @@
 #if CONFIG_SPTM
 #include <arm64/sptm/sptm.h>
 #endif
+#include <console/sweet_console.h>
 
 /* extern references */
 extern void     pe_identify_machine(boot_args *bootArgs);
@@ -553,7 +554,6 @@ PE_create_console(void)
 	check_for_panic_log();
 
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
-	extern int sweet_console_muted;     /* osfmk/console/serial_console.c, set by pe_serial.c for quiet boot */
 	if (sweet_console_muted) {
 		/*
 		 * Quiet boot: XNU's own video console must not map or clear the boot

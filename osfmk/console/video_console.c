@@ -1228,7 +1228,7 @@ gc_update_color(int color, boolean_t fore)
 }
 
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
-extern int sweet_console_muted;     /* osfmk/console/serial_console.c: set when the GUI presents (boot-arg a5fb_noconsole / sweetfb_noconsole) */
+#include <console/sweet_console.h>  /* sweet_console_muted: set when the GUI presents (boot-arg a5fb_noconsole / sweetfb_noconsole) */
 #endif
 
 void

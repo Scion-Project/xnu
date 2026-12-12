@@ -856,8 +856,7 @@ extern unsigned char iso_font[256 * 16];
 #define FBCON_FG        0xffffffffu
 #define FBCON_BG        0xff000000u
 
-/* osfmk/console/serial_console.c: kernel text is withheld from the screen while set. */
-extern int sweet_console_muted;
+#include <console/sweet_console.h>  /* sweet_console_muted: kernel text is withheld from the screen while set */
 
 static volatile uint32_t *fbcon_base;
 static uint32_t fbcon_width, fbcon_height, fbcon_stride;

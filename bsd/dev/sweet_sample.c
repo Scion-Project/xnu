@@ -23,6 +23,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <sys/hakios.starlte_touch.h>
+#include <kern/sweet_diag.h>
 #include <sys/hakios.sweet_sample.h>
 #include <sys/hakios.xnu.h>
 
@@ -46,7 +47,6 @@ sweet_sample_wanted(const char *name)
 	return false;
 }
 
-extern void sweet_sample_task(const char *name, int pid, task_t task);  /* osfmk/kern/exception.c */
 
 static int
 sweet_sample_proc(proc_t p, __unused void *arg)
@@ -97,13 +97,6 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
  *   "SMPB TID xCOUNT pc 0x.. lr 0x.. bt 0x.. ..."                           (the 48 commonest waits; symbolicate as SMP lines)
  * One kernel thread, asleep between looks; a look takes the task's lock for the walk and reads at most ten frames a thread.
  */
-struct sweet_burst_rec {
-	uint64_t tid, key, pc, lr, bt[10];
-	uint32_t count, running, nbt, pad;
-};
-extern unsigned sweet_sample_burst(task_t task, struct sweet_burst_rec *tab, unsigned slots, uint64_t *tids, char (*names)[24],
-    unsigned max_threads);
-extern uint64_t sweet_sample_slide(task_t task, uint64_t *mh);
 
 #define SWEET_BURST_SLOTS 1024
 #define SWEET_BURST_THREADS 96

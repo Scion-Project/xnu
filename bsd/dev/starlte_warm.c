@@ -61,6 +61,7 @@
 #include <libkern/crc.h>
 #include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/sweet_gic.h>
 
 void hakios_warm_console(const char *arg);      /* bsd/dev/hakios.dwc3.c: the USB console's "warm" */
 
@@ -134,7 +135,6 @@ _Static_assert(sizeof(struct scion_reentry) == SCNR_SIZE, "scion_reentry size");
 #define WDT_SECONDS       60U
 #define WDT_COUNT         ((uint32_t)(WDT_SECONDS * 793457ULL / 1000))   /* 26 MHz / 256 / 128 */
 
-extern void a5xelte_gic_quiesce(void);                   /* pexpert/arm/pe_fiq.c */
 extern void hakios_shannon_quiesce(void);
 extern void hakios_usb_gadget_quiesce(void);
 extern void starlte_gpu_quiesce(char *out, size_t outlen);   /* bsd/dev/starlte_gpu.c: silent, says what it did */

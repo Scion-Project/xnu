@@ -25,6 +25,7 @@
 #include <libkern/libkern.h>
 #include <libkern/crc.h>
 #include <machine/atomic.h>
+#include <console/sweet_console.h>
 #include <sys/hakios.starlte_usbcon.h>
 #include <sys/hakios.xnu.h>
 
@@ -610,7 +611,6 @@ static const struct cdevsw emmc_cdevsw = {
 };
 
 /* _cnputs may execute in any context. Keep this path free of locks and I/O. */
-void a5xelte_log_append(const char *c, int size);
 void
 a5xelte_log_append(const char *c, int size)
 {
