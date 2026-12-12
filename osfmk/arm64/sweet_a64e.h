@@ -25,6 +25,12 @@ void sweet_m3_pin_note(thread_t th);                                        /* a
 void sweet_m3_unpin_check(thread_t th);                                     /* sweetm3unpin: release a soft pin */
 void sweet_m3_residual_note(uint32_t w);                                    /* an instruction an M3 lacks, by class */
 
+/* sweetucache (sweet_ucache.h): EL0 cache maintenance done by the kernel on the M3s */
+void sweet_ucache_cpu_init(void);                                           /* each core, after its reset */
+int sweet_ucache_emulate(struct arm_saved_state *state, uint64_t esr, uint64_t *fault_addr); /* 1 done, -1 fault, 0 not ours */
+extern uint64_t sweet_ucache_ops[4], sweet_ucache_faults;
+int sweet_copy_ucache(user_addr_t user_addr, int op, uint64_t step);      /* copyio.c: 0 or an errno */
+
 /* the tables, for the reports (bsd/dev/starlte_smp.c) */
 #define SWEET_A64E_PIDS         32
 #define SWEET_A64E_SITES        512
