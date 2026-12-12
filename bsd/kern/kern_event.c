@@ -8912,7 +8912,7 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
 	}
 #endif /* SKYWALK && XNU_TARGET_OS_OSX */
 
-	/* Verify the message is small enough to fit in one mbuf w/o cluster */
+	/* Verify the message is small enough to fit in one mbuf, or (Scion) one cluster */
 	total_size = KEV_MSG_HEADER_SIZE;
 
 	for (i = 0; i < 5; i++) {
@@ -8922,12 +8922,19 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
 		total_size += event_msg->dv[i].data_length;
 	}
 
-	if (total_size > MLEN) {
+	/*
+	 * Scion: a message over one mbuf (MLEN) is posted in a cluster, up to MCLBYTES. Apple80211's RSSI event,
+	 * which iOS 27's IO80211.framework reads only with a payload of at least 0x250 bytes (632 bytes as counted
+	 * here), was refused (kes_toobig) when only MLEN was taken: wifid never heard the link's RSSI after a join,
+	 * and the status bar's Wi-Fi bars stood still (scion-kernel: drivers/wifi/hakios.apple80211_lqm.h). The
+	 * record still reaches a reader whole: KEV_RECVSPACE is 32 KB, and IO80211 reads with 4 KB.
+	 */
+	if (total_size > MCLBYTES) {
 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
 		return EMSGSIZE;
 	}
 
-	m = m_get(wait, MT_DATA);
+	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
 	if (m == 0) {
 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
 		return ENOMEM;
