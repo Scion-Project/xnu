@@ -1086,12 +1086,14 @@ sweet_fb_dpp_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 	return 0;
 }
 /*
- * kern.hakios.sweetfb_hold=US (0, off, by default): the window server's swap waits, at most US microseconds, while the frame
- * it swapped last has not been taken by a refresh tick yet, instead of replacing it (scion-kernel notes pacing-1212: with
- * backboardd's render timer free-running beside the tick, two swaps in one tick interval are 3.7-4.5 a second on open/close
- * and the first of each pair was never shown). Writing it prints what the holds did since the last write.
+ * kern.hakios.sweetfb_hold=US (20000 by default; 0 = the old replace): the window server's swap waits, at most US
+ * microseconds, while the frame it swapped last has not been taken by a refresh tick yet, instead of replacing it (scion
+ * notes pacing-1212: with backboardd's render timer free-running beside the tick, two swaps in one tick interval are 3.7-4.5
+ * a second on open/close and the first of each pair was never shown). Phone 2, same boot, 9 rounds a mode: 20000 against 0
+ * shows 4-8% of frames that were dropped (0.1-0.5% left), motion fps +4.9% open/close, +5.9% flicks, +3.6% Settings, +2.4%
+ * switcher (p <= 0.006 each), for +4-6 ms median from swap to shown. Writing it prints what the holds did since the last write.
  */
-uint32_t sweet_fb_hold_us;
+uint32_t sweet_fb_hold_us = 20000;
 uint64_t sweet_fb_hold_n, sweet_fb_hold_timeouts, sweet_fb_hold_ns, sweet_fb_hold_max_ns;
 static int
 sweet_fb_hold_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
