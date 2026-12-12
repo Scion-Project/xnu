@@ -28,7 +28,8 @@
  *   - T not parked yet: the change creates knote "T" already marked SYNC_WAKE, so T's next NOTE_WL_SYNC_WAIT on that
  *     workloop returns at once, with the same result.
  *
- * wlinner= boot-arg (default 0: stock xnu-12377 behaviour):
+ * wlinner= boot-arg (default 1: consume, after phone test WL1 passed: 0 Cohort:0 crashes over 5 boots with wlinner=3,
+ * where stock wedged within 5 s; wlinner=0 is stock xnu-12377 behaviour):
  *   bit 0 (1)  consume the change: no knote is created or touched and nothing is returned to user space. W's priority
  *              is then not pushed onto T, which is what iOS 26 does (its libdispatch never sends the change).
  *   bit 1 (2)  log each such change (the first SCION_WL_INNER_LOG_MAX per boot) with what stock 12377 does with it.

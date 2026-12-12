@@ -134,9 +134,9 @@ extern bool net_check_compatible_alf(void);
 TUNABLE(uint32_t, kevent_debug_flags, "kevent_debug", 0);
 #endif
 
-/* Scion (Darwin 27 interface): iOS 27's inner-owner workloop change (scion_wl_inner.h), wlinner= boot-arg, default 0 */
+/* Scion (Darwin 27 interface): iOS 27's inner-owner workloop change (scion_wl_inner.h), wlinner= boot-arg, default 1 */
 #include "scion_wl_inner.h"
-static TUNABLE(uint32_t, scion_wlinner, "wlinner", 0);
+static TUNABLE(uint32_t, scion_wlinner, "wlinner", 1);
 static uint32_t scion_wl_inner_seen;
 _Static_assert(SCION_WL_EVFILT_WORKLOOP == EVFILT_WORKLOOP && SCION_WL_EV_DELETE == EV_DELETE &&
     SCION_WL_NOTE_SYNC_WAIT == NOTE_WL_SYNC_WAIT && SCION_WL_NOTE_SYNC_WAKE == NOTE_WL_SYNC_WAKE &&
