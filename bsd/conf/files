@@ -129,6 +129,7 @@ bsd/dev/starlte_guard.c	optional scion_generic_arm64
 bsd/dev/starlte_muic.c	optional scion_generic_arm64
 bsd/dev/starlte_charger.c	optional scion_generic_arm64
 bsd/dev/starlte_haptic.c	optional scion_generic_arm64
+bsd/dev/hakios.exynos_gpio.c	optional scion_generic_arm64
 bsd/dev/hakios.exynos_hsi2c.c	optional scion_generic_arm64
 bsd/dev/hakios.exynos_camera.c	optional scion_generic_arm64
 bsd/dev/hakios.ak737x.c	optional scion_generic_arm64
