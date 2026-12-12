@@ -41,6 +41,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <sys/proc.h>
+#include <sys/hakios.starlte_mfc.h>
 #include <arm64/sweet_speed.h>
 
 enum {
@@ -80,6 +81,8 @@ static uint32_t      sweet_surface_next_id = 1;
 static uint32_t      sweet_surface_creates_logged;
 static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+static uint64_t      sweet_surface_low;         /* of those, bytes of the video codec block's frames (mfcFrame) */
+#define SWEET_SURFACE_LOW_MAX           (192ull << 20)
 
 OSDefineMetaClassAndStructors(SweetSurface, OSObject);
 
@@ -88,6 +91,9 @@ SweetSurface::free()
 {
 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+	}
+	if (mfcFrame) {
+		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_low);
 	}
 	OSSafeReleaseNULL(kernelMap);
 	if (prepared && memory != NULL) {
@@ -181,6 +187,39 @@ sweet_surface_put(SweetSurface *s)
 	if (drop) {
 		s->release();
 	}
+}
+
+/*
+ * Frames for the Galaxy S9's video codec block (bsd/dev/starlte_mfc.c, boot-arg mfc=5; nothing of this happens
+ * without it). The block's addresses are 32 bits wide and physical, and it writes a decoded picture straight into
+ * the frame it was given, so a frame is one piece of memory below 4 GB. A client asks for one with the IOSurface
+ * property HAKIOS_MFC_FRAME_KEY on a two-plane surface (the decoder library's pixel-buffer pool does). When no such
+ * piece is to be had the surface is an ordinary one, which the driver will not take: that video is decoded in
+ * software. At most SWEET_SURFACE_LOW_MAX bytes of them at once, whoever asks.
+ */
+static bool
+sweet_mfc_frames_wanted(void)
+{
+	static int wanted = -1;
+	if (wanted < 0) {
+		uint32_t steps = 0;
+		wanted = PE_parse_boot_argn("mfc", &steps, sizeof(steps)) && steps >= 5;
+	}
+	return wanted > 0;
+}
+
+static IOBufferMemoryDescriptor *
+sweet_surface_low_memory(uint32_t bytes)
+{
+	IOBufferMemoryDescriptor *mem = NULL;
+	if ((uint64_t)OSAddAtomic64(bytes, (volatile SInt64 *)&sweet_surface_low) + bytes <= SWEET_SURFACE_LOW_MAX) {
+		mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, bytes, 0x00000000FFFFF000ull);
+	}
+	if (mem == NULL) {
+		OSAddAtomic64(-(SInt64)bytes, (volatile SInt64 *)&sweet_surface_low);
+	}
+	return mem;
 }
 
 SweetSurface *
@@ -925,8 +964,14 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		IOBufferMemoryDescriptor *mem = NULL;
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
-			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+			if (s->planeCount == 2 && props->getObject(HAKIOS_MFC_FRAME_KEY) != NULL && sweet_mfc_frames_wanted()) {
+				mem = sweet_surface_low_memory(s->allocSize);
+				s->mfcFrame = mem != NULL;      /* else an ordinary surface: the driver will not take it, software decodes */
+			}
+			if (mem == NULL) {
+				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+			}
 		}
 		if (mem == NULL) {
 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
@@ -1287,6 +1332,93 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
 	}
 	IOLockUnlock(fLock);
 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
+/*
+ * The video codec block's driver's view of a frame (sys/hakios.starlte_mfc.h). sweet_mfc_frame: surface `id` as a frame,
+ * held (the surface and its memory stay until sweet_mfc_frame_done, whatever its clients do), with where its two planes
+ * are in physical memory and how much room each has. 0; ENOENT no such surface; EINVAL not a frame (not made with the
+ * property, or made without mfc=5, or no two planes inside it); ENOMEM its memory is not one piece below 4 GB (it
+ * cannot be: checked all the same, since the block would write wherever it is told).
+ */
+int
+sweet_mfc_frame(uint32_t id, struct sweet_mfc_frame *f)
+{
+	SweetSurface *s = sweet_surface_copy(id);
+	IOBufferMemoryDescriptor *mem;
+	IOByteCount piece = 0;
+	addr64_t at;
+
+	bzero(f, sizeof(*f));
+	if (s == NULL) {
+		return ENOENT;
+	}
+	mem = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
+	if (!s->mfcFrame || mem == NULL || s->planeCount != 2 || s->planes[0].offset >= s->planes[1].offset ||
+	    s->planes[1].offset >= s->allocSize || (uint64_t)s->planes[0].offset + s->planes[0].size > s->planes[1].offset ||
+	    (uint64_t)s->planes[1].offset + s->planes[1].size > s->allocSize) {
+		s->release();
+		return EINVAL;
+	}
+	at = mem->getPhysicalSegment(0, &piece, kIOMemoryMapperNone);
+	if (at == 0 || piece < s->allocSize || at + s->allocSize > 0x100000000ull) {
+		s->release();
+		return ENOMEM;
+	}
+	f->hold = s;
+	f->memory = (uint8_t *)mem->getBytesNoCopy();
+	f->bytes = s->allocSize;
+	f->y = at + s->planes[0].offset;
+	f->uv = at + s->planes[1].offset;
+	f->y_offset = s->planes[0].offset;
+	f->uv_offset = s->planes[1].offset;
+	f->y_room = s->planes[1].offset - s->planes[0].offset;
+	f->uv_room = s->allocSize - s->planes[1].offset;
+	f->y_stride = s->planes[0].bytesPerRow;
+	f->uv_stride = s->planes[1].bytesPerRow;
+	f->width = s->width;
+	f->height = s->height;
+	f->format = s->pixelFormat;
+	return 0;
+}
+
+/* the block wrote a picture into the frame: readers that keep what they made of a surface's pixels make it again */
+void
+sweet_mfc_frame_written(void *hold)
+{
+	OSIncrementAtomic((volatile SInt32 *)sweet_surface_seed((SweetSurface *)hold));
+}
+
+void
+sweet_mfc_frame_done(void *hold)
+{
+	((SweetSurface *)hold)->release();
+}
+
+/* the driver's self-test (mfc=4): memory of the kind a frame's is, with no surface around it */
+void *
+sweet_mfc_test_memory(uint32_t bytes, uint8_t **memory, uint64_t *at)
+{
+	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, round_page(bytes), 0x00000000FFFFF000ull);
+	IOByteCount piece = 0;
+
+	if (mem == NULL) {
+		return NULL;
+	}
+	*at = mem->getPhysicalSegment(0, &piece, kIOMemoryMapperNone);
+	*memory = (uint8_t *)mem->getBytesNoCopy();
+	if (*at == 0 || piece < bytes || *at + bytes > 0x100000000ull) {
+		mem->release();
+		return NULL;
+	}
+	return mem;
+}
+
+void
+sweet_mfc_test_memory_free(void *handle)
+{
+	((IOBufferMemoryDescriptor *)handle)->release();
 }
 
 static IOExternalTrap sweet_surface_traps[] = {
