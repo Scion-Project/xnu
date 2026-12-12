@@ -140,6 +140,11 @@
  *   cpufreq_gov_log=<s>      a summary line this often (0: none; 1)
  *   cpufreq_gov_lit_max=<kHz>, cpufreq_gov_big_max=<kHz>   the ceilings (at most 1950000; the M3s 1794000 below ocp_guard=4)
  *   cpufreq_gov_lit_min=<kHz>, cpufreq_gov_big_min=<kHz>   the floors (at least 455000 and 650000)
+ *   gov_off_big_min=<kHz>    with the screen off (iOS's request, bsd/dev/starlte_display_power.c) for gov_off_after_s=
+ *                            seconds (10), the M3s' floor lowered to this (650000 at least; never raised), and frames
+ *                            boost nothing (0, or none: the screen changes nothing; docs/ios27/SLEEP.md stage 1)
+ *   gov_off_ms=<ms>          the window while the screen is off and no boost holds (40 to 1000; 0, or none: as on)
+ *   gov_off_after_s=<s>      how long the screen is off before gov_off_big_min= holds (10; at most 3600)
  *   gov_boost_big=<kHz>      the M3s' floor while touched (1469000; 0: no touch boost for them)
  *   gov_boost_lit=<kHz>      the A55s' floor while touched (1690000; 0: none)
  *   gov_boost_ms=<ms>        how long the touch boost holds after the last finger event (300; 0: no touch boost)
@@ -181,6 +186,8 @@
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.scion_gov.h>
 #include "hakios.exynos_cpufreq_ceiling.h"
+#include "hakios.screen_off.h"          /* scion-kernel drivers/power/exynos, profiles/ios-27.copy */
+#include <sys/hakios.starlte_display_power.h>
 #include <sys/hakios.thermal_gov.h>
 #include <sys/hakios.exynos_tmu_driver.h>
 #include <sys/hakios.xnu.h>
@@ -310,6 +317,10 @@ static int boost_event;
 
 /* the policy (see the head): written by the boot-arg and kern.hakios.gov_policy, read by this file's thread */
 static uint32_t gov_policy = 1;
+/* the screen off (docs/ios27/SLEEP.md stage 1; hakios.screen_off.h has the rules): gov_off_big_min=, gov_off_ms=,
+ * gov_off_after_s=; 0 or none: nothing changes with the screen */
+static uint32_t off_big_min, off_window_ms, off_after_s = SOFF_AFTER_S_DEFAULT;
+static bool off_said;                   /* this file's thread: the screen-off rules said in force */
 static uint32_t gov_stat = 1;
 static uint64_t burst_span, hold_span;
 static uint32_t big_cores = SCION_BIG_CORES;    /* the M3s the scheduler may use */
@@ -409,6 +420,9 @@ hakios_exynos_cpufreq_frame(void)
 
 	if (!__atomic_load_n(&gov_running, __ATOMIC_ACQUIRE) || frame_span == 0) {
 		return;
+	}
+	if (off_big_min != 0 && starlte_display_is_off()) {
+		return;                 /* gov_off_big_min=: frames nobody sees (CoreAnimation's 10 Hz with the screen off) boost nothing */
 	}
 	now = mach_absolute_time();
 	before = __atomic_exchange_n(&frame_last, now, __ATOMIC_RELEASE);
@@ -1143,9 +1157,11 @@ static uint64_t
 window_span(uint64_t now)
 {
 	uint64_t span;
+	bool busy = interactive(now);
+	uint32_t ms = soff_window_ms(gov_policy != 1 && busy ? BOOST_WINDOW_MS : window_ms, off_window_ms, starlte_display_is_off(),
+	    busy);
 
-	nanoseconds_to_absolutetime((uint64_t)(gov_policy != 1 && interactive(now) ? BOOST_WINDOW_MS : window_ms) * NSEC_PER_MSEC,
-	    &span);
+	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &span);
 	return span;
 }
 
@@ -1467,6 +1483,30 @@ cores_set(uint32_t cores, uint64_t now)
 	big_cores = cores;
 }
 
+/*
+ * The cluster's floor now: c->floor, but for the M3s with gov_off_big_min= and the screen off for gov_off_after_s seconds,
+ * that lower floor (hakios.screen_off.h: never under 650000, never above c->floor), a level of the table. This file's thread.
+ */
+static uint32_t
+floor_now(struct cluster *c)
+{
+	uint32_t khz;
+	bool off;
+
+	if (c != &clusters[1] || off_big_min == 0) {
+		return c->floor;
+	}
+	off = starlte_display_is_off();
+	khz = soff_big_floor(c->floor, off_big_min, off, starlte_display_off_ms(), off_after_s);
+	khz = MIN(c->levels[level_at_least(c, khz)], c->floor);
+	if ((khz != c->floor) != off_said) {
+		off_said = khz != c->floor;
+		say("cpufreq_gov: the screen %s: the M3s' floor %u kHz%s\n", off_said ? "off" : "on (or not off long enough)",
+		    khz, off_said && off_window_ms != 0 ? ", a longer window while nothing boosts" : "");
+	}
+	return khz;
+}
+
 /* scion's window for a cluster: the M3s' count, then the rate, under the ceiling that count allows */
 static void
 decide_scion(struct cluster *c, uint64_t now, uint32_t window)
@@ -1491,7 +1531,7 @@ decide_scion(struct cluster *c, uint64_t now, uint32_t window)
 		}
 	}
 	max = ceiling_now(c);
-	target = scion_rate(&c->rate, c->levels, c->n, c->cur, c->load, MAX(c->floor, c->boost_floor), max, window);
+	target = scion_rate(&c->rate, c->levels, c->n, c->cur, c->load, MAX(floor_now(c), c->boost_floor), max, window);
 	if (target != c->cur) {
 		set_rate(c, target, max);
 	}
@@ -1891,7 +1931,7 @@ decide(struct cluster *c, uint64_t now, uint32_t window)
 		/* no time left over to say how much more it needs: the touch-boost rate at once, then the load's again */
 		want = MAX(want, c->levels[level_at_least(c, c->touch_khz)]);
 	}
-	target = MAX(want, c->floor);
+	target = MAX(want, floor_now(c));
 	target = MAX(target, c->boost_floor);
 	if (c == &clusters[1]) {
 		target = MAX(target, __atomic_load_n(&m3off_floor, __ATOMIC_ACQUIRE));    /* (an m3off test's) */
@@ -2245,6 +2285,9 @@ hakios_exynos_cpufreq_gov_start(void)
 	}
 	(void)PE_parse_boot_argn("cpufreq_gov_big_max", &big_max, sizeof(big_max));
 	(void)PE_parse_boot_argn("cpufreq_gov_big_min", &big_min, sizeof(big_min));
+	(void)PE_parse_boot_argn("gov_off_big_min", &off_big_min, sizeof(off_big_min));
+	(void)PE_parse_boot_argn("gov_off_ms", &off_window_ms, sizeof(off_window_ms));
+	(void)PE_parse_boot_argn("gov_off_after_s", &off_after_s, sizeof(off_after_s));
 	(void)PE_parse_boot_argn("gov_boost_big", &touch_big, sizeof(touch_big));
 	(void)PE_parse_boot_argn("gov_boost_lit", &touch_lit, sizeof(touch_lit));
 	(void)PE_parse_boot_argn("gov_frame_big", &frame_big, sizeof(frame_big));
