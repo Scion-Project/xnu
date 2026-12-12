@@ -35,10 +35,12 @@ extern unsigned long long sweet_fb_frames_shown;       /* iokit/Kernel/arm/Sweet
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.starlte_smp.h>
 #include <sys/hakios.starlte_touch.h>
+#include <sys/hakios.starlte_display_power.h>
 #include <sys/hakios.sweet_hid.h>
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
 #include "starlte_acpm_priv.h"
+#include "hakios.screen_off.h"   /* scion-kernel drivers/power/exynos, profiles/ios-27.copy */
 
 /*
  * Scion's touch findings (HakiOS hakios.s6sy761.c, xnu-8796), behind boot-args here (default: as before):
@@ -46,8 +48,14 @@ extern unsigned long long sweet_fb_frames_shown;       /* iokit/Kernel/arm/Sweet
  *                    at the kernel's default it lost the processors to the window server under load and a finger's
  *                    moves came in bursts (scrolling sticky, long presses by mistake; seen on the S9, 1 November).
  *   startouch_ms=N   the polling period, 2..20 ms (Scion: 4; here 5 by default).
+ *   startouch_off_ms=N  with the screen off (iOS's request, starlte_display_power.c), no finger down, the INT pin high
+ *                    and no event for a second: the period this long instead (up to 200 ms; hakios.screen_off.h). The
+ *                    first poll after the screen comes on, or after an event, is back at startouch_ms. 0 or none: as on
+ *                    (docs/ios27/SLEEP.md stage 1: 200 polls a second over I2C with the screen off).
  */
 static unsigned st_poll_ms = 5;
+static unsigned st_off_ms;
+static uint64_t st_last_event;          /* the thread's: mach time of the last finger event */
 
 #define ST_CMU_PERIC0_PA        0x10400000u     /* gates +0x2018/0x206c/0x20dc/0x20e0, QCH +0x3038 */
 #define ST_SYSREG_PERIC0_PA     0x10411000u     /* +0x1c USI03 mode: 4 = I2C */
@@ -351,6 +359,7 @@ st_event(void)
 		return false;
 	}
 	st_events++;
+	st_last_event = mach_absolute_time();
 	if ((e[0] & 0x3u) != 0) {
 		return true;            /* status event */
 	}
@@ -381,6 +390,23 @@ st_event(void)
 		st_gov_event(!was);
 	}
 	return true;
+}
+
+/* the next poll's wait: startouch_ms, or startouch_off_ms= while the screen is off and nothing is going on */
+static unsigned
+st_period(bool int_low)
+{
+	uint64_t ns;
+	bool held = int_low;
+
+	if (st_off_ms == 0) {
+		return st_poll_ms;
+	}
+	for (unsigned f = 0; f < ST_FINGERS && !held; f++) {
+		held = st_down[f];
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - st_last_event, &ns);
+	return soff_touch_ms(st_poll_ms, st_off_ms, starlte_display_is_off(), held, ns / NSEC_PER_MSEC);
 }
 
 static void
@@ -434,9 +460,12 @@ st_thread(__unused void *arg, __unused wait_result_t wr)
 	bool clear = st_cmd(S6_CLEAR_EVENT_STACK);
 	printf("STARLTE TOUCH: sense on %d, clear %d; polling every %u ms\n", sense, clear, st_poll_ms);
 
-	unsigned stuck = 0;
-	for (unsigned tick = 0;; tick++) {
-		if (st_int_low()) {
+	unsigned stuck = 0, said_ms = st_poll_ms;
+	uint64_t said_at = mach_absolute_time(), every;
+	nanoseconds_to_absolutetime(30ull * NSEC_PER_SEC, &every);
+	for (;;) {
+		bool low = st_int_low();
+		if (low) {
 			unsigned n = 0;
 			while (n < 32 && st_event()) {
 				n++;
@@ -451,10 +480,16 @@ st_thread(__unused void *arg, __unused wait_result_t wr)
 		} else {
 			stuck = 0;
 		}
-		if (tick % (30000 / st_poll_ms) == (30000 / st_poll_ms) - 1) {
+		if (mach_absolute_time() - said_at >= every) {
+			said_at = mach_absolute_time();
 			printf("STARLTE TOUCH: %u events, %u retries, %u lost\n", st_events, st_retries, st_lost);
 		}
-		st_msleep(st_poll_ms);
+		unsigned ms = st_period(low);
+		if (ms != said_ms) {
+			printf("STARLTE TOUCH: polling every %u ms (the screen %s)\n", ms, starlte_display_is_off() ? "off" : "on");
+			said_ms = ms;
+		}
+		st_msleep(ms);
 	}
 }
 
@@ -824,6 +859,7 @@ starlte_touch_probe(void)
 	if (PE_parse_boot_argn("startouch_ms", &ms, sizeof(ms)) && ms >= 2 && ms <= 20) {
 		st_poll_ms = ms;
 	}
+	(void)PE_parse_boot_argn("startouch_off_ms", &st_off_ms, sizeof(st_off_ms));
 	kern_return_t kr;
 	if (pri >= 2 && pri <= 95) {
 		kr = kernel_thread_start_priority((thread_continue_t)st_thread, NULL, (integer_t)pri, &thread);
