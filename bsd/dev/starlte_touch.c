@@ -685,7 +685,7 @@ st_script_thread(void *arg, __unused wait_result_t wr)
 }
 
 /*
- * The USB console's "touch X Y [X2 Y2 [MS]]" and "button lock|home|up|down [MS]" (drivers/usb/hakios.dwc3.c): a tap, a
+ * The USB console's "touch X Y [X2 Y2 [MS]]" and "button lock|home|menu|up|down [MS]" (drivers/usb/hakios.dwc3.c): a tap, a
  * swipe or a key press from the host, so that a flow can be driven and looked at ("shot") with nobody at the phone.
  * X and Y are thousandths of the screen (0 0 top left, 1000 1000 bottom right) and go to panel pixels as the picture
  * does: the 828 x 1792 canvas is drawn 1368 wide from x = 36, full height. A tap holds for 70 ms; a swipe takes MS
@@ -694,9 +694,16 @@ st_script_thread(void *arg, __unused wait_result_t wr)
  * accents, an icon's menu)
  * like a real one; a button is down for MS (default 80, up to 3000: a long press). One at a time; each runs on a
  * thread of its own and says "STARLTE TOUCH: console ..." when it starts and when it is done.
+ *
+ * "home" is what Home is on the identity the phone reports (iPhone12,1, MobileGestalt HomeButtonType 2: no Home
+ * button): the swipe up from the bottom edge, as "touch 500 997 500 300 200". Until 12 Dec 2026 it pressed the
+ * consumer Menu key (a Home button's usage, sweet_hid_key 3). On this identity SpringBoard takes a Menu press as
+ * Home only after its double-press window has passed (two presses 120 ms apart open the app switcher), so an app
+ * began to close 600-670 ms after the press, against 36-41 ms for the swipe (phone 1, frame-trace ring, 3 closes
+ * of Settings each). "menu" is that key press still (Setup's "Hello", the double press).
  */
 static struct {
-	int key;                        /* >= 0: a button (sweet_hid_key's order: power, volume up, volume down, home) */
+	int key;                        /* >= 0: a button (sweet_hid_key's order: power, volume up, volume down, Menu) */
 	int x0, y0, x1, y1;
 	unsigned ms;
 } st_con_job;
@@ -808,12 +815,13 @@ hakios_input_console_touch(const char *arg)
 void
 hakios_input_console_button(const char *arg)
 {
-	static const char *const names[] = { "lock", "up", "down", "home" };
+	/* the first four are sweet_hid_key()'s order; "home" (last) is the edge swipe */
+	static const char *const names[] = { "lock", "up", "down", "menu", "home" };
 	int key = -1;
 	while (*arg == ' ') {
 		arg++;
 	}
-	for (int i = 0; i < 4; i++) {
+	for (int i = 0; i < 5; i++) {
 		size_t len = strlen(names[i]);
 		if (strncmp(arg, names[i], len) == 0 && (arg[len] == 0 || arg[len] == ' ')) {
 			key = i;
@@ -821,7 +829,22 @@ hakios_input_console_button(const char *arg)
 		}
 	}
 	if (key < 0) {
-		printf("usb: button lock|home|up|down [MS]: a press (80 ms; MS up to 3000 for a long one)\n");
+		printf("usb: button lock|home|menu|up|down [MS]: a press (80 ms; MS up to 3000 for a long one); home is the swipe up from the bottom edge\n");
+		return;
+	}
+	if (key == 4) {
+		if (!__sync_bool_compare_and_swap(&st_con_busy, 0, 1)) {
+			printf("usb: button: an input is going on\n");
+			return;
+		}
+		st_con_job.key = -1;
+		st_con_job.x0 = st_con_job.x1 = 36 + 500 * 1368 / 1000;
+		st_con_job.y0 = 997 * 2959 / 1000;
+		st_con_job.y1 = 300 * 2959 / 1000;
+		st_con_job.ms = 200;
+		printf("STARLTE TOUCH: console button home: swipe %d,%d -> %d,%d (panel pixels) in %u ms\n", st_con_job.x0,
+		    st_con_job.y0, st_con_job.x1, st_con_job.y1, st_con_job.ms);
+		(void)st_con_start();
 		return;
 	}
 	int ms = 80;

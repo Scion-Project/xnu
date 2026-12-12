@@ -1125,7 +1125,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 	collection->release();
 }
 
-/* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
+/* key: 0 power (side button), 1 volume up, 2 volume down, 3 Menu (a Home button's usage; the console's "button menu") */
 extern "C" void
 sweet_hid_key(int key, int down)
 {
