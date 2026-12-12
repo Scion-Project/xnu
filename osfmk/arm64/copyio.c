@@ -38,6 +38,7 @@
 #include <arm/pmap.h>
 #include <arm64/speculation.h>
 #include <arm64/sweet_a64e.h>
+#include <arm64/sweet_ucache.h>
 
 #undef copyin
 #undef copyout
@@ -550,6 +551,21 @@ sweet_copy_cas128(user_addr_t user_addr, const uint64_t expected[2], const uint6
 	user_addr_t guarded_user_addr = copy_ensure_address_space_spec(map, user_addr);
 	return WRAP_COPYIO(USER_ACCESS_WRITE, map,
 	           _sweet_cas128(guarded_user_addr, expected[0], expected[1], desired[0], desired[1], old));
+}
+
+extern int _sweet_ucache_op(user_addr_t addr, uint64_t op, uint64_t step);
+
+/* sweet: EL0 cache maintenance the M3s trap (sweet_ucache.h): the 64 bytes at user_addr (aligned); 0 or an errno */
+int
+sweet_copy_ucache(user_addr_t user_addr, int op, uint64_t step)
+{
+	vm_map_t map = current_thread()->map;
+	int result = copy_validate_user_addr(map, user_addr, SWEET_UCACHE_GRANULE);
+	if (__improbable(result)) {
+		return result;
+	}
+	user_addr_t guarded_user_addr = copy_ensure_address_space_spec(map, user_addr);
+	return WRAP_COPYIO(USER_ACCESS_READ, map, _sweet_ucache_op(guarded_user_addr, (uint64_t)op, step));
 }
 #endif
 
