@@ -494,33 +494,35 @@ ufs_find_partition(const char *want)
 
 /*
  * hakios_ufs_read_partition() (sys/hakios.input.h): a GPT partition of LUN 0 read by name, for Scion's shared drivers.
- * On this tree two names are given, and only ever READ (this function has no write path; the UFS write path checks every
+ * On this tree these names are given, and only ever READ (this function has no write path; the UFS write path checks every
  * write against the root partition's bounds, su.first_block/su.nblocks, which this does not touch):
  *   RADIO  the modem's image (bsd/dev/hakios.shannon.c, boot-arg cp=N)
  *   EFS    the modem's non-volatile data, /efs/nv_data.bin, read by the same driver with cp_nv=2 only (the owner's
  *          decision, 13 Nov 2026: read at boot, kept in RAM, never written, never mounted)
  *   BOOT, RECOVERY  the boot images, read by the warm restart (bsd/dev/starlte_warm.c, sweetwarm=, off by default) to
  *          start the loader and the next kernel again without a reset; read only, like the others
+ *   VENDOR the phone's Android vendor partition, read by the video codec block's driver (bsd/dev/starlte_mfc.c, boot-arg
+ *          mfc=3 only) for one file, Samsung's /firmware/mfc_fw.bin; read at boot, never written, never mounted
  * Every other name is refused. With dst NULL or len 0 it only gives the partition's size.
  */
 int hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes);
 int
 hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes)
 {
-	static const char *const names[] = { "RADIO", "EFS", "BOOT", "RECOVERY" };
-	static uint64_t firsts[4], counts[4];
+	static const char *const names[] = { "RADIO", "EFS", "BOOT", "RECOVERY", "VENDOR" };
+	static uint64_t firsts[5], counts[5];
 	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
 	uint64_t radio_first, radio_blocks;
 	const char *want;
 	unsigned which;
 	int error = 0;
 
-	for (which = 0; which < 4; which++) {
+	for (which = 0; which < 5; which++) {
 		if (name != NULL && strcmp(name, names[which]) == 0) {
 			break;
 		}
 	}
-	if (which == 4) {
+	if (which == 5) {
 		return EPERM;
 	}
 	want = names[which];
