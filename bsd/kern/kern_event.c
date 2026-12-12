@@ -134,6 +134,17 @@ extern bool net_check_compatible_alf(void);
 TUNABLE(uint32_t, kevent_debug_flags, "kevent_debug", 0);
 #endif
 
+/* Scion (Darwin 27 interface): iOS 27's inner-owner workloop change (scion_wl_inner.h), wlinner= boot-arg, default 0 */
+#include "scion_wl_inner.h"
+static TUNABLE(uint32_t, scion_wlinner, "wlinner", 0);
+static uint32_t scion_wl_inner_seen;
+_Static_assert(SCION_WL_EVFILT_WORKLOOP == EVFILT_WORKLOOP && SCION_WL_EV_DELETE == EV_DELETE &&
+    SCION_WL_NOTE_SYNC_WAIT == NOTE_WL_SYNC_WAIT && SCION_WL_NOTE_SYNC_WAKE == NOTE_WL_SYNC_WAKE &&
+    SCION_WL_NOTE_COMMANDS_MASK == NOTE_WL_COMMANDS_MASK && SCION_WL_NOTE_DISCOVER_OWNER == NOTE_WL_DISCOVER_OWNER &&
+    SCION_WL_NOTE_IGNORE_ESTALE == NOTE_WL_IGNORE_ESTALE &&
+    (SCION_WL_NOTE_IOS27_INNER_OWNER & (NOTE_WL_COMMANDS_MASK | NOTE_WL_UPDATES_MASK)) == 0,
+    "scion_wl_inner.h constants");
+
 SYSCTL_NODE(_kern, OID_AUTO, kern_event, CTLFLAG_RD | CTLFLAG_LOCKED, 0, NULL);
 SYSCTL_INT(_kern_kern_event, OID_AUTO, thread_bound_kqwl_support_enabled,
     CTLFLAG_RD | CTLFLAG_LOCKED, (int *)NULL, 1,
@@ -3998,6 +4009,31 @@ kevent_register_wait_return(struct _kevent_register *cont_args)
  *	caller holds a reference on the kqueue
  */
 
+/*
+ * Scion: log one iOS 27 inner-owner change and what stock xnu-12377 does with it (the first SCION_WL_INNER_LOG_MAX
+ * per boot). Looks the knote up the way kevent_register() does, reads it under the kqueue lock, prints unlocked.
+ */
+static void
+scion_wl_inner_log(struct kqueue *kq, struct kevent_qos_s *kev, struct proc *p, bool consumed)
+{
+	uint32_t n = os_atomic_inc_orig(&scion_wl_inner_seen, relaxed);
+	if (n >= SCION_WL_INNER_LOG_MAX) {
+		return;
+	}
+	struct knote *kn = kq_find_knote_and_kq_lock(kq, kev, false, p);
+	uint32_t sfflags = 0;
+	bool has_thread = false;
+	if (kn) {
+		sfflags = kn->kn_sfflags;
+		has_thread = (kn->kn_thread != THREAD_NULL);
+		kqunlock(kq);
+	}
+	enum scion_wl_inner_effect e = scion_wl_inner_stock_effect(kn != NULL, sfflags, has_thread);
+	printf("SCION WLINNER %u: %s[%d] workloop 0x%llx owner 0x%llx fflags 0x%x: stock 12377 %s%s\n", n + 1,
+	    proc_best_name(p), proc_getpid(p), ((struct kqworkloop *)kq)->kqwl_dynamicid, kev->ident, kev->fflags,
+	    scion_wl_inner_effect_name(e), consumed ? "; consumed (wlinner=1)" : "");
+}
+
 int
 kevent_register(struct kqueue *kq, struct kevent_qos_s *kev,
     struct knote **kn_out)
@@ -4029,6 +4065,21 @@ kevent_register(struct kqueue *kq, struct kevent_qos_s *kev,
 	}
 	if (kev->flags & EV_DISABLE) {
 		kev->flags &= ~EV_ENABLE;
+	}
+
+	/*
+	 * Scion (Darwin 27 interface): iOS 27's inner-owner change (NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_OWNER | 0x200,
+	 * ident = the thread holding an inner queue) is, to this kernel, a SYNC_WAKE of that thread's own knote: it wakes
+	 * the thread out of its dispatch_sync before the queue is handed over (scion_wl_inner.h). wlinner=1 consumes it.
+	 */
+	if (__improbable(scion_wlinner != 0) && (kq->kq_state & KQ_WORKLOOP) &&
+	    scion_wl_is_inner_owner_event(kev->filter, kev->flags, kev->fflags)) {
+		if (scion_wlinner & SCION_WLINNER_LOG) {
+			scion_wl_inner_log(kq, kev, p, (scion_wlinner & SCION_WLINNER_CONSUME) != 0);
+		}
+		if (scion_wlinner & SCION_WLINNER_CONSUME) {
+			return 0;       /* no knote, no error: nothing goes back to user space */
+		}
 	}
 
 	if (kq->kq_state & KQ_WORKLOOP) {
