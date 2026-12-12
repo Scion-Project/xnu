@@ -126,6 +126,7 @@ SECURITY_READ_ONLY_LATE(uint64_t) cluster_pio_ro_ctl_mask_glb = 0;
 #include <kern/kpc.h>
 #include <arm64/hakios_extra_ram.h>
 #endif /* CONFIG_CPU_COUNTERS */
+#include <arm64/sweet_cntfrq.h>
 
 #define MPIDR_CPU_ID(mpidr_el1_val)             (((mpidr_el1_val) & MPIDR_AFF0_MASK) >> MPIDR_AFF0_SHIFT)
 #define MPIDR_CLUSTER_ID(mpidr_el1_val)         (((mpidr_el1_val) & MPIDR_AFF1_MASK) >> MPIDR_AFF1_SHIFT)
@@ -530,6 +531,15 @@ user_timebase_type(void)
 #elif __ARM_ARCH_8_6__
 	return USER_TIMEBASE_NOSPEC;
 #else
+#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+	/* sweetcntfrq (sweet_cntfrq.h): report NONE so _enable_timebase_event_stream()
+	 * leaves CNTKCTL_EL1.PL0PCTEN/PL0VCTEN cleared and EL0 timer reads trap, where
+	 * we emulate them (and return the real CNTFRQ the firmware left at 0). Off by
+	 * default; this branch is unchanged unless boot-args carry sweetcntfrq=1. */
+	if (sweet_cntfrq_force_trap()) {
+		return USER_TIMEBASE_NONE;
+	}
+#endif
 	return USER_TIMEBASE_SPEC;
 #endif
 }
