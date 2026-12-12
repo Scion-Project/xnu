@@ -84,7 +84,7 @@
 #define ERROR_CODE              0xF074
 #define H2R_SYS_INIT            1
 #define R2H_MASK                0x1FFFF
-#define R2H_SYS_INIT            8
+#define R2H_SYS_INIT            1               /* SYS_INIT_RET; 8 is WAKEUP_RET, which stage 1 first had here */
 #define R2H_FW_STATUS           12
 
 static volatile uint8_t *regs, *pmu, *cmu_top, *cmu_busc, *cmu_mfc, *mmu0, *mmu1;
