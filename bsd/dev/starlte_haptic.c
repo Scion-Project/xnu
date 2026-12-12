@@ -51,6 +51,7 @@
 #include <sys/hakios.exynos_hsi2c.h>
 #include <sys/hakios.exynos9810_soc.h>
 #include <sys/hakios.starlte_haptic.h>
+#include <sys/hakios.xnu.h>
 #include "hakios.dev_strict.h"
 #include "hakios.max77705_haptic.h"
 
