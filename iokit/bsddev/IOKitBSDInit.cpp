@@ -70,6 +70,7 @@ extern "C" {
 #include <sys/hakios.herolte_ufs.h>
 #include <sys/hakios.starlte_sd.h>
 #include <sys/hakios.starlte_gpu.h>
+#include <sys/hakios.starlte_haptic.h>
 #include <sys/hakios.starlte_smp.h>
 #include <sys/hakios.starlte_touch.h>
 #include <sys/hakios.starlte_wifi.h>
@@ -842,6 +843,9 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		 * the others behind the BCM4775's hub, /dev/hakios-sensors); off: nothing mapped, nothing powered. */
 		extern void hakios_ssp_init(void);
 		hakios_ssp_init();
+		/* Boot-arg haptics=1: the vibration motor for iOS's haptics, /dev/hakios-haptic (bsd/dev/starlte_haptic.c: only
+		 * the MAX77705's haptic bits, an allow-list; haptics=2 a dry run that counts what iOS plays); off: nothing. */
+		starlte_haptic_init();
 		/* Boot-arg cp=N: Scion's driver of the S9's own modem, the Shannon CP (bsd/dev/hakios.shannon.c): 1 a look,
 		 * 2 its image loaded from RADIO and checked by the secure world, 3 started, 4 the link; off: nothing. */
 		extern void hakios_shannon_init(void);

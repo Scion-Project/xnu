@@ -26,6 +26,7 @@
 #include <libkern/libkern.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.a5xelte_emmc.h>
+#include <sys/hakios.starlte_haptic.h>
 #include <sys/hakios.starlte_reboot.h>
 #include <sys/hakios.starlte_sd.h>
 #include <sys/hakios.starlte_warm.h>
@@ -572,6 +573,8 @@ starlte_reboot_recovery(void)
 	}
 	/* the front camera's sensor, lens and supplies off again, if a stream had them on (nothing without cam_s9=) */
 	hakios_exynos_camera_quiesce();
+	/* the vibration motor still, if haptics=1 drove it (nothing without haptics=) */
+	starlte_haptic_quiesce();
 	/* the modem back in reset, if cp=3 or 4 started it (nothing without cp=) */
 	extern void hakios_shannon_quiesce(void);
 	hakios_shannon_quiesce();
