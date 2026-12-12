@@ -159,6 +159,9 @@
  *   gov_boost_ms=<ms>        how long the touch boost holds after the last finger event (300; 0: no touch boost)
  *   gov_frame_big=<kHz>      the M3s' floor while frames come (1261000; 0: no frame boost)
  *   gov_frame_ms=<ms>        a frame this recent keeps the frame boost on (100; 20 to 1000)
+ *   gov_frame_lit=<kHz>      the A55s' floor while frames are moving or a touch boost holds (hakios.anim_floor.h; 0, the
+ *                            default: none; kern.hakios.gov_frame_lit while running). NOT run on a phone
+ *   gov_frame_lit_ms=<ms>    how long after the last moving frame that floor holds (100; 20 to 1000)
  *   gov_target=<percent>     the busiest core's share wanted at the new rate (60; 30 to 95)
  *   gov_down=<windows>       windows in a row that want less before the rate comes down (5; 1 to 50)
  *   gov_wake=1               a finger coming down asks for the GPU's frame floor at once, before the first frame needs it (off)
@@ -198,6 +201,7 @@
 #include "hakios.screen_off.h"          /* scion-kernel drivers/power/exynos, profiles/ios-27.copy */
 #include "hakios.idle_big.h"            /* the same */
 #include <sys/hakios.starlte_display_power.h>
+#include "hakios.anim_floor.h"
 #include <sys/hakios.thermal_gov.h>
 #include <sys/hakios.exynos_tmu_driver.h>
 #include <sys/hakios.xnu.h>
@@ -315,6 +319,13 @@ static uint32_t window_ms = 40, log_seconds = 1, target_load = TARGET_LOAD, down
  * read by this file's thread: plain 64- and 32-bit atomics, no lock. boost_event is what the thread waits on.
  */
 static uint32_t boost_ms = 300, frame_ms = 100;
+/*
+ * The A55s' floor while the screen animates (gov_frame_lit=, hakios.anim_floor.h; 0: none). moving_last is the presenter's
+ * stamp of the last frame that came under MOVING_MS after the one before it (0: none yet); plain atomics like the rest.
+ */
+static uint32_t anim_lit_khz, anim_hold_ms = ANIM_HOLD_MS_DEFAULT;
+static uint64_t moving_last;
+static uint32_t anim_wakes;                     /* this second's: animations that woke the thread for the floor */
 static uint64_t boost_span, frame_span;         /* the same in mach_absolute_time units */
 static uint32_t frames_late, frames_on_time;    /* scion_pace()'s, since the last window */
 static uint64_t late_span;
@@ -445,6 +456,22 @@ hakios_exynos_cpufreq_screen(bool on)
 	}
 }
 
+/* how long ago `stamp` was, in ms, for hakios.anim_floor.h (ANIM_NEVER: no stamp; 0: a stamp newer than `now`) */
+static uint64_t
+anim_since_ms(uint64_t stamp, uint64_t now)
+{
+	uint64_t ns;
+
+	if (stamp == 0) {
+		return ANIM_NEVER;
+	}
+	if (now <= stamp) {
+		return 0;
+	}
+	absolutetime_to_nanoseconds(now - stamp, &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
 /* a frame given to the display (MiniIOMobileFramebuffer.cpp present()): the same, for the frame boost */
 void
 hakios_exynos_cpufreq_frame(void)
@@ -466,6 +493,16 @@ hakios_exynos_cpufreq_frame(void)
 	__atomic_fetch_add(&frame_count, 1, __ATOMIC_RELAXED);
 	if (!boost_on(before, frame_span, now)) {
 		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
+	}
+	if (now - before <= moving_span) {
+		/* (gov_frame_lit=) a moving frame: stamped, and the thread woken once per animation for the A55s' floor */
+		uint32_t lit = __atomic_load_n(&anim_lit_khz, __ATOMIC_RELAXED);
+		uint64_t last = __atomic_exchange_n(&moving_last, now, __ATOMIC_RELEASE);
+
+		if (lit != 0 && anim_wake(lit, 0, MOVING_MS, anim_since_ms(last, now), __atomic_load_n(&anim_hold_ms, __ATOMIC_RELAXED))) {
+			__atomic_fetch_add(&anim_wakes, 1, __ATOMIC_RELAXED);
+			(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
+		}
 	}
 }
 
@@ -496,6 +533,35 @@ frame_big_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_frame_big, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     frame_big_sysctl, "I", "the M3s' floor while frames come, kHz (gov_frame_big=; 0: none)");
+
+/*
+ * kern.hakios.gov_frame_lit: the A55s' floor while frames are moving (gov_frame_lit=), changed while the system runs (kHz;
+ * 0: none), for one rate against none in one run. The value is kept inside cpucl0's limits (hakios.anim_floor.h) and the
+ * governor clamps it under every ceiling as it does the other boosts.
+ */
+static int
+frame_lit_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int khz = (int)__atomic_load_n(&anim_lit_khz, __ATOMIC_RELAXED), error;
+
+	error = sysctl_io_number(req, khz, sizeof(khz), &khz, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (khz < 0 || khz > 3000000) {
+		return EINVAL;
+	}
+	if (khz != 0 && frame_span == 0) {
+		frame_ms = 100;
+		nanoseconds_to_absolutetime((uint64_t)frame_ms * NSEC_PER_MSEC, &frame_span);
+	}
+	__atomic_store_n(&anim_lit_khz, anim_lit_arg((uint32_t)khz), __ATOMIC_RELEASE);
+	say("cpufreq_gov: the A55s' floor while frames move now %u kHz, held %u ms (kern.hakios.gov_frame_lit)\n",
+	    anim_lit_arg((uint32_t)khz), anim_hold_arg(anim_hold_ms));
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_frame_lit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    frame_lit_sysctl, "I", "the A55s' floor while frames are moving or a touch boost holds, kHz (gov_frame_lit=; 0: none)");
 
 /* kern.hakios.gov_policy: gov_policy=, changed while the system runs (the USB console's "sysctl kern.hakios.gov_policy=N") */
 static int
@@ -1202,8 +1268,17 @@ window_span(uint64_t now)
 static uint32_t
 boost_floor(struct cluster *c, uint64_t now)
 {
-	uint32_t khz = 0;
+	uint32_t khz = 0, anim = 0;
 
+	if (c == &clusters[0]) {
+		/* (gov_frame_lit=) the A55s' floor while frames move or a touch boost holds; 0 without the argument */
+		bool touch_on = gov_policy != 1 ? touch_held(now) :
+		    boost_on(__atomic_load_n(&touch_last, __ATOMIC_ACQUIRE), boost_span, now);
+
+		anim = anim_lit_floor(__atomic_load_n(&anim_lit_khz, __ATOMIC_ACQUIRE),
+		    anim_since_ms(__atomic_load_n(&moving_last, __ATOMIC_ACQUIRE), now),
+		    __atomic_load_n(&anim_hold_ms, __ATOMIC_RELAXED), touch_on);
+	}
 	if (gov_policy != 1) {
 		if (c->burst && boost_on(__atomic_load_n(&finger_edge, __ATOMIC_ACQUIRE), burst_span, now)) {
 			return ceiling_now(c);
@@ -1214,6 +1289,7 @@ boost_floor(struct cluster *c, uint64_t now)
 		if (frames_moving(now)) {
 			khz = MAX(khz, c->frame_khz);
 		}
+		khz = MAX(khz, anim);
 		return khz == 0 ? 0 : MIN(c->levels[level_at_least(c, khz)], ceiling_now(c));
 	}
 
@@ -1223,6 +1299,7 @@ boost_floor(struct cluster *c, uint64_t now)
 	if (boost_on(__atomic_load_n(&frame_last, __ATOMIC_ACQUIRE), frame_span, now)) {
 		khz = MAX(khz, c->frame_khz);
 	}
+	khz = MAX(khz, anim);
 	if (khz == 0) {
 		return 0;
 	}
@@ -2200,6 +2277,12 @@ summary(uint64_t seconds)
 	    b->cur / 1000, b->asked ? " asked" : "", b->load, b->windows ? b->load_sum / b->windows : 0, b->online,
 	    ceiling_now(b) / 1000, mb, tb, tl, l->changes + b->changes, touches, frames, raises,
 	    touched && framed ? "touch and frames on" : touched ? "touch on" : framed ? "frames on" : "off");
+	if (__atomic_load_n(&anim_lit_khz, __ATOMIC_RELAXED) != 0) {
+		/* (gov_frame_lit=) a line of its own, so the line above stays as the scripts know it */
+		say("cpufreq_gov: anim %llu s: lit floor %u kHz asked, %u now, %u animations woke it\n", seconds,
+		    __atomic_load_n(&anim_lit_khz, __ATOMIC_RELAXED), l->boost_floor,
+		    __atomic_exchange_n(&anim_wakes, 0, __ATOMIC_RELAXED));
+	}
 	l->load_sum = l->windows = b->load_sum = b->windows = 0;
 	stat_line(seconds, now, touches != 0 || frames != 0 || raises != 0);
 	ocpg_line(seconds);
@@ -2388,6 +2471,12 @@ hakios_exynos_cpufreq_gov_start(void)
 	(void)PE_parse_boot_argn("gov_boost_big", &touch_big, sizeof(touch_big));
 	(void)PE_parse_boot_argn("gov_boost_lit", &touch_lit, sizeof(touch_lit));
 	(void)PE_parse_boot_argn("gov_frame_big", &frame_big, sizeof(frame_big));
+	if (PE_parse_boot_argn("gov_frame_lit", &value, sizeof(value))) {
+		anim_lit_khz = anim_lit_arg(value);
+	}
+	if (PE_parse_boot_argn("gov_frame_lit_ms", &value, sizeof(value))) {
+		anim_hold_ms = anim_hold_arg(value);
+	}
 	if (PE_parse_boot_argn("gov_boost_ms", &value, sizeof(value)) && value <= 5000) {
 		boost_ms = value;
 	}
@@ -2427,7 +2516,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	if (touch_big == 0 && touch_lit == 0) {
 		boost_ms = 0;
 	}
-	if (frame_big == 0) {
+	if (frame_big == 0 && anim_lit_khz == 0) {
 		frame_ms = 0;
 	}
 	nanoseconds_to_absolutetime((uint64_t)boost_ms * NSEC_PER_MSEC, &boost_span);
@@ -2495,6 +2584,8 @@ gov_setup(void)
 	    "came in the last %u ms; %u%% busy or more: the touch-boost rate at once; all within the ceilings above\n",
 	    boost_ms ? touch_big : 0, boost_ms ? touch_lit : 0, boost_ms, frame_ms ? frame_big : 0, frame_ms, SATURATED);
 	say("cpufreq_gov: policy %u (kern.hakios.gov_policy; 3 scion, 2 scion without parking)\n", gov_policy);
+	say("cpufreq_gov: the A55s' floor while frames move: %u kHz, held %u ms (gov_frame_lit=, kern.hakios.gov_frame_lit; 0: "
+	    "none)\n", anim_lit_khz, anim_hold_arg(anim_hold_ms));
 	ocpg_start();
 	m3off_start();
 	return true;
