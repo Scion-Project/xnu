@@ -908,6 +908,58 @@ LEXT(_sweet_cas128)
 	mov		x0, #0
 	POP_FRAME
 	ARM64_STACK_EPILOG EXT(_sweet_cas128)
+
+/*
+ * int _sweet_ucache_op(user_addr_t va, uint64_t op, uint64_t step): EL0 cache maintenance the M3s trap
+ * (sweet_ucache.h), done here over the 64 bytes at va (aligned) in steps of a cache line; a fault becomes
+ * EFAULT (copyio recovery). op 0, IC IVAU: clean the data to the point of unification first, then invalidate
+ * the instructions; 1 DC CVAU; 2 DC CVAC; 3 DC CIVAC. The ERET back to EL0 is context synchronizing.
+ */
+	.text
+	.align 2
+	.globl EXT(_sweet_ucache_op)
+LEXT(_sweet_ucache_op)
+	COPYIO_STACK_PROLOG
+	PUSH_FRAME
+	add		x9, x0, #64
+	COPYIO_RECOVER_RANGE 5f
+	cmp		x1, #2
+	b.eq		3f
+	cmp		x1, #3
+	b.eq		4f
+	mov		x8, x0
+1:
+	dc		cvau, x8
+	add		x8, x8, x2
+	cmp		x8, x9
+	b.lo		1b
+	dsb		ish
+	cbnz		x1, 5f
+	mov		x8, x0
+2:
+	ic		ivau, x8
+	add		x8, x8, x2
+	cmp		x8, x9
+	b.lo		2b
+	dsb		ish
+	b		5f
+3:
+	dc		cvac, x0
+	add		x0, x0, x2
+	cmp		x0, x9
+	b.lo		3b
+	dsb		ish
+	b		5f
+4:
+	dc		civac, x0
+	add		x0, x0, x2
+	cmp		x0, x9
+	b.lo		4b
+	dsb		ish
+5:
+	mov		x0, #0
+	POP_FRAME
+	ARM64_STACK_EPILOG EXT(_sweet_ucache_op)
 #endif
 
 

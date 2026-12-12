@@ -26,6 +26,7 @@
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
 #include <arm64/sweet_a64e.h>
+#include <sys/sysctl.h>
 #include <arm64/sweet_prof.h>
 
 /* Project Starbite: the console's banner (ASCII only). */
@@ -488,4 +489,12 @@ starlte_smp_probe(void)
 		printf("\n");
 	}
 }
+/* sweetucache (osfmk/arm64/sweet_ucache.h): EL0 cache maintenance the kernel did for the M3s, by kind, and its faults */
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_ic_ivau, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_ops[0],
+    "IC IVAU done as DC CVAU + IC IVAU (sweetucache)");
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_dc_cvau, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_ops[1], "");
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_dc_cvac, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_ops[2], "");
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_dc_civac, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_ops[3], "");
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_faults, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_faults, "");
+
 #endif /* ARM64_BOARD_CONFIG_STARLTE */

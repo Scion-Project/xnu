@@ -41,6 +41,7 @@
 #include <kern/clock.h>
 #include <os/atomic_private.h>
 #include <arm64/sweet_a64e.h>
+#include <arm64/sweet_ucache.h>
 #include <arm64/sweet_prof.h>
 
 /* sweet_a64e_fp.s: one FP add/sub of `size` (1 = H, 2 = S, 3 = D) under fpcr. */
@@ -1264,5 +1265,54 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
 		return true;
 	}
 	return false;
+}
+
+/*
+ * sweetucache (sweet_ucache.h): clear SCTLR_EL1.UCI on this core when it should trap EL0's cache maintenance. Called
+ * from cpu_init() (boot and every core start) and arm_init_idle_cpu() (a core back from power-down starts with the
+ * default SCTLR). 1 = the M3s (MIDR implementer 0x53), 2 = every core.
+ */
+uint64_t sweet_ucache_ops[4], sweet_ucache_faults;
+static uint32_t sweet_ucache_mode = 0xffffffff;
+
+void
+sweet_ucache_cpu_init(void)
+{
+	if (sweet_ucache_mode == 0xffffffff) {
+		uint32_t v = 0;
+		PE_parse_boot_argn("sweetucache", &v, sizeof(v));
+		sweet_ucache_mode = v;
+	}
+	if (sweet_ucache_mode == 0 ||
+	    (sweet_ucache_mode == 1 && (__builtin_arm_rsr64("MIDR_EL1") >> 24) != 0x53)) {
+		return;
+	}
+	uint64_t sctlr = __builtin_arm_rsr64("SCTLR_EL1");
+	if (sctlr & SCTLR_UCI_ENABLED) {
+		__builtin_arm_wsr64("SCTLR_EL1", sctlr & ~SCTLR_UCI_ENABLED);
+		__builtin_arm_isb(ISB_SY);
+	}
+}
+
+/* An MSR/MRS trap from EL0: 1 = a cache maintenance instruction, done, the PC moved on; -1 = it faulted at
+ * *fault_addr; 0 = not one of ours (the caller raises EXC_BAD_INSTRUCTION as before). */
+int
+sweet_ucache_emulate(arm_saved_state_t *ss, uint64_t esr, uint64_t *fault_addr)
+{
+	unsigned rt = 0;
+	int op = sweet_ucache_decode(esr, &rt);
+	if (op == SWEET_UCACHE_NONE || !is_saved_state64(ss)) {
+		return 0;
+	}
+	uint64_t va = reg_get(ss, rt, false);
+	uint64_t start = va & ~(uint64_t)(SWEET_UCACHE_GRANULE - 1);
+	if (sweet_copy_ucache((user_addr_t)start, op, sweet_ucache_step(__builtin_arm_rsr64("CTR_EL0"))) != 0) {
+		sweet_ucache_faults++;
+		*fault_addr = va;
+		return -1;
+	}
+	sweet_ucache_ops[op]++;
+	set_saved_state_pc(ss, get_saved_state_pc(ss) + 4);
+	return 1;
 }
 #endif /* SWEET || A5XELTE */

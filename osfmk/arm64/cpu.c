@@ -73,6 +73,7 @@
 
 #include <libkern/section_keywords.h>
 #include <arm64/sweet_c2.h>
+#include <arm64/sweet_a64e.h>
 
 extern boolean_t        idle_enable;
 extern uint64_t         wake_abstime;
@@ -761,6 +762,9 @@ cpu_init(void)
 	cdp->cpu_running = TRUE;
 	cdp->cpu_sleep_token_last = cdp->cpu_sleep_token;
 	cdp->cpu_sleep_token = 0x0UL;
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+	sweet_ucache_cpu_init();        /* sweetucache: this core traps EL0's cache maintenance (sweet_ucache.h) */
+#endif
 
 #if CONFIG_CPU_COUNTERS
 	/*
