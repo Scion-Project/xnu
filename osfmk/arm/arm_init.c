@@ -181,15 +181,17 @@ TUNABLE(uint32_t, arm_diag, "diag", 0);
  * longest loader line and every default together, so no default is ever left out for room. PE_boot_args()
  * returns it, so PE_parse_boot_argn and kern.bootargs (user space: launchd) read the loader's arguments and the
  * defaults as one line, as before. boot_args' own CommandLine keeps the loader's line as it came.
- * "sweetreboot" is one of them on purpose: without it neither the USB console's "return" nor a panic can get
- * the phone back to recovery.
+ * "sweetpanic=1" is one of them on purpose: without it a panic leaves the phone on its last frame until someone holds
+ * the keys (the USB console's "return" works either way since 9 November). It took the place of sweetreboot=86400,
+ * which armed the same way out but also reset every boot into TWRP after a day: a test line that wants that names
+ * sweetreboot= itself (tools/ios27/cmdline/starlte-*.txt do), and sweetwdog= is the way out of a hang.
  * Naming "sweetdef" on the loader's line (sweetdef=0) leaves the line exactly as the loader gave it.
  */
 static const char starlte_default_bootargs[] =
     "debug=0xc serial=3 cpus=8 rd=ufsroot0 ufsroot=USERDATA ufsrw=1 rootrw=1 "
     "cs_enforcement_disable=1 ignition_level=1 launchd_unsecure_cache=1 wdt=-1 "
     "a5fb_keep_on=1 sweetfb_scale=1 sweetfb_lw=828 sweetfb_lh=1792 a5fb_noconsole=1 a5fb_hz=60 sweetfb_gpu=1 "
-    "vm_compression_limit=196608 cs_integrity_skip=1 sweetmemscale=4 sweetacl=1 sweetreboot=86400 usb_gadget=5 "
+    "vm_compression_limit=196608 cs_integrity_skip=1 sweetmemscale=4 sweetacl=1 sweetpanic=1 usb_gadget=5 "
     "sweetinject=/usr/lib/s.dylib,backboardd,Preferences;/usr/lib/m.dylib,PosterBoard,SpringBoard;/usr/lib/b.dylib,backboardd "
     "sbprof=0 sbmtl=1 extra_ram=1 extra_ram_mask=127 cpufreq_gov=1 cpufreq_gov_big_min=1794000 "
     "sweetm3unpin=2 sweetspeed=100351 "
