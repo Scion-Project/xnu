@@ -163,8 +163,8 @@ void dtrace_proc_exit(proc_t p);
 #include <security/mac_framework.h>
 #include <security/mac_mach_internal.h>
 #include <sys/syscall.h>
-#include <sys/hakios.herolte_ufs.h>        /* Scion: herolte_log_flush_now() */
 #endif /* CONFIG_MACF */
+#include <sys/hakios.herolte_ufs.h>        /* Scion: herolte_log_flush_now() */
 
 #ifdef CONFIG_EXCLAVES
 void
