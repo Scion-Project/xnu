@@ -64,4 +64,10 @@ sweet_ucache_step(uint64_t ctr)
 	return s > SWEET_UCACHE_GRANULE ? SWEET_UCACHE_GRANULE : s;
 }
 
+/*
+ * machine_routines_asm.s: one EL0 cache maintenance instruction (op: SWEET_UCACHE_*) over the granule at addr, a user
+ * address copyio has checked, in steps of step bytes; 0 or an errno.  addr is a user_addr_t (64 bits on arm64).
+ */
+int _sweet_ucache_op(uint64_t addr, uint64_t op, uint64_t step);
+
 #endif /* _ARM64_SWEET_UCACHE_H_ */

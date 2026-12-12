@@ -553,8 +553,6 @@ sweet_copy_cas128(user_addr_t user_addr, const uint64_t expected[2], const uint6
 	           _sweet_cas128(guarded_user_addr, expected[0], expected[1], desired[0], desired[1], old));
 }
 
-extern int _sweet_ucache_op(user_addr_t addr, uint64_t op, uint64_t step);
-
 /* sweet: EL0 cache maintenance the M3s trap (sweet_ucache.h): the 64 bytes at user_addr (aligned); 0 or an errno */
 int
 sweet_copy_ucache(user_addr_t user_addr, int op, uint64_t step)
