@@ -1,0 +1,162 @@
+/*
+ * SWEET BACKLIGHT: an "AppleARMBacklight" service for the Galaxy S9 on iOS 27, so that CoreBrightness finds a backlight
+ * for the built-in display. Boot-argument backlight=1; without it the service does not start and nothing changes.
+ * scion-kernel docs/ios27/SLEEP.md (stage 1, row 1e).
+ *
+ * Why. On iOS 27 the lock button and auto-lock no longer blank the panel through backboardd directly. SpringBoard's
+ * backlight code first asks CoreBrightness for a display-mode transition and only when that completes asks
+ * CoreAnimation for the display state, which is what reaches our framebuffer as RequestPowerChange (selector 12). On
+ * this phone CoreBrightness has no container for the display ("No container for handle Display(id: 1)" in SpringBoard's
+ * log from the first second), the transition never completes (watchdogs at 14 s and 18 s say so) and selector 12 is
+ * never called after boot: the screen never goes off. CoreBrightness builds that container around a backlight service
+ * it looks up in the registry (a service with the property "backlight-control", of the class named here). The iOS 27
+ * tree published none.
+ *
+ * What it does. It exists, says so, and writes down what is asked of it: every key set on it and every key asked for
+ * that it does not have (the first 48 of each), and every attempt to open it. It takes no brightness: the panel's
+ * brightness keeps coming with each swap (SweetFramebuffer.cpp, sweetspeed&512), so nothing here can fight it. What the
+ * log shows on the phone decides what, if anything, it has to answer next.
+ *
+ * It is honest about the hardware: the S9's AMOLED panel has no backlight, and the service reports no device it does
+ * not have; it is the name CoreBrightness looks for, and the brightness range the panel's driver takes.
+ */
+#include <pexpert/arm64/board_config.h>
+
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
+#include <pexpert/pexpert.h>
+
+#define SWEET_BL_SAID   48      /* lines of each kind */
+
+class AppleARMBacklight : public IOService
+{
+	OSDeclareDefaultStructors(AppleARMBacklight);
+
+public:
+	virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+	virtual OSObject *copyProperty(const char *aKey) const APPLE_KEXT_OVERRIDE;
+	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+
+private:
+	mutable uint32_t fSets, fAsks;
+	uint32_t fOpens;
+};
+
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
+static uint32_t
+sweet_bl_mode(void)
+{
+	uint32_t mode = 0;
+
+	(void)PE_parse_boot_argn("backlight", &mode, sizeof(mode));
+	return mode;
+}
+
+IOService *
+AppleARMBacklight::probe(IOService *provider, SInt32 *score)
+{
+	if (sweet_bl_mode() == 0) {
+		return NULL;            /* (the default: no such service, as before) */
+	}
+	return IOService::probe(provider, score);
+}
+
+bool
+AppleARMBacklight::start(IOService *provider)
+{
+	OSDictionary *params, *range;
+	OSNumber *n;
+
+	if (!IOService::start(provider)) {
+		return false;
+	}
+	setProperty("backlight-control", kOSBooleanTrue);
+	/* the range the panel's driver takes, in the usual display-parameter form: 0 to 65536, the value unknown here (it
+	 * comes with the swaps) and so given as the top */
+	params = OSDictionary::withCapacity(1);
+	range = OSDictionary::withCapacity(3);
+	if (params != NULL && range != NULL) {
+		static const struct { const char *key; uint32_t v; } vals[] = { { "min", 0 }, { "max", 65536 }, { "value", 65536 } };
+
+		for (unsigned i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+			n = OSNumber::withNumber(vals[i].v, 32);
+			if (n != NULL) {
+				range->setObject(vals[i].key, n);
+				n->release();
+			}
+		}
+		params->setObject("brightness", range);
+		setProperty("IODisplayParameters", params);
+	}
+	OSSafeReleaseNULL(range);
+	OSSafeReleaseNULL(params);
+	registerService();
+	IOLog("SWEET BACKLIGHT: backlight=%u: AppleARMBacklight published (backlight-control, brightness 0 to 65536); "
+	    "it takes nothing, it writes down what is asked of it\n", sweet_bl_mode());
+	return true;
+}
+
+IOReturn
+AppleARMBacklight::setProperties(OSObject *properties)
+{
+	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+	OSCollectionIterator *iter;
+	OSObject *o;
+
+	if (dict == NULL || (iter = OSCollectionIterator::withCollection(dict)) == NULL) {
+		return kIOReturnBadArgument;
+	}
+	while ((o = iter->getNextObject()) != NULL) {
+		const OSSymbol *key = OSDynamicCast(OSSymbol, o);
+		OSNumber *num = key != NULL ? OSDynamicCast(OSNumber, dict->getObject(key)) : NULL;
+
+		if (key != NULL && fSets < SWEET_BL_SAID) {
+			fSets++;
+			if (num != NULL) {
+				IOLog("SWEET BACKLIGHT: set %s = %llu (not taken)\n", key->getCStringNoCopy(), num->unsigned64BitValue());
+			} else {
+				IOLog("SWEET BACKLIGHT: set %s (not a number; not taken)\n", key->getCStringNoCopy());
+			}
+		}
+	}
+	iter->release();
+	return kIOReturnSuccess;
+}
+
+OSObject *
+AppleARMBacklight::copyProperty(const char *aKey) const
+{
+	OSObject *o = IOService::copyProperty(aKey);
+
+	if (o == NULL && aKey != NULL && fAsks < SWEET_BL_SAID) {
+		fAsks++;
+		IOLog("SWEET BACKLIGHT: asked for %s: not there\n", aKey);
+	}
+	return o;
+}
+
+IOReturn
+AppleARMBacklight::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+    IOUserClient **handler)
+{
+	IOReturn ret = IOService::newUserClient(owningTask, securityID, type, properties, handler);
+
+	if (fOpens < SWEET_BL_SAID) {
+		fOpens++;
+		IOLog("SWEET BACKLIGHT: open with type %u: %#x (no user client here)\n", (unsigned)type, ret);
+	}
+	return ret;
+}
+#endif /* ARM64_BOARD_CONFIG_STARLTE */
