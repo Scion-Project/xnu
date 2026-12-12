@@ -50,6 +50,7 @@
 #include <sys/hakios.exynos9810_soc.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.starlte_torch.h>
+#include <sys/hakios.xnu.h>
 #include "hakios.dev_strict.h"
 #include "hakios.s2mpb02_flash.h"
 
