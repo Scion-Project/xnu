@@ -1,8 +1,10 @@
 /*
  * STARLTE (Galaxy S9) iOS 27 line: the Exynos 9810's video codec block (MFC v10), stage 1 of its port from the 16.5
  * line (scion-kernel drivers/media/mfc/hakios.exynos_mfc.c): the block looked at, switched on, its firmware started and
- * its version read. Nothing is decoded yet and iOS is told of no decoder: video stays in VideoToolbox's software
- * decoders whatever this driver finds. docs/ios27/VIDEO.md of scion-kernel has the plan and the phone test.
+ * its version read. Up to mfc=3 nothing is decoded and iOS is told of no decoder: video stays in VideoToolbox's
+ * software decoders whatever this driver finds. Decoding is stage 2, bsd/dev/starlte_mfc_dec.c (mfc=4 and 5), which
+ * this file hands the block to once the firmware runs. docs/ios27/VIDEO.md of scion-kernel has the plan and the phone
+ * tests.
  *
  * Boot-arg mfc=N, absent or 0: OFF, nothing mapped, nothing read, nothing written.
  *   1  a look, READ ONLY: the power domain's and the clocks' registers as the boot chain left them, whether the memory
@@ -11,8 +13,10 @@
  *      Q-channels; the SysMMUs read (and set to pass addresses through if they do not); the block's version read.
  *   3  2, and the firmware: mfc_fw.bin read from the phone's own VENDOR partition (read only, never mounted), checked,
  *      copied to the window, the block's processor started on it, SYS_INIT, and the firmware's date read.
- * A step that fails stops there and the block is not touched again this boot. An mfc=2 or 3 boot leaves the domain on
- * until the next boot (nothing here turns it off yet): a test setting.
+ *   4  3, and the self-test: a small H.264 stream decoded and compared with what ffmpeg makes of it (starlte_mfc_dec.c).
+ *   5  4, and /dev/hakios-mfc for the decoder library in videocodecd, when the self-test passed.
+ * A step that fails stops there and the block is not touched again this boot. An mfc=2 or more boot leaves the domain
+ * on until the next boot (nothing here turns it off yet): a test setting.
  *
  * The firmware is Samsung's and travels with nothing of ours: it is read at boot from /firmware/mfc_fw.bin of VENDOR
  * (the phone's Android's /vendor/firmware/mfc_fw.bin) through the read-only ext4 reader the modem's driver uses for EFS
@@ -26,7 +30,7 @@
  * page of it is the VM's and that it reads back before it puts anything there.
  *
  * Not carried from the 16.5 line: mfc_int_khz and mfc_mif_khz (they ask ACPM for other bus rates, and with a rate goes a
- * voltage: not this driver's to change), the decoder itself, /dev/hakios-mfc and the interrupt (stages 2 and 3).
+ * voltage: not this driver's to change), and the interrupt (answers are polled).
  * Log lines start with "STARLTE MFC:".
  *
  * SPDX-License-Identifier: MIT-0
@@ -90,6 +94,7 @@
 static volatile uint8_t *regs, *pmu, *cmu_top, *cmu_busc, *cmu_mfc, *mmu0, *mmu1;
 static uint8_t *mem;                    /* the window, write-combined: what the block writes is what is read */
 static uint32_t steps;
+static struct starlte_mfc_block block;  /* for stage 2, filled when the firmware runs */
 
 static int mfc_say(const char *format, ...) __printflike(1, 2);
 
@@ -459,6 +464,12 @@ firmware_start(void)
 	v = mfc_fw_version(fw_reg);
 	mfc_say("3: the firmware runs: its date %02u-%02u-%02u (kind %c)%s, register %#x; the block's version %#x\n", v.year, v.month,
 	    v.day, v.kind, v.plausible ? "" : ", WHICH IS NO DATE", fw_reg, rd(regs, MFC_VERSION));
+	block.regs = regs;
+	block.window = mem;
+	block.window_at = EXYNOS9810_MEM_MFC_PA;
+	block.window_bytes = EXYNOS9810_MEM_SIZE(MFC);
+	block.sessions = layout.sessions;
+	block.sessions_bytes = layout.sessions_bytes;
 	return v.plausible;
 }
 
@@ -472,8 +483,12 @@ mfc_thread(void *arg __unused, wait_result_t w __unused)
 	if (ok && steps >= 3) {
 		ok = firmware_start();
 	}
-	mfc_say("mfc=%u done%s; nothing is decoded by this stage: video stays in software\n", steps,
-	    ok ? "" : ": A STEP FAILED, THE BLOCK IS LEFT ALONE");
+	if (ok && steps >= 4) {
+		starlte_mfc_decoder(&block, steps);     /* says what it found, and makes the device or does not */
+	} else {
+		mfc_say("mfc=%u done%s; nothing is decoded: video stays in software\n", steps,
+		    ok ? "" : ": A STEP FAILED, THE BLOCK IS LEFT ALONE");
+	}
 	thread_terminate(current_thread());
 }
 
@@ -485,9 +500,9 @@ starlte_mfc_init(void)
 	if (!PE_parse_boot_argn("mfc", &steps, sizeof(steps)) || steps == 0) {
 		return;
 	}
-	if (steps > 3) {
-		mfc_say("mfc=%u: this stage knows 1 to 3; taken as 3\n", steps);
-		steps = 3;
+	if (steps > 5) {
+		mfc_say("mfc=%u: 1 to 5 are known; taken as 5\n", steps);
+		steps = 5;
 	}
 	pmu = (volatile uint8_t *)ml_io_map(EXYNOS_PMU_PA, PMU_SIZE);
 	cmu_top = (volatile uint8_t *)ml_io_map(EXYNOS_CMU_TOP_PA, CMU_SIZE);
