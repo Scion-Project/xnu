@@ -193,12 +193,7 @@
  * a fresh temperature under 75 C, at most two M3s on, PMU-checked). Back when the interface is still for a second, when the
  * two cannot carry the load, at 75 C (a stop for the rest of the boot), or on any failure (the same).
  */
-extern uint32_t sweet_m3off_mode;
-extern int sweet_m3off_take(unsigned int cpu);
-extern int sweet_m3off_give(unsigned int cpu);
-extern uint32_t sweet_m3off_count(void);
-extern bool sweet_m3off_is_off(unsigned int cpu);
-extern size_t sweet_m3off_format(char *buf, size_t len);
+#include <arm64/sweet_m3off.h>
 static bool m3off_returning;            /* cores are coming back: the M3s at 1794000 at most until they have */
 static uint32_t m3off_returning_gen, m3off_seen_gen;    /* the governor's acknowledgement of it (a window decided since) */
 #include <sys/param.h>

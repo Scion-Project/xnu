@@ -264,6 +264,8 @@ XNU_ONLY_EXPORTS = \
 	hakios.herolte_ufs.h \
 	hakios.sensors.h \
 	hakios.starlte_gpu.h \
+	hakios.starlte_guard.h \
+	hakios.starlte_overlay.h \
 	hakios.starlte_reboot.h \
 	hakios.starlte_rtc.h \
 	hakios.starlte_sd.h \

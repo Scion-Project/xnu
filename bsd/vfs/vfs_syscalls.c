@@ -152,6 +152,7 @@
 #if CONFIG_MACF
 #include <security/mac.h>
 #include <security/mac_framework.h>
+#include "../sweet_hfs/sweet_hfs_pclass.h"     /* Scion: sweet_hfs_pclass_mntflag() */
 #endif
 
 #if CONFIG_FSE
@@ -1234,7 +1235,6 @@ mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
 		 * sweetspeed&0x200000) and nothing in user space was told: an update mount keeps it.
 		 */
 		if (mp->mnt_flag & MNT_CPROTECT) {
-			extern int sweet_hfs_pclass_mntflag(void);
 			if (sweet_hfs_pclass_mntflag()) {
 				flags |= MNT_CPROTECT;
 			}

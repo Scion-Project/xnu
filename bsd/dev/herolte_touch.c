@@ -466,7 +466,6 @@ apm_pmic_read(uint8_t reg, uint8_t *value)
  * must not overlap with the touch power-on at boot.
  */
 static bool apm_ready;
-bool herolte_apm_pmic_read(uint8_t reg, uint8_t *value);
 bool
 herolte_apm_pmic_read(uint8_t reg, uint8_t *value)
 {

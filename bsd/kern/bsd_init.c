@@ -208,6 +208,7 @@
 #include <pexpert/pexpert.h>
 #include <machine/pal_routines.h>
 #include <console/video_console.h>
+#include <sys/hakios.starlte_overlay.h>     /* Scion: starlte_overlay_install() */
 
 #if CONFIG_XNUPOST
 #include <tests/xnupost.h>
@@ -1260,10 +1261,7 @@ bsdinit_task(void)
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	/* Starbite iOS overlay from the OS store, before launchd reads anything
 	 * (bsd/dev/starlte_overlay.c). */
-	{
-		extern void starlte_overlay_install(void);
-		starlte_overlay_install();
-	}
+	starlte_overlay_install();
 #endif
 
 	load_init_program(p);

@@ -25,6 +25,7 @@
 #include <sys/mount_internal.h>
 #include <kern/kalloc.h>
 #include <libkern/crc.h>
+#include <sys/hakios.starlte_overlay.h>
 #include <pexpert/pexpert.h>
 
 void starlte_overlay_install(void);

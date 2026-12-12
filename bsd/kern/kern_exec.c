@@ -194,6 +194,8 @@
 
 #include <mach/exclaves.h>
 
+#include <sys/hakios.starlte_guard.h>       /* Scion: scion_guard_exec() */
+
 #if HAS_MTE
 #include <arm64/mte_xnu.h>
 #endif /* HAS_MTE */
@@ -971,7 +973,6 @@ set_proc_name(struct image_params *imgp, proc_t p)
 
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	/* the Scion loader's boot-loop guard: acknowledged a while after SpringBoard starts (bsd/dev/starlte_guard.c) */
-	extern void scion_guard_exec(const char *comm, int pid);
 	scion_guard_exec(p->p_comm, proc_getpid(p));
 #endif
 

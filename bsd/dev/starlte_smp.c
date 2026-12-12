@@ -189,7 +189,6 @@ st_top(void)
 		return;
 	}
 	uint64_t last_time = 0;
-	extern void sweet_prof_init(void);
 	sweet_prof_init();
 	for (;;) {
 		st_top_n = 0;

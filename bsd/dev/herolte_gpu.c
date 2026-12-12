@@ -23,6 +23,7 @@
 #include <sys/hakios.xnu.h>
 
 #include <sys/hakios.herolte_gpu.h>
+#include <sys/hakios.herolte_touch.h>
 /* GPU present, for iokit/Kernel/arm/SweetFramebuffer.cpp. */
 int herolte_gpu_present_slot(uint32_t id, uint64_t first_pa);
 int herolte_gpu_present_map(uint32_t id, const uint64_t *pages, unsigned n);
@@ -133,8 +134,6 @@ hg_probe(vm_offset_t pmu, const char *when)
  * Stage 2 (herogpu>=2): S2MPS16 registers, read through the APM like the
  * touch supplies, to find vdd_g3d (BUCK6). Nothing is written.
  */
-extern bool herolte_apm_pmic_read(uint8_t reg, uint8_t *value);
-
 static void
 hg_pmic_dump(void)
 {

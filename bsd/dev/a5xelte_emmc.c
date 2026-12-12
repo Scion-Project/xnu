@@ -25,6 +25,7 @@
 #include <libkern/libkern.h>
 #include <libkern/crc.h>
 #include <machine/atomic.h>
+#include <sys/hakios.starlte_usbcon.h>
 #include <sys/hakios.xnu.h>
 
 #define A5_LOG_SIZE   (4u << 20)
@@ -621,7 +622,6 @@ a5xelte_log_append(const char *c, int size)
 		emmc_log_ring[(at + (uint64_t)i) % A5_LOG_SIZE] = c[i];
 	}
 	/* iOS 27 on STARLTE: the USB gadget console's tap (bsd/dev/starlte_usbcon.c) */
-	extern void starlte_usb_tap_text(const char *c, int size);
 	starlte_usb_tap_text(c, size);
 }
 

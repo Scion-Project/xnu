@@ -15,8 +15,7 @@
 #include <machine/atomic.h>
 #include <kern/kalloc.h>
 
-extern size_t sweet_c2_format(char *buf, size_t len);
-extern uint32_t sweet_c2_enable;
+#include <arm64/sweet_c2.h>
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_NODE(_kern_hakios, OID_AUTO, c2, CTLFLAG_RW | CTLFLAG_LOCKED, 0,

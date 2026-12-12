@@ -163,6 +163,7 @@ void dtrace_proc_exit(proc_t p);
 #include <security/mac_framework.h>
 #include <security/mac_mach_internal.h>
 #include <sys/syscall.h>
+#include <sys/hakios.herolte_ufs.h>        /* Scion: herolte_log_flush_now() */
 #endif /* CONFIG_MACF */
 
 #ifdef CONFIG_EXCLAVES
@@ -2015,7 +2016,6 @@ proc_handle_critical_exit(proc_t p, int rv)
 		    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
 	}
 #if defined(ARM64_BOARD_CONFIG_HEROLTE)
-	extern void herolte_log_flush_now(void);
 	herolte_log_flush_now();
 #endif
 #endif

@@ -39,6 +39,7 @@
 #include <machine/atomic.h>
 #include <libkern/crc.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.starlte_guard.h>
 #include <sys/hakios.xnu.h>
 #endif
 

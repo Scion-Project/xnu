@@ -382,7 +382,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, starlte_reboot_timer);
  */
 #include <kern/timer_call.h>
 #include <sys/sysctl.h>
-extern volatile uint32_t sweet_wdog_mark;
+#include <arm64/sweet_a64e.h>          /* sweet_wdog_mark */
 static uint32_t starlte_wdog_secs, starlte_wdog_test, starlte_wdog_armed;
 static volatile uint64_t starlte_wdog_kbeat, starlte_wdog_ubeat;
 static uint64_t starlte_wdog_limit, starlte_wdog_step, starlte_wdog_kage_ms, starlte_wdog_uage_ms;
