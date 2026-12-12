@@ -16,6 +16,7 @@ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitc
 iokit/Kernel/arm/SweetMedia.cpp                                  optional iokitcpp scion_generic_arm64
 iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp scion_generic_arm64
 iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp scion_generic_arm64
+iokit/Kernel/arm/SweetBacklight.cpp                              optional iokitcpp scion_generic_arm64
 iokit/Kernel/hakios.physmap.cpp                                  optional iokitcpp scion_generic_arm64
 iokit/Kernel/arm/StarbiteMali.cpp                                optional iokitcpp scion_generic_arm64
 iokit/Kernel/arm/A5XELTEGPU.cpp                                 optional iokitcpp scion_generic_arm64
