@@ -152,8 +152,8 @@
 #if CONFIG_MACF
 #include <security/mac.h>
 #include <security/mac_framework.h>
-#include "../sweet_hfs/sweet_hfs_pclass.h"     /* Scion: sweet_hfs_pclass_mntflag() */
 #endif
+#include "../sweet_hfs/sweet_hfs_pclass.h"     /* Scion: sweet_hfs_pclass_mntflag() */
 
 #if CONFIG_FSE
 #define GET_PATH(x) \
