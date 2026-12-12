@@ -25,9 +25,13 @@
  *
  * Boot arguments: torch=1 (off without it: nothing mapped, nothing on the bus, no node), torch_ma=N (20-60), torch_max_s=N.
  *
- * GPG2's data register holds the camera's sensor reset (gpg2-5) too: the camera driver and this one each change their own
- * bit of it by a read and a write. This driver writes it only when the torch's bit must change (on, off, timeout, hot),
- * never on a steady tick.
+ * GPG2's data register holds the camera's sensor resets (gpg2-3, -5, -6) and Bluetooth's wake (gpg2-0) too, and a bank
+ * has no set or clear register: each driver changes its own bit by a read and a write of the whole register. So the pins
+ * are changed through hakios.exynos_gpio.h (scion-kernel drivers/soc/exynos), which holds the bank's lock across the two,
+ * and only when the torch's bit must change (on, off, timeout, hot), never on a steady tick. And because a writer that
+ * does not take that lock could still put back a value it read before the torch went dark, the driver does not trust its
+ * own off-write (<sys/hakios.torch_watch.h>): it reads the pins back after it, looks at them again at every wake of its
+ * thread, and never sleeps longer than the torch's own limit, so that no light outlasts that limit whoever lit it.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -50,8 +54,10 @@
 #include <sys/hakios.exynos9810_soc.h>
 #include <sys/hakios.log.h>
 #include <sys/hakios.starlte_torch.h>
+#include <sys/hakios.torch_watch.h>
 #include <sys/hakios.xnu.h>
 #include "hakios.dev_strict.h"
+#include "hakios.exynos_gpio.h"
 #include "hakios.s2mpb02_flash.h"
 
 #define GPG2                    0x0C0           /* in PERIC0's GPIO: torch1 is pin 4 */
@@ -71,7 +77,7 @@ static struct hakios_hsi2c bus = {
 	.ipclk_mhz = 400, .bus_hz = 100000,
 };
 
-static vm_offset_t peric0, peric1;
+static bool pins_ready;                         /* both pins set low once, through the SoC's pin helper */
 static uint32_t code;
 static volatile uint32_t asked_level, asked_seq;
 static volatile uint32_t lit_level;
@@ -110,33 +116,67 @@ bus_write(void *ctx, uint8_t addr, uint8_t reg, uint8_t value)
 
 /* ---- the pins ------------------------------------------------------------------------------------------------- */
 
-/* a pin an output at a level: the data first, then the function (no glitch); the data written only if it changes */
-static void
-pin(vm_offset_t bank, uint32_t number, bool high)
-{
-	volatile uint32_t *con = (volatile uint32_t *)(bank + 0), *dat = (volatile uint32_t *)(bank + 4);
-	uint32_t d = *dat, want = high ? d | (1u << number) : d & ~(1u << number);
+/* the two pins by the watch's numbers: each bank by its physical address, for hakios.exynos_gpio.h */
+static const struct { uint64_t bank; unsigned pin; const char *name; } pins[TORCH_WATCH_PINS] = {
+	[TORCH_WATCH_TORCH] = { EXYNOS_GPIO_PERIC0_PA + GPG2, TORCH_PIN, "torch1 (gpg2-4)" },
+	[TORCH_WATCH_FLASH] = { EXYNOS_GPIO_PERIC1_PA + GPG3, FLASH_PIN, "flash1 (gpg3-5)" },
+};
 
-	if (want != d) {
-		*dat = want;
-	}
-	if (((*con >> (4 * number)) & 0xfu) != 1u) {
-		*con = (*con & ~(0xfu << (4 * number))) | (1u << (4 * number));
-	}
+/* a pin an output and low: the data first, then the function (no glitch), both under the bank's lock */
+static void
+pin_low(__unused void *ctx, unsigned which)
+{
+	(void)hakios_exynos_gpio_out(pins[which].bank, pins[which].pin, false);
 }
 
-static void
+static int
+pin_read(__unused void *ctx, unsigned which)
+{
+	return hakios_exynos_gpio_get(pins[which].bank, pins[which].pin);
+}
+
+static const struct torch_watch_pins watch = { .ctx = NULL, .low = pin_low, .read = pin_read };
+
+/* both pins low, read back, written again if not; said if a pin still reads high at the end. false then */
+static bool
 dark(void)
 {
-	pin(peric0 + GPG2, TORCH_PIN, false);
-	pin(peric1 + GPG3, FLASH_PIN, false);
+	if (torch_watch_dark(&watch)) {
+		return true;
+	}
+	printf("STARLTE TORCH: THE LED'S PINS DO NOT READ LOW after %u writes (torch1 %d, flash1 %d)\n", TORCH_WATCH_TRIES,
+	    pin_read(NULL, TORCH_WATCH_TORCH), pin_read(NULL, TORCH_WATCH_FLASH));
+	return false;
 }
 
 static void
 lit(void)
 {
-	pin(peric1 + GPG3, FLASH_PIN, false);           /* never the flash */
-	pin(peric0 + GPG2, TORCH_PIN, true);
+	pin_low(NULL, TORCH_WATCH_FLASH);               /* never the flash */
+	(void)hakios_exynos_gpio_out(pins[TORCH_WATCH_TORCH].bank, pins[TORCH_WATCH_TORCH].pin, true);
+}
+
+/* a look at the pins with nothing to change; true if they were as they should be */
+static bool
+look(bool on)
+{
+	static uint32_t said;
+	unsigned found = 0;
+	int r = torch_watch_look(&watch, on, &found);
+
+	if (r == TORCH_WATCH_OK) {
+		return true;
+	}
+	if (said++ >= 8 && (said & 63u) != 0) {         /* a pin that will not go low is looked at every second: not said each time */
+		return false;
+	}
+	for (unsigned i = 0; i < TORCH_WATCH_PINS; i++) {
+		if (found & (1u << i)) {
+			printf("STARLTE TORCH: %s FOUND HIGH while the torch is %s (not this driver's write): %s\n", pins[i].name,
+			    on ? "lit" : "dark", r == TORCH_WATCH_FIXED ? "put low again" : "AND IT WILL NOT GO LOW");
+		}
+	}
+	return false;
 }
 
 /* ---- the thread: sleeps while dark, looks every second while lit ---------------------------------------------- */
@@ -145,7 +185,7 @@ static void
 torch_thread(__unused void *arg, __unused wait_result_t result)
 {
 	bool on = false;
-	uint32_t lit_seq = 0;
+	uint32_t lit_seq = 0, looks = 0;
 
 	for (;;) {
 		uint32_t seq = asked_seq, level = asked_level;
@@ -161,7 +201,8 @@ torch_thread(__unused void *arg, __unused wait_result_t result)
 			    MIN(s2mpb02_torch_secs(st.max_s), S2MPB02_TORCH_SECS_NO_TEMP),
 			    batt > S2MPB02_TORCH_NO_TEMP_DC ? "" : " (no battery temperature: sweetchg= off)");
 		} else if (!want && on) {
-			dark();
+			(void)dark();
+			looks = 0;
 			if (why == S2MPB02_WHY_TIMEOUT) {
 				printf("STARLTE TORCH: dark: on for its limit; dark until asked anew\n");
 			} else if (why == S2MPB02_WHY_HOT) {
@@ -173,9 +214,14 @@ torch_thread(__unused void *arg, __unused wait_result_t result)
 			printf("STARLTE TORCH: not lit: the battery at %d.%d C\n", batt / 10, batt % 10);
 			lit_seq = seq;
 		}
+		if (want == on) {
+			/* nothing to change at this wake: are the pins still what this driver last wrote? */
+			looks = look(on) ? looks + 1 : 0;
+		}
 		on = want;
 		lit_level = on ? level : 0;
-		assert_wait_timeout((event_t)&wake_event, THREAD_UNINT, on ? 1 : 3600, NSEC_PER_SEC);
+		assert_wait_timeout((event_t)&wake_event, THREAD_UNINT, torch_watch_sleep_s(on, looks,
+		    MIN(s2mpb02_torch_secs(st.max_s), S2MPB02_TORCH_SECS_NO_TEMP)), NSEC_PER_SEC);
 		if (asked_seq != seq) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
@@ -293,13 +339,16 @@ starlte_torch_init(void)
 	(void)PE_parse_boot_argn("torch_max_s", &v, sizeof(v));
 	st.max_s = s2mpb02_torch_secs(v);
 
-	peric0 = ml_io_map(EXYNOS_GPIO_PERIC0_PA, 0x1000);
-	peric1 = ml_io_map(EXYNOS_GPIO_PERIC1_PA, 0x1000);
-	if (peric0 == 0 || peric1 == 0) {
+	if (!hakios_exynos_gpio_out(pins[TORCH_WATCH_TORCH].bank, pins[TORCH_WATCH_TORCH].pin, false) ||
+	    !hakios_exynos_gpio_out(pins[TORCH_WATCH_FLASH].bank, pins[TORCH_WATCH_FLASH].pin, false)) {
 		printf("STARLTE TORCH: the LED's pins could not be mapped: no torch\n");
 		return;
 	}
-	dark();
+	pins_ready = true;
+	if (!dark()) {
+		printf("STARLTE TORCH: no torch\n");
+		return;
+	}
 	if (!chip_setup()) {
 		return;
 	}
@@ -313,14 +362,15 @@ starlte_torch_init(void)
 		return;
 	}
 	thread_deallocate(thread);
-	printf("STARLTE TORCH: /dev/hakios-torch: the flashlight for iOS, %u mA, at most %u s at a time, dark at 45 C\n",
-	    code * S2MPB02_TORCH_MA_STEP, st.max_s);
+	printf("STARLTE TORCH: /dev/hakios-torch: the flashlight for iOS, %u mA, at most %u s at a time, dark at 45 C; "
+	    "its pins read back after every off and looked at every %u s while dark\n",
+	    code * S2MPB02_TORCH_MA_STEP, st.max_s, MIN(s2mpb02_torch_secs(st.max_s), S2MPB02_TORCH_SECS_NO_TEMP));
 }
 
 void
 starlte_torch_quiesce(void)
 {
-	if (peric0 != 0 && peric1 != 0) {
-		dark();
+	if (pins_ready) {
+		(void)dark();
 	}
 }
