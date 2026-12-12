@@ -113,6 +113,7 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/hakios.exynos_soc.h>
+#include <sys/hakios.s6e3ha8.h>
 #include "hakios.s6e3ha8_gamma.h"
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
@@ -646,7 +647,7 @@ hakios_s6e3ha8_blank(int (*say_as)(const char *, ...))
 
 /*
  * panel_sleep=1 (off by default; with panel=1): the screen's off and on from iOS (backboardd's power request to the
- * display service, MiniIOMobileFramebuffer.cpp, through hakios_display_power() in GenericARMPE.cpp) reach the panel:
+ * display service: SweetFramebuffer.cpp, through starlte_display_power_set() in starlte_display_power.c) reach the panel:
  *   off  9F A5 A5, 28 (display off), 9F 5A 5A; a frame; 9F A5 A5, 10 (sleep-in), 9F 5A 5A; Samsung's wait after sleep-in
  *        (star_a3_s0_display_off_cmdtbl, then the sleep-in of star_a3_s0_exit_cmdtbl). The supplies stay on, and with
  *        them what the panel was set to: its DSC and PPS, TE, the gamma.
@@ -660,8 +661,6 @@ hakios_s6e3ha8_blank(int (*say_as)(const char *, ...))
  */
 static uint32_t panel_sleep;
 static bool panel_asleep;
-
-int hakios_s6e3ha8_power(bool on);
 
 int
 hakios_s6e3ha8_power(bool on)

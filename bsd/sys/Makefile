@@ -265,7 +265,9 @@ XNU_ONLY_EXPORTS = \
 	hakios.herolte_gpu.h \
 	hakios.herolte_touch.h \
 	hakios.herolte_ufs.h \
+	hakios.s6e3ha8.h \
 	hakios.sensors.h \
+	hakios.starlte_display_power.h \
 	hakios.starlte_gpu.h \
 	hakios.starlte_guard.h \
 	hakios.starlte_haptic.h \

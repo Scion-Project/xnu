@@ -38,6 +38,7 @@
 #include "hakios.sweetfb_frameinfo.h"   /* scion-kernel drivers/display/sweetfb, profiles/ios-27.copy */
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 #include "hakios.sweetfb_present.h"   /* sweetfb_nowait's state machine (scion-kernel drivers/display/sweetfb, fork_copy) */
+#include <sys/hakios.starlte_display_power.h>     /* bsd/dev/starlte_display_power.c: the screen as iOS asked */
 #endif
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -2738,6 +2739,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			}
 			IOLockUnlock(fFB->fLock);
 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+			starlte_display_power_set(!off);        /* for the drivers that do less while it is off; the panel with panel_sleep=1 */
+#endif
 		}
 		break;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
