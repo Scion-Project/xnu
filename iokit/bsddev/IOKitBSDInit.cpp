@@ -72,6 +72,7 @@ extern "C" {
 #include <sys/hakios.starlte_gpu.h>
 #include <sys/hakios.starlte_haptic.h>
 #include <sys/hakios.starlte_smp.h>
+#include <sys/hakios.starlte_torch.h>
 #include <sys/hakios.starlte_touch.h>
 #include <sys/hakios.starlte_wifi.h>
 #endif
@@ -835,6 +836,9 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		/* Boot-arg extra_ram_canary=1 (with extra_ram=1): the extra RAM's canary pages checked every 10 s (arm_vm_init.c). */
 		hakios_extra_ram_canary_start();
 		starlte_wifi_init();       /* wifi_pcie=N: en0's options, then the link and (6) brcmfmac (bsd/dev/starlte_wifi.c) */
+		/* Boot-arg torch=1: the flashlight, /dev/hakios-torch (bsd/dev/starlte_torch.c). Before the camera driver: it uses
+		 * the S2MPB02's bus (the camera's too, unlocked) here only, once, to set up the torch's bits; then only the pins. */
+		starlte_torch_init();
 		/* Boot-arg cam_s9=N: Scion's front camera driver (bsd/dev/hakios.exynos_camera.c; its lens with cam_af=N,
 		 * bsd/dev/hakios.ak737x.c); off: nothing mapped, nothing powered. */
 		extern void hakios_exynos_camera_init(void);

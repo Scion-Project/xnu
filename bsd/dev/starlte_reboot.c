@@ -29,6 +29,7 @@
 #include <sys/hakios.starlte_haptic.h>
 #include <sys/hakios.starlte_reboot.h>
 #include <sys/hakios.starlte_sd.h>
+#include <sys/hakios.starlte_torch.h>
 #include <sys/hakios.starlte_warm.h>
 #include <sys/hakios.xnu.h>
 #include "starlte_reboot_priv.h"
@@ -571,6 +572,8 @@ starlte_reboot_recovery(void)
 	if (starlte_pmu_va == NULL) {
 		starlte_pmu_va = (volatile uint32_t *)ml_io_map(STARLTE_PMU_PA, PAGE_SIZE);   /* last try */
 	}
+	/* the flashlight dark, if torch=1 lit it (nothing without torch=) */
+	starlte_torch_quiesce();
 	/* the front camera's sensor, lens and supplies off again, if a stream had them on (nothing without cam_s9=) */
 	hakios_exynos_camera_quiesce();
 	/* the vibration motor still, if haptics=1 drove it (nothing without haptics=) */

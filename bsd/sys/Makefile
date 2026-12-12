@@ -274,6 +274,7 @@ XNU_ONLY_EXPORTS = \
 	hakios.starlte_rtc.h \
 	hakios.starlte_sd.h \
 	hakios.starlte_smp.h \
+	hakios.starlte_torch.h \
 	hakios.starlte_touch.h \
 	hakios.starlte_usbcon.h \
 	hakios.starlte_warm.h \
