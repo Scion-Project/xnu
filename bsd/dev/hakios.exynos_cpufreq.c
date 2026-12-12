@@ -145,6 +145,17 @@
  *                            boost nothing (0, or none: the screen changes nothing; docs/ios27/SLEEP.md stage 1)
  *   gov_off_ms=<ms>          the window while the screen is off and no boost holds (40 to 1000; 0, or none: as on)
  *   gov_off_after_s=<s>      how long the screen is off before gov_off_big_min= holds (10; at most 3600)
+ *   gov_off_log=<s>          with the screen off for 10 s: the summary line this often instead of cpufreq_gov_log= (never
+ *                            more often; at most 3600; 0, or none: as with the screen on; hakios.quiet_diag.h)
+ *   gov_idle_big_min=<kHz>   the M3s' floor lowered to this (650000 at least; never raised) once no finger and no moving
+ *                            frame has been seen for gov_idle_after_ms=, whatever the screen; today's floor again at the
+ *                            look that sees either (0, or none: nothing changes; hakios.idle_big.h has the rule)
+ *   gov_idle_after_ms=<ms>   how long nothing is in use before gov_idle_big_min= holds (3000; at most 600000)
+ *   gov_off_park=1           cpus 7 and 6 offline (the m3off path: needs m3off=2 processor_exit=1; m3off=1 says the
+ *                            decisions only) once the screen has been off for gov_off_after_s=, the interface is still
+ *                            and the M3s' load fits two; all four back at the look that sees the screen on (the
+ *                            display's change wakes this thread), a finger, a frame, the path's thermal stop or a load
+ *                            two cannot carry (0, or none: the screen parks nothing)
  *   gov_boost_big=<kHz>      the M3s' floor while touched (1469000; 0: no touch boost for them)
  *   gov_boost_lit=<kHz>      the A55s' floor while touched (1690000; 0: none)
  *   gov_boost_ms=<ms>        how long the touch boost holds after the last finger event (300; 0: no touch boost)
@@ -187,6 +198,8 @@
 #include <sys/hakios.scion_gov.h>
 #include "hakios.exynos_cpufreq_ceiling.h"
 #include "hakios.screen_off.h"          /* scion-kernel drivers/power/exynos, profiles/ios-27.copy */
+#include "hakios.idle_big.h"            /* the same */
+#include "hakios.quiet_diag.h"          /* the same */
 #include <sys/hakios.starlte_display_power.h>
 #include <sys/hakios.thermal_gov.h>
 #include <sys/hakios.exynos_tmu_driver.h>
@@ -321,6 +334,14 @@ static uint32_t gov_policy = 1;
  * gov_off_after_s=; 0 or none: nothing changes with the screen */
 static uint32_t off_big_min, off_window_ms, off_after_s = SOFF_AFTER_S_DEFAULT;
 static bool off_said;                   /* this file's thread: the screen-off rules said in force */
+/* nobody using the phone (hakios.idle_big.h has the rules): gov_idle_big_min=, gov_idle_after_ms=, gov_off_park=; 0 or
+ * none: nothing changes. The rest is this file's thread's. */
+static uint32_t idle_big_min, idle_after_ms = IBIG_AFTER_MS_DEFAULT, off_park;
+static uint32_t off_log_s;              /* gov_off_log=: the summary's period in s while the screen is off (0: as on) */
+static uint64_t idle_used_last;         /* when a finger or a moving frame was last seen (0: not looked yet) */
+static bool idle_said;
+static struct ibig_park opark;
+static uint32_t park_n_off, park_n_on;
 static uint32_t gov_stat = 1;
 static uint64_t burst_span, hold_span;
 static uint32_t big_cores = SCION_BIG_CORES;    /* the M3s the scheduler may use */
@@ -412,6 +433,22 @@ hakios_exynos_cpufreq_fingers(uint32_t down)
 	}
 }
 
+/*
+ * The screen's state changed (bsd/dev/starlte_display_power.c, its lock given back). Coming on wakes the governor's
+ * thread: its window is the short one again from this moment (window_span()), so the look that ends the screen-off rules
+ * (the floor, the two parked M3s) comes at most one short window later and not up to gov_off_ms= later.
+ */
+void
+hakios_exynos_cpufreq_screen(bool on)
+{
+	if (!__atomic_load_n(&gov_running, __ATOMIC_ACQUIRE) || (off_big_min == 0 && off_window_ms == 0 && off_park == 0)) {
+		return;
+	}
+	if (on) {
+		(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
+	}
+}
+
 /* a frame given to the display (MiniIOMobileFramebuffer.cpp present()): the same, for the frame boost */
 void
 hakios_exynos_cpufreq_frame(void)
@@ -421,8 +458,8 @@ hakios_exynos_cpufreq_frame(void)
 	if (!__atomic_load_n(&gov_running, __ATOMIC_ACQUIRE) || frame_span == 0) {
 		return;
 	}
-	if (off_big_min != 0 && starlte_display_is_off()) {
-		return;                 /* gov_off_big_min=: frames nobody sees (CoreAnimation's 10 Hz with the screen off) boost nothing */
+	if ((off_big_min != 0 || off_park != 0) && starlte_display_is_off()) {
+		return;                 /* gov_off_big_min=, gov_off_park=: frames nobody sees (CoreAnimation's 10 Hz with the screen off) boost nothing */
 	}
 	now = mach_absolute_time();
 	before = __atomic_exchange_n(&frame_last, now, __ATOMIC_RELEASE);
@@ -1490,19 +1527,39 @@ cores_set(uint32_t cores, uint64_t now)
 static uint32_t
 floor_now(struct cluster *c)
 {
-	uint32_t khz;
+	uint32_t khz = c->floor;
 	bool off;
 
-	if (c != &clusters[1] || off_big_min == 0) {
+	if (c != &clusters[1] || (off_big_min == 0 && idle_big_min == 0)) {
 		return c->floor;
 	}
-	off = starlte_display_is_off();
-	khz = soff_big_floor(c->floor, off_big_min, off, starlte_display_off_ms(), off_after_s);
-	khz = MIN(c->levels[level_at_least(c, khz)], c->floor);
-	if ((khz != c->floor) != off_said) {
-		off_said = khz != c->floor;
-		say("cpufreq_gov: the screen %s: the M3s' floor %u kHz%s\n", off_said ? "off" : "on (or not off long enough)",
-		    khz, off_said && off_window_ms != 0 ? ", a longer window while nothing boosts" : "");
+	if (off_big_min != 0) {
+		off = starlte_display_is_off();
+		khz = soff_big_floor(c->floor, off_big_min, off, starlte_display_off_ms(), off_after_s);
+		khz = MIN(c->levels[level_at_least(c, khz)], c->floor);
+		if ((khz != c->floor) != off_said) {
+			off_said = khz != c->floor;
+			say("cpufreq_gov: the screen %s: the M3s' floor %u kHz%s\n", off_said ? "off" : "on (or not off long enough)",
+			    khz, off_said && off_window_ms != 0 ? ", a longer window while nothing boosts" : "");
+		}
+	}
+	if (idle_big_min != 0) {
+		/* gov_idle_big_min=: nothing in use for gov_idle_after_ms (hakios.idle_big.h: never under 650000, never raised) */
+		uint64_t now = mach_absolute_time(), ns;
+		bool in_use = touch_held(now) || frames_moving(now);
+		uint32_t idle;
+
+		if (in_use || idle_used_last == 0) {
+			idle_used_last = now;
+		}
+		absolutetime_to_nanoseconds(now - idle_used_last, &ns);
+		idle = ibig_idle_floor(khz, idle_big_min, in_use, ns / NSEC_PER_MSEC, idle_after_ms);
+		idle = MIN(c->levels[level_at_least(c, idle)], khz);
+		if ((idle != khz) != idle_said) {
+			idle_said = idle != khz;
+			say("cpufreq_gov: %s: the M3s' floor %u kHz\n", idle_said ? "nothing in use" : "in use again", idle);
+		}
+		khz = idle;
 	}
 	return khz;
 }
@@ -1619,6 +1676,43 @@ m3off_decide(struct cluster *c, uint64_t now)
 	}
 	if (touch_held(now) || frames_moving(now)) {
 		m3off_ui_last = now;
+	}
+	if (off_park != 0 || opark.parked) {
+		/* gov_off_park=: the screen off and still: two cores offline; back at this look when it is not (hakios.idle_big.h) */
+		struct ibig_look look = {
+			.enabled = off_park,
+			.screen_off = starlte_display_is_off(),
+			.off_for_ms = starlte_display_off_ms(),
+			.after_s = off_after_s,
+			.in_use = m3off_ui_last == now,
+			.safe = fresh && mc < CEIL_M3OFF_STOP_MC - 5000 && c->thermal == 0,
+			.online = c->online,
+			.load = c->sum_now,
+		};
+		enum ibig_act act;
+
+		absolutetime_to_nanoseconds(now, &ns);
+		look.now_ms = ns / NSEC_PER_MSEC;
+		look.safe = look.safe && ns >= 120ull * NSEC_PER_SEC;
+		act = want == 0 || opark.parked ? ibig_park_step(&opark, &look) : IBIG_KEEP;
+		if (act != IBIG_KEEP) {
+			__atomic_store_n(&m3off_want, act == IBIG_PARK ? 2 : 0, __ATOMIC_RELEASE);
+			m3off_changed = now;
+			m3off_fit = m3off_over = 0;
+			if (act == IBIG_PARK) {
+				park_n_off++;
+			} else {
+				park_n_on++;
+			}
+			say("cpufreq_gov: gov_off_park: %s (the screen %s for %llu ms, %s, load %u%% of a core on %u M3s; %u times "
+			    "offline, %u back)\n", act == IBIG_PARK ? "cpus 7 and 6 asked offline" : "all four M3s asked back",
+			    look.screen_off ? "off" : "on", (unsigned long long)look.off_for_ms, look.in_use ? "in use" : "still",
+			    look.load, look.online, park_n_off, park_n_on);
+			(void)thread_wakeup_prim((event_t)&m3off_event, FALSE, THREAD_AWAKENED);
+		}
+		if (opark.parked || act != IBIG_KEEP) {
+			return;         /* the in-use rule below waits while the screen's holds the cores, and for a second after */
+		}
 	}
 	quiet = m3off_ui_last == 0 || now - m3off_ui_last > m3off_ms_abs(1000);
 	absolutetime_to_nanoseconds(now, &ns);
@@ -2218,7 +2312,9 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			__atomic_store_n(&m3off_seen_gen, gen, __ATOMIC_RELEASE);
 		}
 		ramp_check(now);
-		if (log_seconds != 0 && now - last_log >= log_every) {
+		/* (gov_off_log=: with the screen off the summary less often, hakios.quiet_diag.h; never more often than log_seconds) */
+		if (log_seconds != 0 && now - last_log >= (off_log_s == 0 ? log_every :
+		    second * qdiag_gov_log_s(log_seconds, off_log_s, starlte_display_is_off(), starlte_display_off_ms()))) {
 			last_log = now;
 			absolutetime_to_nanoseconds(now - start, &ns);
 			summary(ns / NSEC_PER_SEC);
@@ -2288,6 +2384,14 @@ hakios_exynos_cpufreq_gov_start(void)
 	(void)PE_parse_boot_argn("gov_off_big_min", &off_big_min, sizeof(off_big_min));
 	(void)PE_parse_boot_argn("gov_off_ms", &off_window_ms, sizeof(off_window_ms));
 	(void)PE_parse_boot_argn("gov_off_after_s", &off_after_s, sizeof(off_after_s));
+	(void)PE_parse_boot_argn("gov_idle_big_min", &idle_big_min, sizeof(idle_big_min));
+	(void)PE_parse_boot_argn("gov_idle_after_ms", &idle_after_ms, sizeof(idle_after_ms));
+	(void)PE_parse_boot_argn("gov_off_park", &off_park, sizeof(off_park));
+	(void)PE_parse_boot_argn("gov_off_log", &off_log_s, sizeof(off_log_s));
+	if (idle_big_min != 0 || off_park != 0) {
+		say("cpufreq_gov: gov_idle_big_min=%u (after %u ms with nothing in use) gov_off_park=%u (after %u s of the screen off; "
+		    "needs m3off=2 processor_exit=1)\n", idle_big_min, idle_after_ms, off_park, off_after_s);
+	}
 	(void)PE_parse_boot_argn("gov_boost_big", &touch_big, sizeof(touch_big));
 	(void)PE_parse_boot_argn("gov_boost_lit", &touch_lit, sizeof(touch_lit));
 	(void)PE_parse_boot_argn("gov_frame_big", &frame_big, sizeof(frame_big));
