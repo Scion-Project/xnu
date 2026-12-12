@@ -176,6 +176,9 @@ sweet_fb_trace_go(uint32_t s)
 }
 
 static uint32_t sweet_fb_gaps[5];       /* vsync ticks between presented frames (sweetspeed&16384, see the present path) */
+#if defined(ARM64_BOARD_CONFIG_A5XELTE)
+static uint32_t sweet_fb_sbx;
+#endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 /* the S6E3HA8 panel brightness (bsd/dev/hakios.s6e3ha8.c; on with boot-arg sweetspeed&512) */
 extern "C" void hakios_s6e3ha8_init(void);
@@ -184,7 +187,6 @@ extern "C" int hakios_panel_brightness_nits(uint32_t nits);
 /* iOS 27 IOMobileFramebufferSwapSetBrightness (IOMobileFramebuffer kern_SwapSetBrightness): the swap record (the
  * framebuffer object + 0x18) carries a "brightness set" byte at +0x354 and the brightness, a double, at +0x35e.
  * A change goes to the panel (sweetspeed&512): <= 1.0 taken as a fraction, else as nits. Integer decode, no FP in here. */
-static uint32_t sweet_fb_sbx;
 static uint64_t sweet_fb_last_brightness = ~0ULL;
 static void
 sweet_fb_swap_brightness(const uint8_t *rec)
