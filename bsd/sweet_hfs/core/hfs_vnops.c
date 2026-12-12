@@ -5658,25 +5658,34 @@ out:
  */
 #define HFS_CLONE_IOSIZE	(256 * 1024)
 
-/* Copy the data fork of fvp into tvp. */
+/*
+ * Copy the first `size` bytes of fvp's data fork into tvp: the size the
+ * source had when the clone began.  The bound gives the clone the
+ * point-in-time contents clonefile(2) promises, and it ends the copy even
+ * when another thread keeps appending to the source.  A copy that runs
+ * until read(2) returns 0 would never finish on such a file.  If the
+ * source shrinks during the copy, the copy stops at its new end.
+ */
 static int
-hfs_clone_data(vnode_t fvp, vnode_t tvp, caddr_t buf, vfs_context_t ctx)
+hfs_clone_data(vnode_t fvp, vnode_t tvp, caddr_t buf, off_t size, vfs_context_t ctx)
 {
 	kauth_cred_t cred = vfs_context_ucred(ctx);
 	proc_t p = vfs_context_proc(ctx);
 	off_t offset = 0;
 	int resid = 0;
+	int want;
 	int len;
 	int error;
 
-	for (;;) {
-		error = vn_rdwr(UIO_READ, fvp, buf, HFS_CLONE_IOSIZE, offset,
+	while (offset < size) {
+		want = (int)MIN(size - offset, (off_t)HFS_CLONE_IOSIZE);
+		error = vn_rdwr(UIO_READ, fvp, buf, want, offset,
 		                UIO_SYSSPACE, IO_NOAUTH, cred, &resid, p);
 		if (error)
 			return (error);
-		len = HFS_CLONE_IOSIZE - resid;
+		len = want - resid;
 		if (len <= 0)
-			return (0);	/* EOF */
+			return (0);	/* the source shrank */
 
 		error = vn_rdwr(UIO_WRITE, tvp, buf, len, offset,
 		                UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, cred, &resid, p);
@@ -5686,6 +5695,7 @@ hfs_clone_data(vnode_t fvp, vnode_t tvp, caddr_t buf, vfs_context_t ctx)
 			return (EIO);
 		offset += len;
 	}
+	return (0);
 }
 
 /* Copy the resource fork of fvp into tvp, in chunks. */
@@ -5877,6 +5887,7 @@ hfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 	struct timespec times[4];
 	int have_times[4] = { 0 };
 	caddr_t buf = NULL;
+	off_t data_size = 0;
 	uint32_t bsdflags = 0;
 	int setflags = 0;
 	int error;
@@ -5900,8 +5911,15 @@ hfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 	VATTR_WANTED(&va, va_access_time);
 	VATTR_WANTED(&va, va_modify_time);
 	VATTR_WANTED(&va, va_backup_time);
+	VATTR_WANTED(&va, va_data_size);
 	if ((error = vnode_getattr(fvp, &va, ctx)))
 		return (error);
+	/* The data copied: the logical (uncompressed) size, sampled now. */
+	if (vnode_isreg(fvp)) {
+		if (!VATTR_IS_SUPPORTED(&va, va_data_size))
+			return (ENOTSUP);
+		data_size = (off_t)va.va_data_size;
+	}
 	if (VATTR_IS_SUPPORTED(&va, va_create_time)) {
 		times[0] = va.va_create_time;
 		have_times[0] = 1;
@@ -5947,7 +5965,7 @@ hfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 	}
 
 	if (vnode_isreg(tvp))
-		error = hfs_clone_data(fvp, tvp, buf, ctx);
+		error = hfs_clone_data(fvp, tvp, buf, data_size, ctx);
 	if (error == 0)
 		error = hfs_clone_xattrs(fvp, tvp, buf, ctx);
 	if (error == 0) {
