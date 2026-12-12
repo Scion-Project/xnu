@@ -1085,6 +1085,38 @@ sweet_fb_dpp_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 	    value ? "the present by the DPP asked for" : "today's present (the scaled copy into the panel's buffer)");
 	return 0;
 }
+/*
+ * kern.hakios.sweetfb_hold=US (0, off, by default): the window server's swap waits, at most US microseconds, while the frame
+ * it swapped last has not been taken by a refresh tick yet, instead of replacing it (scion-kernel notes pacing-1212: with
+ * backboardd's render timer free-running beside the tick, two swaps in one tick interval are 3.7-4.5 a second on open/close
+ * and the first of each pair was never shown). Writing it prints what the holds did since the last write.
+ */
+uint32_t sweet_fb_hold_us;
+uint64_t sweet_fb_hold_n, sweet_fb_hold_timeouts, sweet_fb_hold_ns, sweet_fb_hold_max_ns;
+static int
+sweet_fb_hold_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)__atomic_load_n(&sweet_fb_hold_us, __ATOMIC_RELAXED), error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < 0 || value > 50000) {
+		return EINVAL;
+	}
+	uint64_t n = __atomic_exchange_n(&sweet_fb_hold_n, 0, __ATOMIC_RELAXED);
+	uint64_t to = __atomic_exchange_n(&sweet_fb_hold_timeouts, 0, __ATOMIC_RELAXED);
+	uint64_t ns = __atomic_exchange_n(&sweet_fb_hold_ns, 0, __ATOMIC_RELAXED);
+	uint64_t mx = __atomic_exchange_n(&sweet_fb_hold_max_ns, 0, __ATOMIC_RELAXED);
+	printf("A5XELTE FB hold: kern.hakios.sweetfb_hold=%d (was %u): since then %llu swaps held (avg %llu us, max %llu us), "
+	    "%llu gave up and replaced the frame\n", value, sweet_fb_hold_us, n, n ? ns / n / 1000 : 0, mx / 1000, to);
+	__atomic_store_n(&sweet_fb_hold_us, (uint32_t)value, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sweet_fb_hold_sysctl, "I", "a swap waits up to US microseconds for the tick to take the frame before it (0: replaces it)");
+
 /* kern.hakios.sweetfb_trace_go=S: the framebuffer's event ring (sweetfb_trace) started now and printed S seconds later */
 extern void sweet_fb_trace_go(uint32_t s);
 static void sgu_pc_go(void);

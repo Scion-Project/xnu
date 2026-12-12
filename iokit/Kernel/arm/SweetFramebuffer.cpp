@@ -310,6 +310,8 @@ extern "C" bool starlte_gpu_present_copy(int s, uint32_t off, uint32_t stride, u
     uint32_t dst_stride);
 extern "C" bool starlte_gpu_present_from_scan(uint64_t src_off, uint32_t stride, uint32_t w, uint32_t h);
 extern "C" uint32_t sweet_fb_dpp_want, sweet_fb_dpp_rearm;     /* bsd/dev/starlte_gpu.c (the sysctl) */
+extern "C" uint32_t sweet_fb_hold_us;                          /* bsd/dev/starlte_gpu.c: kern.hakios.sweetfb_hold */
+extern "C" uint64_t sweet_fb_hold_n, sweet_fb_hold_timeouts, sweet_fb_hold_ns, sweet_fb_hold_max_ns;
 extern "C" int hakios_scanout_probe(uint64_t fb_phys, uint32_t width, uint32_t height, uint32_t rowbytes);
 extern "C" int hakios_scanout_memory(uint64_t bytes, unsigned count, uint64_t *phys);
 extern "C" int hakios_scanout_attach(int mode, const uint64_t *phys, unsigned count, uint32_t width, uint32_t height,
@@ -935,6 +937,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_MAX);
 			recSeq = fb->fPendingSeq;
 			fb->fDirty = false;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+			IOLockWakeup(fb->fLock, &fb->fDirty, false);    /* kern.hakios.sweetfb_hold: a swap waiting for this */
+#endif
 		}
 	}
 	IOLockUnlock(fb->fLock);
@@ -1413,6 +1418,32 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 	}
 #endif
 	IOLockLock(fLock);
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	{
+		/* kern.hakios.sweetfb_hold: wait for the tick to take the frame before this one, rather than replace it */
+		uint32_t hold_us = __atomic_load_n(&sweet_fb_hold_us, __ATOMIC_ACQUIRE);
+		if (hold_us != 0 && fDirty && !fPowerOff && !sweet_fb_nowait) {
+			uint64_t h0 = mach_absolute_time(), deadline, held;
+			clock_interval_to_deadline(hold_us, NSEC_PER_USEC, &deadline);
+			sweet_fb_trace_event('H', sweet_fb_swap_id(fPending));
+			while (fDirty && !fPowerOff) {
+				if (IOLockSleepDeadline(fLock, &fDirty, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+					break;
+				}
+			}
+			absolutetime_to_nanoseconds(mach_absolute_time() - h0, &held);
+			sweet_fb_trace_event('h', (uint32_t)(held / 1000));
+			(void)__atomic_add_fetch(&sweet_fb_hold_n, 1, __ATOMIC_RELAXED);
+			(void)__atomic_add_fetch(&sweet_fb_hold_ns, held, __ATOMIC_RELAXED);
+			if (held > sweet_fb_hold_max_ns) {
+				sweet_fb_hold_max_ns = held;    /* (one window server: its swaps do not race each other) */
+			}
+			if (fDirty) {
+				(void)__atomic_add_fetch(&sweet_fb_hold_timeouts, 1, __ATOMIC_RELAXED);
+			}
+		}
+	}
+#endif
 	uint32_t replaced = fDirty ? sweet_fb_swap_id(fPending) : 0;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	if (sweet_fb_nowait) {
