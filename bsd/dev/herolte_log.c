@@ -30,6 +30,10 @@
 #include <sys/hakios.xnu.h>
 #include "herolte_ufs_priv.h"
 #include "starlte_reboot_priv.h"
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#include <sys/hakios.starlte_display_power.h>
+#include "hakios.quiet_diag.h"          /* scion-kernel drivers/power/exynos, profiles/ios-27.copy */
+#endif
 
 /*
  * Persistent console log ("herolog"): the console ring (a5xelte_emmc.c) is
@@ -238,6 +242,18 @@ herolte_log_thread(__unused void *arg, __unused wait_result_t wr)
 		starlte_reboot_setup();
 	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	/* herolog_off_s= (hakios.quiet_diag.h; 0, or none: a write at every tick as before): with the screen off the ring is
+	 * written every that many seconds, and at once when a quarter of it is waiting. The tick, the heartbeat and
+	 * sweetreboot's count stay as they are. */
+	uint32_t off_s = 0, since_write_s = 0, skipped = 0;
+	bool quiet = false;
+	PE_parse_boot_argn("herolog_off_s", &off_s, sizeof(off_s));
+	if (off_s != 0) {
+		printf("HEROLTE LOG: herolog_off_s=%u: with the screen off the ring is written every %u s, or when %u KiB wait\n",
+		    off_s, off_s > QDIAG_LOG_OFF_S_MOST ? QDIAG_LOG_OFF_S_MOST : off_s, (rsize / QDIAG_LOG_RING_PART) >> 10);
+	}
+#endif
 	for (;;) {
 		(void)tsleep(&herolte_log_chan, PZERO, "herolog", hz * 10);
 		/* Heartbeat: gaps between these lines show CPU starvation. */
@@ -250,6 +266,24 @@ herolte_log_thread(__unused void *arg, __unused wait_result_t wr)
 			(void)herolte_log_write();
 			starlte_reboot_recovery();
 		}
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+		since_write_s += 10;
+		if (off_s != 0) {
+			bool off = starlte_display_is_off();
+
+			a5xelte_log_snapshot(&ring, &rsize, &total);
+			if (!qdiag_log_write_now(off_s, off, starlte_display_off_ms(), since_write_s, total - herolte_log_flushed, rsize)) {
+				skipped++;
+				quiet = true;
+				continue;
+			}
+			if (quiet && !off) {
+				quiet = false;
+				printf("HEROLTE LOG: the screen on: a write every 10 s again (%u writes left out so far)\n", skipped);
+			}
+		}
+		since_write_s = 0;
+#endif
 		int error = herolte_log_write();
 		if (error) {
 			printf("HEROLTE LOG: write failed (%d), stopping\n", error);
