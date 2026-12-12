@@ -53,6 +53,7 @@
 #include "IOPMPowerStateQueue.h"
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOReportMacros.h>
+#include <IOKit/IOKernelReporters.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeysPrivate.h>
 #include <IOKit/IOUserServer.h>
@@ -1689,6 +1690,8 @@ static OSSharedPtr<const OSSymbol> gIOPMSettingLowLatencyAudioModeKey;
 #define kRootDomainSettingsCount           21
 #define kRootDomainNoPublishSettingsCount  4
 
+static void publishCountersReportLegend(IOService *service);
+
 bool
 IOPMrootDomain::start( IOService * nub )
 {
@@ -1986,6 +1989,8 @@ IOPMrootDomain::start( IOService * nub )
 #if HIBERNATION
 	IOHibernateSystemInit(this);
 #endif
+
+	publishCountersReportLegend(this);
 
 	registerService();                  // let clients find us
 
@@ -10174,6 +10179,67 @@ IOPMrootDomain::traceDetail(uint32_t msgType, uint32_t msgIndex, uint32_t delay)
 	}
 }
 
+/*
+ * The sleep, dark wake and user wake counters (kSleepCntChID, kDarkWkCntChID,
+ * kUserWkCntChID) are always reported by updateReport() below. Publish them
+ * in a public legend so that IOReport clients can find them. They are tagged
+ * Field as well as Power: clients that log field data (CoreAnalytics) ask
+ * for that category. updateReport() uses the same categories.
+ */
+#define kRootDomainCountCategories (kIOReportCategoryPower | kIOReportCategoryField)
+
+static void
+publishCountersReportLegend(IOService *service)
+{
+	static const uint64_t ids[] = { kSleepCntChID, kDarkWkCntChID, kUserWkCntChID };
+	static const char *names[] = { "SleepCount", "DarkWakeCount", "UserWakeCount" };
+	IOReportChannelType type;
+	uint64_t type64;
+	OSSharedPtr<OSArray> channels = OSArray::withCapacity(3);
+	OSSharedPtr<OSDictionary> info = OSDictionary::withCapacity(1);
+	OSSharedPtr<OSDictionary> entry = OSDictionary::withCapacity(2);
+	OSSharedPtr<OSNumber> unit = OSNumber::withNumber(kIOReportUnitEvents, 64);
+	OSSharedPtr<IOReportLegend> legend;
+	OSSharedPtr<OSObject> current;
+
+	if (!channels || !info || !entry || !unit) {
+		return;
+	}
+	bzero(&type, sizeof(type));
+	type.report_format = kIOReportFormatSimple;
+	type.categories = kRootDomainCountCategories;
+	type.nelements = 1;
+	type.element_idx = 0;
+	memcpy(&type64, &type, sizeof(type64));
+
+	/* The layout IOReporter::legendWith() builds: [ID, type, name] per channel. */
+	for (unsigned int i = 0; i < 3; i++) {
+		OSSharedPtr<OSArray> ch = OSArray::withCapacity(3);
+		OSSharedPtr<OSNumber> id = OSNumber::withNumber(ids[i], 64);
+		OSSharedPtr<OSNumber> ty = OSNumber::withNumber(type64, 64);
+		OSSharedPtr<const OSSymbol> name = OSSymbol::withCString(names[i]);
+		if (!ch || !id || !ty || !name) {
+			return;
+		}
+		ch->setObject(kIOReportChannelIDIdx, id.get());
+		ch->setObject(kIOReportChannelTypeIdx, ty.get());
+		ch->setObject(kIOReportChannelNameIdx, name.get());
+		channels->setObject(ch.get());
+	}
+	info->setObject(kIOReportLegendUnitKey, unit.get());
+	entry->setObject(kIOReportLegendChannelsKey, channels.get());
+	entry->setObject(kIOReportLegendInfoKey, info.get());
+
+	current = service->copyProperty(kIOReportLegendKey);
+	legend = IOReportLegend::with(OSDynamicCast(OSArray, current.get()));
+	if (!legend ||
+	    legend->addLegendEntry(entry.get(), "IOPMrootDomain", "Sleep/Wake") != kIOReturnSuccess) {
+		return;
+	}
+	service->setProperty(kIOReportLegendKey, legend->getLegend());
+	service->setProperty(kIOReportLegendPublicKey, true);
+}
+
 void
 IOPMrootDomain::configureReportGated(uint64_t channel_id, uint64_t action, void *result)
 {
@@ -10339,7 +10405,7 @@ IOPMrootDomain::updateReport(IOReportChannelList      *channelList,
 			continue;
 		} else if ((ch_id == kSleepCntChID) ||
 		    (ch_id == kDarkWkCntChID) || (ch_id == kUserWkCntChID)) {
-			SIMPLEREPORT_INIT(buf, sizeof(buf), getRegistryEntryID(), ch_id, kIOReportCategoryPower);
+			SIMPLEREPORT_INIT(buf, sizeof(buf), getRegistryEntryID(), ch_id, kRootDomainCountCategories);
 		} else {
 			continue;
 		}
