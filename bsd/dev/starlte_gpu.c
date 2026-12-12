@@ -1958,6 +1958,7 @@ static unsigned sgu_dump_n;
 extern unsigned long long starlte_touch_script_t0;      /* bsd/dev/starlte_touch.c */
 extern int proc_selfpid(void);
 extern void sweet_fb_trace_event(char what, uint32_t arg);     /* iokit/Kernel/arm/SweetFramebuffer.cpp (sweetfb_trace) */
+static uint32_t sg_clock_khz(void);
 static uint32_t sgu_trace_run;                                  /* chains run since the queue was last empty */
 static unsigned sgu_q_head, sgu_q_count, sgu_q_deepest;
 static uint64_t sgu_q_seq, sgu_q_done;                  /* last number given, last number done */
@@ -2016,6 +2017,46 @@ static unsigned sgu_irq_missed_run;
 enum { SGU_SEEN_LOOK, SGU_SEEN_NAP, SGU_SEEN_IRQ, SGU_SEEN_ARMED, SGU_SEEN_LATE, SGU_SEEN_KINDS };
 static uint64_t sgu_seen[SGU_SEEN_KINDS];
 static uint64_t sgu_iw_lat, sgu_iw_lat_max, sgu_iw_wakes, sgu_iw_running;
+/*
+ * What one app chain's time is made of, switched at run time from the USB console, so one boot can A/B it. Off by
+ * default: the queue runs exactly as before.
+ *   kern.hakios.sgu_tm=1: every app chain is timed in parts: its wait in the queue; the worker's start (its locks, the
+ *     barriers, the slot's registers); the GPU, from the start command to the job interrupt (armed for this at the start,
+ *     sgu_irq's handler stamps it: needs the boot-arg sgu_irq=1, else the GPU part is what the worker saw); the worker's
+ *     lag after that interrupt; and the GPU standing idle between one chain's end and the start of the next chain that
+ *     was already waiting. A ten-second "STARLTE GPU QUEUE time" line: per kind (fragment chains on slot 0,
+ *     vertex/tiler/compute on slot 1) the GPU part as counts and milliseconds in eight bins, then the idle gaps, the
+ *     cores the worker saw chains end on (A55s 0-3, M3s 4-7), whether sgu_flushred is on, and the GPU clock.
+ *   kern.hakios.sgu_spin_us, sgu_nap_us: the boot-args of those names, at run time.
+ */
+static uint32_t sgu_tm;
+/*
+ * kern.hakios.sgu_busyspin N (0 off, 1 to 50): the worker's looks are N us apart and spun, not slept. delay() blocks on a
+ * timer on this port unless preemption or interrupts are off: no CPU registers a power-gate latency, so cpu_idle_latency is
+ * 0 and ml_delay_should_spin() is always false; delay(10) then wakes 40 to 50 us later, which is most of a small chain's
+ * time. The look's wait (sgu_tm: "looks waited") says what a look really cost.
+ */
+static uint32_t sgu_busyspin;
+static uint64_t sgu_tm_lookw, sgu_tm_lookn;
+#define SGU_TM_BINS 8u                                  /* GPU part under 25, 50, 100, 200, 400, 800, 1600 us and above */
+static struct {
+	uint64_t n, gpu, irq_n, lag, lag_max, pre, qwait;
+	uint64_t bin_n[SGU_TM_BINS], bin_gpu[SGU_TM_BINS];
+} sgu_tm_k[2];
+static uint64_t sgu_tm_gap, sgu_tm_gaps, sgu_tm_gap_max, sgu_tm_cpu_big, sgu_tm_cpu_lit;
+extern int cpu_number(void);
+
+/* `us` microseconds, spun (see sgu_busyspin) */
+static void
+sgu_spin(uint32_t us)
+{
+	uint64_t span = 0;
+	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &span);
+	uint64_t end = mach_absolute_time() + span;
+	while (mach_absolute_time() < end) {
+		__asm__ volatile ("yield");
+	}
+}
 
 /* Interrupt context, interrupts off: the GPU's lines down (their masks cleared), the worker woken. Nothing is cleared. */
 static void
@@ -2260,6 +2301,9 @@ sgu_start_locked(uint64_t jc, uint32_t requirements, uint32_t flush)
 	sg_wr(sg_gpu, MMU_IRQ_CLEAR, 0xffffffffu);
 	sg_wr(sg_gpu, JOB_IRQ_CLEAR, 0xffffffffu);
 	sgu_slot_next(slot, jc, flush, (sgu_pipe && (requirements & 1) && (requirements & SGU_REQ_HALF_NAMED)) ? sgu_pipe_main : 0);
+	if (sgu_tm && sgu_irq_live) {
+		sgu_irq_arm((1u << js) | (1u << (js + 16)));   /* (sgu_tm: the handler stamps the chain's end; it clears the masks) */
+	}
 	sgu_busy_js = js;
 	sgu_busy_jc = jc;
 	sgu_busy_req = requirements;
@@ -2308,15 +2352,17 @@ sgu_q_worker(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_unlock(&sgu_q_lock);
 
 		lck_mtx_lock(&sg_lock);
-		uint64_t began;
+		uint64_t began, cmd_at;
 		if (side_seq == seq) {
 			began = side_began;                     /* (it has been running beside the chain before it) */
+			cmd_at = began;
 		} else {
 			if (sgu_busy) {
 				(void)sgu_retire_locked(true);  /* (a chain of a client without the queue) */
 			}
 			began = mach_absolute_time();
 			sgu_start_locked(jc, req, flush);
+			cmd_at = sgu_busy_t0;
 			sgu_seq_sub++;
 		}
 		lck_mtx_unlock(&sg_lock);
@@ -2360,8 +2406,18 @@ sgu_q_worker(__unused void *parameter, __unused wait_result_t result)
 				sgu_seen[seen]++;
 				break;
 			}
-			if (looks < sgu_q_spin_us / 10) {
-				delay(10);
+			uint32_t step = sgu_busyspin ? sgu_busyspin : 10;
+			if (looks < sgu_q_spin_us / step) {
+				uint64_t lw = sgu_tm ? mach_absolute_time() : 0;
+				if (sgu_busyspin) {
+					sgu_spin(step);
+				} else {
+					delay(10);
+				}
+				if (sgu_tm) {
+					sgu_tm_lookw += mach_absolute_time() - lw;
+					sgu_tm_lookn++;
+				}
 				continue;
 			}
 			if (sgu_irq_live) {
@@ -2377,6 +2433,48 @@ sgu_q_worker(__unused void *parameter, __unused wait_result_t result)
 			win_naps++;
 		}
 		uint64_t ended = mach_absolute_time();
+		if (sgu_tm) {
+			static uint64_t tm_prev_end;
+			unsigned k = (req & 1) ? 0 : 1;
+			uint64_t irq_at = __atomic_load_n(&sgu_irq_at, __ATOMIC_RELAXED), hw_end = ended, ns = 0;
+			bool by_irq = sgu_irq_live && irq_at >= cmd_at && irq_at <= ended;
+			if (by_irq) {
+				hw_end = irq_at;
+				absolutetime_to_nanoseconds(ended - irq_at, &ns);
+				sgu_tm_k[k].irq_n++;
+				sgu_tm_k[k].lag += ns;
+				if (ns > sgu_tm_k[k].lag_max) {
+					sgu_tm_k[k].lag_max = ns;
+				}
+			}
+			absolutetime_to_nanoseconds(hw_end - cmd_at, &ns);
+			unsigned bin = 0;
+			for (uint64_t lim = 25000; bin < SGU_TM_BINS - 1 && ns >= lim; lim *= 2) {
+				bin++;
+			}
+			sgu_tm_k[k].n++;
+			sgu_tm_k[k].gpu += ns;
+			sgu_tm_k[k].bin_n[bin]++;
+			sgu_tm_k[k].bin_gpu[bin] += ns;
+			absolutetime_to_nanoseconds(cmd_at - began, &ns);
+			sgu_tm_k[k].pre += ns;
+			absolutetime_to_nanoseconds(began - queued, &ns);
+			sgu_tm_k[k].qwait += ns;
+			if (tm_prev_end != 0 && queued < tm_prev_end && cmd_at > tm_prev_end) {
+				absolutetime_to_nanoseconds(cmd_at - tm_prev_end, &ns);   /* the GPU idle with this chain waiting */
+				sgu_tm_gap += ns;
+				sgu_tm_gaps++;
+				if (ns > sgu_tm_gap_max) {
+					sgu_tm_gap_max = ns;
+				}
+			}
+			tm_prev_end = hw_end;
+			if (cpu_number() >= 4) {
+				sgu_tm_cpu_big++;
+			} else {
+				sgu_tm_cpu_lit++;
+			}
+		}
 
 		lck_mtx_lock(&sgu_q_lock);
 		sgu_q_head = (sgu_q_head + 1) % SGU_QUEUE;
@@ -2502,6 +2600,35 @@ sgu_q_worker(__unused void *parameter, __unused wait_result_t result)
 				    __atomic_load_n(&sgu_irq_n, __ATOMIC_RELAXED), sgu_slots == 2 || sgu_pipe ? 2u : 1u, sgu_pipe_n,
 				    both / 1000, window ? both * 100 / window : 0, sgu_beside_refused);
 			}
+			if (sgu_tm) {
+				char kinds[2][300];
+				for (unsigned k = 0; k < 2; k++) {
+					unsigned at = 0;
+					uint64_t n = sgu_tm_k[k].n ? sgu_tm_k[k].n : 1;
+					at += scnprintf(kinds[k] + at, sizeof(kinds[k]) - at, "%s %llu: gpu avg %llu us, %llu ms [", k ? "vertex/tiler" :
+					    "fragment", sgu_tm_k[k].n, sgu_tm_k[k].gpu / n / 1000, sgu_tm_k[k].gpu / 1000000);
+					for (unsigned b = 0; b < SGU_TM_BINS; b++) {
+						at += scnprintf(kinds[k] + at, sizeof(kinds[k]) - at, "%s%llu/%llu", b ? " " : "", sgu_tm_k[k].bin_n[b],
+						    sgu_tm_k[k].bin_gpu[b] / 1000000);
+					}
+					at += scnprintf(kinds[k] + at, sizeof(kinds[k]) - at, "], seen %llu us after the interrupt (max %llu, %llu by it), "
+					    "start %llu us, queued %llu us", sgu_tm_k[k].irq_n ? sgu_tm_k[k].lag / sgu_tm_k[k].irq_n / 1000 : 0,
+					    sgu_tm_k[k].lag_max / 1000, sgu_tm_k[k].irq_n, sgu_tm_k[k].pre / n / 1000, sgu_tm_k[k].qwait / n / 1000);
+				}
+				/* (three lines: one this long was cut short on the console) */
+				uint64_t lookw = 0;
+				absolutetime_to_nanoseconds(sgu_tm_lookw, &lookw);
+				printf("STARLTE GPU QUEUE time: %s\n", kinds[0]);
+				printf("STARLTE GPU QUEUE time: %s\n", kinds[1]);
+				printf("STARLTE GPU QUEUE time: GPU idle between waiting chains avg %llu us (%llu, max %llu); looks waited avg "
+				    "%llu ns (%llu, %s); worker on A55 %llu M3 %llu; flushred %u; GPU clock %u kHz\n",
+				    sgu_tm_gaps ? sgu_tm_gap / sgu_tm_gaps / 1000 : 0, sgu_tm_gaps, sgu_tm_gap_max / 1000,
+				    sgu_tm_lookn ? lookw / sgu_tm_lookn : 0, sgu_tm_lookn, sgu_busyspin ? "spun" : "delay", sgu_tm_cpu_lit,
+				    sgu_tm_cpu_big, sgu_flushred, sg_clock_khz());
+				sgu_tm_lookw = sgu_tm_lookn = 0;
+				bzero(sgu_tm_k, sizeof(sgu_tm_k));
+				sgu_tm_gap = sgu_tm_gaps = sgu_tm_gap_max = sgu_tm_cpu_big = sgu_tm_cpu_lit = 0;
+			}
 			bzero(sgu_seen, sizeof(sgu_seen));
 			sgu_iw_lat = sgu_iw_lat_max = sgu_iw_wakes = sgu_iw_running = 0;
 			sgu_pipe_n = sgu_both_abs = sgu_beside_refused = 0;
@@ -2581,6 +2708,39 @@ sgu_q_enabled(void)
 	}
 	return sgu_q_on;
 }
+
+/*
+ * The queue's run-time switches (see sgu_tm and sgu_busyspin above): kern.hakios.sgu_tm, sgu_busyspin, sgu_spin_us,
+ * sgu_nap_us. arg2 is the largest value taken, and sgu_nap_us takes 10 at least. A change is said on the console.
+ */
+static int
+sgu_knob_sysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	uint32_t *knob = arg1;
+	int value = (int)*knob, error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < 0 || value > arg2) {
+		return EINVAL;
+	}
+	if (knob == &sgu_q_nap_us && value < 10) {
+		return EINVAL;
+	}
+	*knob = (uint32_t)value;
+	printf("STARLTE GPU QUEUE: kern.hakios.%s=%#x (from the next chain)%s\n", oidp->oid_name, value,
+	    knob == &sgu_tm && value && !sgu_irq_live ? ": the job interrupt is not attached (sgu_irq=1), so the GPU part is as the "
+	    "worker saw it" : "");
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_tm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sgu_tm, 1,
+    sgu_knob_sysctl, "I", "time each app chain's parts, a ten-second line (0 off)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_busyspin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sgu_busyspin, 50,
+    sgu_knob_sysctl, "I", "the worker's looks N us apart, spun rather than slept (0: delay(10), which sleeps on this port)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_spin_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sgu_q_spin_us, 2000,
+    sgu_knob_sysctl, "I", "the worker's looks before its first nap (boot-arg sgu_spin_us)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sgu_nap_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sgu_q_nap_us, 1000,
+    sgu_knob_sysctl, "I", "the worker's nap (boot-arg sgu_nap_us)");
 
 /* A chain into the queue: its number. */
 static uint64_t
