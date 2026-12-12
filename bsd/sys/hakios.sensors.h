@@ -39,8 +39,11 @@ struct hakios_sensor_sample {
 };
 
 #ifdef KERNEL
+#include <stdbool.h>
 void hakios_ssp_init(void);             /* boot-arg shub=N on the Galaxy S9: its sensor hub (also in sys/hakios.input.h) */
 void hakios_ssp_console(const char *arg); /* the USB console's "sensors" (hakios.dwc3.c) */
+/* the screen came on or went off (starlte_display_power.c): with shub_lcd= the hub is told on its thread's next turn */
+void hakios_ssp_screen(bool on);
 #endif
 
 #endif /* _SYS_HAKIOS_SENSORS_H_ */
