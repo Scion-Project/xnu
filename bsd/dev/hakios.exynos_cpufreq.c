@@ -145,6 +145,8 @@
  *                            boost nothing (0, or none: the screen changes nothing; docs/ios27/SLEEP.md stage 1)
  *   gov_off_ms=<ms>          the window while the screen is off and no boost holds (40 to 1000; 0, or none: as on)
  *   gov_off_after_s=<s>      how long the screen is off before gov_off_big_min= holds (10; at most 3600)
+ *   gov_off_log=<s>          with the screen off for 10 s: the summary line this often instead of cpufreq_gov_log= (never
+ *                            more often; at most 3600; 0, or none: as with the screen on; hakios.quiet_diag.h)
  *   gov_idle_big_min=<kHz>   the M3s' floor lowered to this (650000 at least; never raised) once no finger and no moving
  *                            frame has been seen for gov_idle_after_ms=, whatever the screen; today's floor again at the
  *                            look that sees either (0, or none: nothing changes; hakios.idle_big.h has the rule)
@@ -197,6 +199,7 @@
 #include "hakios.exynos_cpufreq_ceiling.h"
 #include "hakios.screen_off.h"          /* scion-kernel drivers/power/exynos, profiles/ios-27.copy */
 #include "hakios.idle_big.h"            /* the same */
+#include "hakios.quiet_diag.h"          /* the same */
 #include <sys/hakios.starlte_display_power.h>
 #include <sys/hakios.thermal_gov.h>
 #include <sys/hakios.exynos_tmu_driver.h>
@@ -334,6 +337,7 @@ static bool off_said;                   /* this file's thread: the screen-off ru
 /* nobody using the phone (hakios.idle_big.h has the rules): gov_idle_big_min=, gov_idle_after_ms=, gov_off_park=; 0 or
  * none: nothing changes. The rest is this file's thread's. */
 static uint32_t idle_big_min, idle_after_ms = IBIG_AFTER_MS_DEFAULT, off_park;
+static uint32_t off_log_s;              /* gov_off_log=: the summary's period in s while the screen is off (0: as on) */
 static uint64_t idle_used_last;         /* when a finger or a moving frame was last seen (0: not looked yet) */
 static bool idle_said;
 static struct ibig_park opark;
@@ -2308,7 +2312,9 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			__atomic_store_n(&m3off_seen_gen, gen, __ATOMIC_RELEASE);
 		}
 		ramp_check(now);
-		if (log_seconds != 0 && now - last_log >= log_every) {
+		/* (gov_off_log=: with the screen off the summary less often, hakios.quiet_diag.h; never more often than log_seconds) */
+		if (log_seconds != 0 && now - last_log >= (off_log_s == 0 ? log_every :
+		    second * qdiag_gov_log_s(log_seconds, off_log_s, starlte_display_is_off(), starlte_display_off_ms()))) {
 			last_log = now;
 			absolutetime_to_nanoseconds(now - start, &ns);
 			summary(ns / NSEC_PER_SEC);
@@ -2381,6 +2387,7 @@ hakios_exynos_cpufreq_gov_start(void)
 	(void)PE_parse_boot_argn("gov_idle_big_min", &idle_big_min, sizeof(idle_big_min));
 	(void)PE_parse_boot_argn("gov_idle_after_ms", &idle_after_ms, sizeof(idle_after_ms));
 	(void)PE_parse_boot_argn("gov_off_park", &off_park, sizeof(off_park));
+	(void)PE_parse_boot_argn("gov_off_log", &off_log_s, sizeof(off_log_s));
 	if (idle_big_min != 0 || off_park != 0) {
 		say("cpufreq_gov: gov_idle_big_min=%u (after %u ms with nothing in use) gov_off_park=%u (after %u s of the screen off; "
 		    "needs m3off=2 processor_exit=1)\n", idle_big_min, idle_after_ms, off_park, off_after_s);
