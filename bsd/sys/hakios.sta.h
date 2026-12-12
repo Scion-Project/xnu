@@ -64,7 +64,10 @@ struct hakios_sta_state {
 struct hakios_sta_quality {
 	int16_t rssi;                           /* dBm */
 	uint16_t tx_rate, rx_rate;              /* Mbit/s of the last frames each way; 0: none lately */
+	int16_t noise;                          /* dBm, the radio's noise floor on the channel; 0: not measured (nothing is
+	                                         * made up for it: the Apple80211 side then tells no noise and no SNR) */
 };
+#define HAKIOS_STA_QUALITY_NOISE 1             /* (the field above is there: the drivers' side of scion-kernel tests it) */
 
 #define HAKIOS_STA_CHANNEL_PASSIVE     1u      /* the radio may only listen there */
 #define HAKIOS_STA_CHANNEL_RADAR       2u      /* ... and has to look out for radar */
