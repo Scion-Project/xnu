@@ -409,10 +409,10 @@ static uint32_t sweet_fb_relbuf_sent;
  * any write prints the counts since the write before and starts again (0 stops counting).
  */
 extern "C" uint32_t sweet_fb_fi, sweet_fb_fi_when, sweet_fb_phase_on;
-extern "C" int32_t sweet_fb_fi_shift_us;
+extern "C" int32_t sweet_fb_fi_shift_us;            /* kern.hakios.sweetfb_fi_shift: Presentation_time moved by this (us) */
 extern "C" uint32_t sweet_fb_fifo;                   /* kern.hakios.sweetfb_fifo: 1 queue one swap behind the pending one; 2 release a frame when the next one is shown */
 static uint32_t sweet_fb_onscreen;                   /* sweetfb_fifo&2: the swap on the panel, not yet released */
-static uint64_t sweet_fb_onscreen_tick;            /* kern.hakios.sweetfb_fi_shift: Presentation_time moved by this (us) */
+static uint64_t sweet_fb_onscreen_tick;             /* sweetfb_fifo&2: the tick it was shown at */
 extern "C" uint64_t sweet_fb_phase_bins[16], sweet_fb_phase_replaced, sweet_fb_phase_fi, sweet_fb_phase_ticks;
 static uint64_t sweet_fb_last_tick;             /* due time of the last refresh tick (mach_absolute_time) */
 static uint64_t sweet_fb_tick_due;              /* sweetspeed&1024: the due time of the next tick */
