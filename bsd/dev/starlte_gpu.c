@@ -1172,6 +1172,16 @@ sweet_fb_fi_shift_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 	__atomic_store_n(&sweet_fb_fi_shift_us, (int32_t)value, __ATOMIC_RELEASE);
 	return 0;
 }
+/*
+ * kern.hakios.sweetfb_fifo=N (0 by default), bits: 1 a swap that comes while the frame before it is not yet shown waits behind it
+ * and is shown at the tick after (two deep; a third swap replaces the queued one), instead of replacing it or holding the
+ * swap call (kern.hakios.sweetfb_hold); 2 a frame's buffers are released (relbuf info) when the next frame is shown, as a
+ * panel does, instead of as soon as they were copied (3 refreshes with no newer frame release it anyway).
+ * iOS's own back-pressure is the release: the window server's third frame waits for the first one's.
+ */
+uint32_t sweet_fb_fifo;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sweetfb_fifo, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_fb_fifo, 0,
+    "1: queue a swap behind an unshown frame (FIFO, two deep); 2: release a frame when the next one is shown");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_fi_shift, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     sweet_fb_fi_shift_sysctl, "I", "Presentation_time moved by this many microseconds (with sweetfb_fi_when=1)");
 

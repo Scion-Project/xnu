@@ -409,7 +409,10 @@ static uint32_t sweet_fb_relbuf_sent;
  * any write prints the counts since the write before and starts again (0 stops counting).
  */
 extern "C" uint32_t sweet_fb_fi, sweet_fb_fi_when, sweet_fb_phase_on;
-extern "C" int32_t sweet_fb_fi_shift_us;            /* kern.hakios.sweetfb_fi_shift: Presentation_time moved by this (us) */
+extern "C" int32_t sweet_fb_fi_shift_us;
+extern "C" uint32_t sweet_fb_fifo;                   /* kern.hakios.sweetfb_fifo: 1 queue one swap behind the pending one; 2 release a frame when the next one is shown */
+static uint32_t sweet_fb_onscreen;                   /* sweetfb_fifo&2: the swap on the panel, not yet released */
+static uint64_t sweet_fb_onscreen_tick;            /* kern.hakios.sweetfb_fi_shift: Presentation_time moved by this (us) */
 extern "C" uint64_t sweet_fb_phase_bins[16], sweet_fb_phase_replaced, sweet_fb_phase_fi, sweet_fb_phase_ticks;
 static uint64_t sweet_fb_last_tick;             /* due time of the last refresh tick (mach_absolute_time) */
 static uint64_t sweet_fb_tick_due;              /* sweetspeed&1024: the due time of the next tick */
@@ -504,6 +507,11 @@ public:
 #endif
 	uint64_t      fPendingSeq;                          /* the last GPU chain queued when it came (STARLTE, sweetspeed&262144) */
 	bool          fDirty;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	uint8_t       fQueued[SWEET_FB_SWAP_REC_MAX];       /* kern.hakios.sweetfb_fifo&1: the swap after fPending, shown at the tick after */
+	uint64_t      fQueuedSeq;
+	bool          fQDirty;
+#endif
 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
 #if defined(ARM64_BOARD_CONFIG_A5XELTE)
 	bool          fPerfLog;       /* A5-only copy timing; never on the donor */
@@ -968,12 +976,29 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			recSeq = fb->fPendingSeq;
 			fb->fDirty = false;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
+			if (fb->fQDirty) {
+				/* sweetfb_fifo&1: the next swap in line becomes the pending one, for the next tick */
+				memcpy(fb->fPending, fb->fQueued, SWEET_FB_SWAP_REC_MAX);
+				fb->fPendingSeq = fb->fQueuedSeq;
+				fb->fQDirty = false;
+				fb->fDirty = true;
+			}
 			IOLockWakeup(fb->fLock, &fb->fDirty, false);    /* kern.hakios.sweetfb_hold: a swap waiting for this */
 #endif
 		}
 	}
 	IOLockUnlock(fb->fLock);
 	uint64_t fi_fence = 0;  /* sweetfb_frameinfo: when this frame's chains were seen done */
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (rec == NULL && sweet_fb_onscreen != 0 && count - sweet_fb_onscreen_tick >= 3) {
+		/* sweetfb_fifo&2: no newer frame for 3 refreshes: release the one on the glass anyway (it was copied out) */
+		uint32_t id = sweet_fb_onscreen;
+		sweet_fb_onscreen = 0;
+		if (sweet_fb_relbuf) {
+			fb->relbuf(id);
+		}
+	}
+#endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	{
 		/* kern.hakios.sweetfb_dpp: off at the next tick; a write of 1 lets a DPP that gave itself up try again */
@@ -1046,7 +1071,25 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			fb->frameInfo(sweet_fb_swap_id(rec), presented, fi_fence);
 		}
 		if (sweet_fb_relbuf) {
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+			uint32_t id = sweet_fb_swap_id(rec);
+			if ((__atomic_load_n(&sweet_fb_fifo, __ATOMIC_RELAXED) & 2) != 0) {
+				/* sweetfb_fifo&2: as a panel does, a frame is released when the next one replaces it on the glass */
+				if (sweet_fb_onscreen != 0 && sweet_fb_onscreen != id) {
+					fb->relbuf(sweet_fb_onscreen);
+				}
+				sweet_fb_onscreen = id;
+				sweet_fb_onscreen_tick = count;
+			} else {
+				if (sweet_fb_onscreen != 0 && sweet_fb_onscreen != id) {
+					fb->relbuf(sweet_fb_onscreen);  /* switched off with one still held */
+				}
+				sweet_fb_onscreen = 0;
+				fb->relbuf(id);
+			}
+#else
 			fb->relbuf(sweet_fb_swap_id(rec));
+#endif
 		}
 		if (sweet_fb_prof) {
 			uint64_t done = mach_absolute_time();
@@ -1504,6 +1547,24 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 				(void)__atomic_add_fetch(&sweet_fb_hold_timeouts, 1, __ATOMIC_RELAXED);
 			}
 		}
+	}
+#endif
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (fDirty && (__atomic_load_n(&sweet_fb_fifo, __ATOMIC_RELAXED) & 1) != 0 && !sweet_fb_nowait && !fPowerOff) {
+		/* sweetfb_fifo&1: a frame not yet shown is kept; this one waits behind it, shown at the tick after (FIFO, two deep);
+		 * only a third swap before that tick replaces the queued one */
+		uint32_t qreplaced = fQDirty ? sweet_fb_swap_id(fQueued) : 0;
+		if (qreplaced != 0 && sweet_fb_phase_on) {
+			(void)__atomic_add_fetch(&sweet_fb_phase_replaced, 1, __ATOMIC_RELAXED);
+		}
+		memcpy(fQueued, rec, SWEET_FB_SWAP_REC_MAX);
+		fQueuedSeq = seq;
+		fQDirty = true;
+		IOLockUnlock(fLock);
+		if (sweet_fb_relbuf && qreplaced != 0) {
+			relbuf(qreplaced);
+		}
+		return;
 	}
 #endif
 	uint32_t replaced = fDirty ? sweet_fb_swap_id(fPending) : 0;
