@@ -60,6 +60,7 @@ EXPORT_MD_LIST = \
 	sweet_m3off.h \
 	sweet_prof.h \
 	sweet_speed.h \
+	sweet_cntfrq.h \
 	asm.h \
 	speculation.h \
 	static_if.h \

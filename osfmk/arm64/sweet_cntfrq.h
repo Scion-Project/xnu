@@ -117,6 +117,10 @@ bool sweet_cntfrq_force_trap(void);
  */
 bool sweet_cntfrq_try_emulate(arm_saved_state_t *state, uint64_t esr);
 
+/* How many EL0 reads of each register were emulated (sweet_cntfrq.c); bsd/dev/starlte_cntfrq.c shows them as
+ * kern.sweet_cnt_{frq,vct,pct}. */
+extern uint64_t sweet_cnt_frq, sweet_cnt_vct, sweet_cnt_pct;
+
 #endif /* KERNEL */
 
 #ifdef __cplusplus
