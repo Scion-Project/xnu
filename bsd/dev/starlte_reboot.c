@@ -2,7 +2,7 @@
  * The Galaxy S9's (STARLTE, Exynos 9810) ways out of a boot, and the traces they leave for TWRP: the PMU reset into
  * recovery or into the system (INFORM2/INFORM3 + SWRESET), power-off by PS_HOLD, the ramoops pmsg ring at 0xFED14000
  * that TWRP shows as /sys/fs/pstore/pmsg-ramoops-0, and the boot-args that use them: sweetreboot= (a reset after N
- * seconds, and every panic's), sweethalt= (iOS's own restart and power-off), sweetwdog= (a hang watchdog), scionup=
+ * seconds, and every panic's), sweetpanic= (every panic's reset alone), sweethalt= (iOS's own restart and power-off), sweetwdog= (a hang watchdog), scionup=
  * (the loader's boot record marked when user space is up).
  *
  * Contract: <sys/hakios.starlte_reboot.h> for the warm restart's notes into the pmsg ring; starlte_reboot_priv.h for
@@ -42,6 +42,12 @@
  * 0xFED14000 ("DBGC" sig/start/size, as the loader and the woa UEFI write it),
  * which TWRP shows as /sys/fs/pstore/pmsg-ramoops-0, then the reset. Both
  * mappings are made at boot: nothing may be mapped inside a panic.
+ *
+ * Boot-arg sweetpanic=1: that way out of a panic without sweetreboot's reset after N seconds (sweetwdog= arms it too).
+ * sweetreboot=86400 on the built-in line (osfmk/arm/arm_init.c) has been the only thing that armed it on a phone,
+ * which is why a line without sweetreboot (9 November) left a panicked phone on screen until someone held the keys,
+ * and why every boot went back to TWRP after a day; sweetpanic=1 keeps the first without the second
+ * (docs/ios27/SLEEP.md in scion-kernel). Off by default: nothing changes until a line names it.
  */
 #define STARLTE_PMU_PA          0x14060000
 #define STARLTE_PMSG_PA         0xFED14000
@@ -175,7 +181,7 @@ starlte_reboot_setup(void)
 		sweet_panic_hook = starlte_panic_to_recovery;
 	}
 	printf("HEROLTE LOG: sweetreboot armed (PMU %p, pmsg %p, panics reset too)\n",
-	    starlte_pmu_va, starlte_pmsg_va);
+	    starlte_pmu_va, starlte_pmsg_va);       /* (the same line for sweetpanic= and sweetwdog=: logs are read for it) */
 }
 
 bool
@@ -306,9 +312,13 @@ SYSCTL_PROC(_kern, OID_AUTO, sweethalt_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
 static void
 starlte_reboot_early(void)
 {
-	uint32_t secs = 0;
-	if (PE_parse_boot_argn("sweetreboot", &secs, sizeof(secs)) && secs != 0) {
+	uint32_t secs = 0, panics = 0;
+	(void)PE_parse_boot_argn("sweetpanic", &panics, sizeof(panics));
+	if ((PE_parse_boot_argn("sweetreboot", &secs, sizeof(secs)) && secs != 0) || panics != 0) {
 		starlte_reboot_setup();
+		if (secs == 0) {
+			printf("HEROLTE LOG: sweetpanic=%u: a panic resets into TWRP with its log in pmsg; no timed reset\n", panics);
+		}
 	} else {
 		/* The USB console's "return" resets through the PMU too (starlte_reboot_recovery): mapped here, at boot, with
 		 * or without sweetreboot, so that a command line without it still has its way out (9 Nov: a test cmdline
