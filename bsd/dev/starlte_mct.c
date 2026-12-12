@@ -8,7 +8,10 @@
  *       Nothing is written. If the counter does not run, it says so and leaves it.
  *   2   the same, then one comparator match: only if the counter runs at the expected rate and global comparator 3 is
  *       not armed and has no interrupt enabled, it is set 100 ms ahead and armed (no interrupt, no auto-reload), the
- *       match flag is watched for 200 ms, and G_TCON is put back as it was with the flag cleared. Refused otherwise.
+ *       value and G_TCON are read back, the match flag is watched for 200 ms, the counter is read again to tell a
+ *       comparator that did not latch G_INT_CSTAT without G_INT_ENB from one that was never armed or a stopped counter,
+ *       and comparator 3's bits in G_TCON are put back as they were (START stays set) with the flag cleared. Refused
+ *       otherwise.
  *
  * kern.hakios.mct_stats has the last result as text. The rules (the counter's read, the rate, what arming may touch)
  * are scion-kernel's hakios.exynos_mct.h, tested on a host. No interrupt is taken here: wiring SPIs 466 to 469 belongs
@@ -33,7 +36,7 @@
 static LCK_GRP_DECLARE(starlte_mct_grp, "starlte_mct");
 static LCK_MTX_DECLARE(starlte_mct_lock, &starlte_mct_grp);
 static volatile uint32_t *starlte_mct_va;
-static char starlte_mct_last[512] = "no test run yet (sysctl kern.hakios.mct_test=1)";
+static char starlte_mct_last[768] = "no test run yet (sysctl kern.hakios.mct_test=1)";
 
 static uint32_t
 mct_rd(uint32_t off)
@@ -120,8 +123,10 @@ starlte_mct_run(int mode)
 			(void)scnprintf(starlte_mct_last + n, sizeof(starlte_mct_last) - n,
 			    "; comparator %u test refused (the counter not as expected, or the comparator in use)", MCT_TEST_COMP);
 		} else {
-			uint64_t comp = mct_comp_after(c1, want_hz, 100), start = mct_now_ns(), at = 0;
-			bool landed;
+			uint64_t comp = mct_comp_after(c1, want_hz, 100), start = mct_now_ns(), at = 0, comp_read, c2 = 0;
+			uint32_t tcon_read;
+			bool landed, ok2;
+			enum mct_match verdict;
 
 			mct_wr(MCT_G_INT_CSTAT, 1u << MCT_TEST_COMP);          /* (a stale flag) */
 			mct_wr(MCT_G_COMP_L(MCT_TEST_COMP), (uint32_t)comp);
@@ -130,19 +135,26 @@ starlte_mct_run(int mode)
 			landed = mct_landed(MCT_G_WSTAT_COMP_U(MCT_TEST_COMP)) && landed;
 			mct_wr(MCT_G_TCON, mct_tcon_arm(tcon, MCT_TEST_COMP));
 			landed = mct_landed(MCT_G_WSTAT_TCON) && landed;
+			comp_read = ((uint64_t)mct_rd(MCT_G_COMP_U(MCT_TEST_COMP)) << 32) |
+			    mct_rd(MCT_G_COMP_L(MCT_TEST_COMP));
+			tcon_read = mct_rd(MCT_G_TCON);
 			for (int i = 0; i < 200 && at == 0; i++) {
 				delay(1000);
 				if (mct_rd(MCT_G_INT_CSTAT) & (1u << MCT_TEST_COMP)) {
 					at = mct_now_ns() - start;
 				}
 			}
+			ok2 = mct_count(&c2);
+			verdict = mct_match_verdict(at != 0, comp, comp_read, tcon_read, MCT_TEST_COMP, ok2 ? c2 : 0);
 			mct_wr(MCT_G_TCON, mct_tcon_disarm(mct_rd(MCT_G_TCON), tcon, MCT_TEST_COMP));
 			(void)mct_landed(MCT_G_WSTAT_TCON);
 			mct_wr(MCT_G_INT_CSTAT, 1u << MCT_TEST_COMP);
 			(void)scnprintf(starlte_mct_last + n, sizeof(starlte_mct_last) - n,
-			    "; comparator %u set 100 ms ahead (writes %s): %s after %llu us; tcon back to %#x", MCT_TEST_COMP,
-			    landed ? "landed" : "NOT seen to land", at != 0 ? "matched" : "NO match in 200 ms",
-			    (unsigned long long)(at / 1000), mct_rd(MCT_G_TCON));
+			    "; comparator %u set %#llx (writes %s, read back %#llx tcon %#x): %s after %llu us "
+			    "(count %s%#llx); tcon back to %#x", MCT_TEST_COMP, (unsigned long long)comp,
+			    landed ? "landed" : "NOT seen to land", (unsigned long long)comp_read, tcon_read,
+			    mct_match_name(verdict), (unsigned long long)(at / 1000), ok2 ? "" : "unreadable/",
+			    (unsigned long long)c2, mct_rd(MCT_G_TCON));
 		}
 	}
 	printf("STARLTE MCT: test %d: %s\n", mode, starlte_mct_last);
