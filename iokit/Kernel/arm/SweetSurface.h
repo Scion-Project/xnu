@@ -40,6 +40,7 @@ public:
 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 	bool                      prepared;     /* memory is a client's own, wired by prepare() */
+	bool                      mfcFrame;     /* memory is one piece below 4 GB: a frame the video codec block decodes into (mfc=5) */
 	/* memory is a snapshot of a client's own that could not be wired (sweet_surface_wrap_memory): where it came from */
 	task_t                    snapTask;
 	uint64_t                  snapAddress, snapSize;

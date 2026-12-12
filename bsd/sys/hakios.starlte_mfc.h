@@ -5,10 +5,41 @@
 #define _SYS_HAKIOS_STARLTE_MFC_H_
 
 #include <sys/cdefs.h>
+#include <stdint.h>
 
 __BEGIN_DECLS
 
-void starlte_mfc_init(void);            /* boot-arg mfc=1|2|3: a look, the block on, its firmware started; else nothing */
+void starlte_mfc_init(void);            /* boot-arg mfc=1 to 5: a look, the block on, its firmware started, a self-test, the device */
+
+/* stage 2 (bsd/dev/starlte_mfc_dec.c): decoding, over a firmware that runs. `sessions`: the part of the window a session may use. */
+struct starlte_mfc_block {
+	volatile uint8_t *regs;         /* the block's registers */
+	uint8_t *window;                /* the window, mapped write-combined */
+	uint64_t window_at, window_bytes;
+	uint32_t sessions, sessions_bytes;
+};
+void starlte_mfc_decoder(const struct starlte_mfc_block *block, uint32_t steps);
+
+/*
+ * A client's IOSurface as a frame the block decodes into (iokit/Kernel/arm/SweetSurface.cpp): made with the property
+ * HAKIOS_MFC_FRAME_KEY under mfc=5, its memory one piece below 4 GB.
+ */
+#define HAKIOS_MFC_FRAME_KEY    "HakiosMFCFrame"
+struct sweet_mfc_frame {
+	void *hold;                     /* until sweet_mfc_frame_done() */
+	uint8_t *memory;                /* the whole surface in the kernel's address space (cached: see starlte_mfc_dec.c) */
+	uint32_t bytes;
+	uint64_t y, uv;                 /* the planes, physical */
+	uint32_t y_offset, uv_offset;   /* and in `memory` */
+	uint32_t y_room, uv_room;       /* bytes from each plane's start that are the surface's */
+	uint32_t y_stride, uv_stride;
+	uint32_t width, height, format;
+};
+int sweet_mfc_frame(uint32_t surface, struct sweet_mfc_frame *frame);
+void sweet_mfc_frame_written(void *hold);
+void sweet_mfc_frame_done(void *hold);
+void *sweet_mfc_test_memory(uint32_t bytes, uint8_t **memory, uint64_t *at);
+void sweet_mfc_test_memory_free(void *handle);
 
 __END_DECLS
 
