@@ -395,7 +395,28 @@ static uint32_t sweet_fb_relbuf_sent;
  * done, STARLTE only). Selector 74 lists them, 73 takes a client's mask, and each shown swap goes to every client that
  * asked as notification type 3. Without it: no key (selector 74 answers a count of 0, as before) and nothing sent.
  */
-static uint32_t sweet_fb_fi, sweet_fb_fi_sent;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+/*
+ * STARLTE: also switchable while the system runs (bsd/dev/starlte_gpu.c; off by default, as the boot-arg):
+ * kern.hakios.sweetfb_frameinfo=N the same N (the window server reads the key list once, at its launch: restart it);
+ * kern.hakios.sweetfb_fi_when: what Presentation_time says. 0: when the present of the swap finished (the first
+ * version); 1: the refresh tick that took the swap (its due time on the 60 Hz grid). CoreAnimation's window server
+ * (24A446 QuartzCore, read: IOMFBServer::frame_info_callback -> IOMFBDisplay::add_timing -> the timings whose
+ * last presentation time IOMFBServer::timer_callback hands to CADisplayTimerAlignPhase on every tick of its render
+ * timer) aligns the phase of its own 60 Hz render timer with those times. 1 gives it the tick's own grid; the
+ * present's end moves with the GPU wait of each frame (0 to 17 ms).
+ * kern.hakios.sweetfb_phase=1: count each swap by when it came back against the last tick (16 bins of 1/16 refresh);
+ * any write prints the counts since the write before and starts again (0 stops counting).
+ */
+extern "C" uint32_t sweet_fb_fi, sweet_fb_fi_when, sweet_fb_phase_on;
+extern "C" uint64_t sweet_fb_phase_bins[16], sweet_fb_phase_replaced, sweet_fb_phase_fi, sweet_fb_phase_ticks;
+static uint64_t sweet_fb_last_tick;             /* due time of the last refresh tick (mach_absolute_time) */
+static uint64_t sweet_fb_tick_due;              /* sweetspeed&1024: the due time of the next tick */
+#else
+static uint32_t sweet_fb_fi;
+static const uint32_t sweet_fb_fi_when = 0;
+#endif
+static uint32_t sweet_fb_fi_sent;
 /*
  * sweetfb_cav=1 (default off): CoreAnimation pacing aids for iOS 27.
  * iOS 27 backboardd does not pace on IOMFB vsync (type 5) or FrameInfo (type 3): IOMFBServer
@@ -828,6 +849,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	AppleCLCD *fb = (AppleCLCD *)owner;
 	uint64_t now = mach_absolute_time();
 	uint64_t count = ++fb->fVsyncCount;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	/* the tick's place on the 60 Hz grid (sweetspeed&1024's deadline; else when it woke) */
+	uint64_t due = sweet_fb_tick_due != 0 && sweet_fb_tick_due <= now ? sweet_fb_tick_due : now;
+	__atomic_store_n(&sweet_fb_last_tick, due, __ATOMIC_RELEASE);
+	if (sweet_fb_phase_on) {
+		(void)__atomic_add_fetch(&sweet_fb_phase_ticks, 1, __ATOMIC_RELAXED);
+	}
+#endif
 	if (sweet_fb_cav && (count % 60) == 0) {
 		uint32_t n = __atomic_exchange_n(&sweet_fb_cav_swaps, 0, __ATOMIC_RELAXED);
 		IOLog("SWEET FB CAV: %u swaps/s, CA power %s\n", n,
@@ -999,7 +1028,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		sweet_fb_trace_event('P', 0);
 #endif
 		if (sweet_fb_fi) {
-			fb->frameInfo(sweet_fb_swap_id(rec), mach_continuous_time(), fi_fence);
+			uint64_t presented = mach_continuous_time();
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+			if (sweet_fb_fi_when == 1) {
+				/* the tick that took it, in mach_continuous_time's clock (IOMFB moves it back to mach_absolute_time's) */
+				presented = due + (presented - mach_absolute_time());
+			}
+#endif
+			fb->frameInfo(sweet_fb_swap_id(rec), presented, fi_fence);
 		}
 		if (sweet_fb_relbuf) {
 			fb->relbuf(sweet_fb_swap_id(rec));
@@ -1142,6 +1178,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		if (next <= t + interval / 8) {
 			next = t + interval / 8;        /* late (a long present): no burst, just the next one soon */
 		}
+		sweet_fb_tick_due = next;
 		sender->wakeAtTime(next);
 		return;
 	}
@@ -1185,6 +1222,11 @@ AppleCLCD::frameInfo(uint32_t swapId, uint64_t presented, uint64_t fence)
 		}
 	}
 	IOLockUnlock(fLock);
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (sent != 0 && sweet_fb_phase_on) {
+		(void)__atomic_add_fetch(&sweet_fb_phase_fi, 1, __ATOMIC_RELAXED);
+	}
+#endif
 	if (sent != 0 && (++sweet_fb_fi_sent <= 3 || (sweet_fb_fi_sent % 1000) == 0)) {
 		IOLog("SWEET FB: frame info for swap %u: mask %#llx, %u values (%u sent)\n", swapId, said, sent - 2,
 		    sweet_fb_fi_sent);
@@ -1394,6 +1436,18 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 #endif
 	sweet_fb_trace_event('R', sweet_fb_swap_id(rec));
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (sweet_fb_phase_on) {
+		/* kern.hakios.sweetfb_phase: where in the tick interval this swap came back */
+		static uint64_t refresh;
+		uint64_t lt = __atomic_load_n(&sweet_fb_last_tick, __ATOMIC_ACQUIRE), r = mach_absolute_time();
+		if (refresh == 0) {
+			nanoseconds_to_absolutetime(16666667ULL, &refresh);
+		}
+		if (lt != 0 && r >= lt) {
+			uint64_t bin = (r - lt) * 16 / refresh;
+			(void)__atomic_add_fetch(&sweet_fb_phase_bins[bin > 15 ? 15 : bin], 1, __ATOMIC_RELAXED);
+		}
+	}
 	__atomic_store_n(&sweet_fb_dp.last_swap, sweet_fb_swap_id(rec), __ATOMIC_RELAXED);
 	if (sweet_fb_dpp_want || sweet_fb_dp.tried) {
 		/* (one window server: its swaps do not race each other) */
@@ -1445,6 +1499,11 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 	}
 #endif
 	uint32_t replaced = fDirty ? sweet_fb_swap_id(fPending) : 0;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (replaced != 0 && sweet_fb_phase_on) {
+		(void)__atomic_add_fetch(&sweet_fb_phase_replaced, 1, __ATOMIC_RELAXED);
+	}
+#endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	if (sweet_fb_nowait) {
 		(void)sfp_swap(&fPres, sweet_fb_swap_id(rec), seq);
