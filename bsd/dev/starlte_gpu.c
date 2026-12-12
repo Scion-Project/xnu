@@ -1150,6 +1150,32 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, sweetfb_fi_when, CTLFLAG_RW | CTLFLAG_LOCKED
     "Presentation_time: 0 the present's end, 1 the due time of the tick that took the swap");
 
 /*
+ * kern.hakios.sweetfb_fi_shift=US (0 by default, -15000..15000): with sweetfb_fi_when=1, each Presentation_time is moved by US
+ * microseconds. CoreAnimation starts each render at the presentation grid it was given, so -N makes its swaps come back N us
+ * earlier against our ticks (a light frame then makes the tick right after it instead of the one after that). Later than
+ * now is refused by the window server, so positive values only make sense small.
+ */
+int32_t sweet_fb_fi_shift_us;
+static int
+sweet_fb_fi_shift_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)__atomic_load_n(&sweet_fb_fi_shift_us, __ATOMIC_RELAXED), error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < -15000 || value > 15000) {
+		return EINVAL;
+	}
+	printf("SWEET FB: kern.hakios.sweetfb_fi_shift=%d us (was %d)\n", value, sweet_fb_fi_shift_us);
+	__atomic_store_n(&sweet_fb_fi_shift_us, (int32_t)value, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_fi_shift, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sweet_fb_fi_shift_sysctl, "I", "Presentation_time moved by this many microseconds (with sweetfb_fi_when=1)");
+
+/*
  * kern.hakios.sweetfb_phase=1: count every swap by where in the tick interval it came back (16 bins of 1/16 of a refresh,
  * from the due time of the last tick), plus swaps that replaced a frame no tick had taken, frame infos sent and ticks.
  * Any write prints the counts since the write before and starts again; 0 stops counting.
@@ -1174,9 +1200,9 @@ sweet_fb_phase_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	uint64_t fi = __atomic_exchange_n(&sweet_fb_phase_fi, 0, __ATOMIC_RELAXED);
 	uint64_t tk = __atomic_exchange_n(&sweet_fb_phase_ticks, 0, __ATOMIC_RELAXED);
 	printf("A5XELTE FB phase: %llu swaps, by 1/16 refresh after the tick: %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu "
-	    "%llu %llu %llu %llu %llu %llu; replaced %llu; frame infos %llu; ticks %llu (fi %u when %u hold %u)\n", n, b[0], b[1],
+	    "%llu %llu %llu %llu %llu %llu; replaced %llu; frame infos %llu; ticks %llu (fi %u when %u shift %d hold %u)\n", n, b[0], b[1],
 	    b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], rp, fi, tk, sweet_fb_fi,
-	    sweet_fb_fi_when, sweet_fb_hold_us);
+	    sweet_fb_fi_when, sweet_fb_fi_shift_us, sweet_fb_hold_us);
 	__atomic_store_n(&sweet_fb_phase_on, value != 0, __ATOMIC_RELEASE);
 	return 0;
 }

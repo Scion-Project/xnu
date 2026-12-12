@@ -409,6 +409,7 @@ static uint32_t sweet_fb_relbuf_sent;
  * any write prints the counts since the write before and starts again (0 stops counting).
  */
 extern "C" uint32_t sweet_fb_fi, sweet_fb_fi_when, sweet_fb_phase_on;
+extern "C" int32_t sweet_fb_fi_shift_us;            /* kern.hakios.sweetfb_fi_shift: Presentation_time moved by this (us) */
 extern "C" uint64_t sweet_fb_phase_bins[16], sweet_fb_phase_replaced, sweet_fb_phase_fi, sweet_fb_phase_ticks;
 static uint64_t sweet_fb_last_tick;             /* due time of the last refresh tick (mach_absolute_time) */
 static uint64_t sweet_fb_tick_due;              /* sweetspeed&1024: the due time of the next tick */
@@ -1033,6 +1034,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			if (sweet_fb_fi_when == 1) {
 				/* the tick that took it, in mach_continuous_time's clock (IOMFB moves it back to mach_absolute_time's) */
 				presented = due + (presented - mach_absolute_time());
+				int32_t shift = __atomic_load_n(&sweet_fb_fi_shift_us, __ATOMIC_RELAXED);
+				if (shift != 0) {
+					/* earlier times move CoreAnimation's render timer earlier against our ticks, by the same amount */
+					uint64_t by;
+					nanoseconds_to_absolutetime((uint64_t)(shift < 0 ? -(int64_t)shift : shift) * 1000ULL, &by);
+					presented = shift < 0 ? presented - by : presented + by;
+				}
 			}
 #endif
 			fb->frameInfo(sweet_fb_swap_id(rec), presented, fi_fence);
