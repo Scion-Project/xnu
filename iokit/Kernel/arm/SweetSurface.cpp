@@ -91,6 +91,8 @@ static uint64_t      sweet_surface_low;         /* of those, bytes of the video 
 
 OSDefineMetaClassAndStructors(SweetSurface, OSObject);
 
+static void sweet_mfc_pool_back(IOMemoryDescriptor *memory);
+
 void
 SweetSurface::free()
 {
@@ -103,6 +105,9 @@ SweetSurface::free()
 	OSSafeReleaseNULL(kernelMap);
 	if (prepared && memory != NULL) {
 		memory->complete();
+	}
+	if (mfcFrame && memory != NULL) {
+		sweet_mfc_pool_back(memory);
 	}
 	OSSafeReleaseNULL(memory);
 	OSSafeReleaseNULL(state);
@@ -206,9 +211,16 @@ sweet_surface_put(SweetSurface *s)
  * the VM as extra RAM), and the VM hands out a piece of it only on a kernel booted with lowmem=1 (osfmk/vm/vm_resident.c,
  * vm_page_find_contiguous). Without lowmem=1 IOKit gives nothing below 4 GB, and says so: mfc=4's second pass then
  * reports no memory, mfc=5 makes no device, and video stays in software. So the hardware path needs both: lowmem=1 mfc=5.
- * (The other ways were weighed in docs/ios27/VIDEO.md of scion-kernel: a carve-out for frames costs its RAM for good,
- * copying out of the 32 MB window costs the CPU time the block is there to save and cannot hold 1080p's frames, and the
- * block's SysMMUs, which would lift the limit, are the next hardening step.)
+ *
+ * When. The VM has a piece of a frame's size below 4 GB only early in boot: minutes later the low bank is too broken up
+ * by wired pages (phone 2, 13 Dec 2026: four minutes after boot 1 MB in one piece was had, 2 MB and 4 MB were not). So
+ * under mfc=5 this driver takes the frames' pool when it starts (hakios.mfc_session.h: MFC_POOL_PIECES pieces of
+ * MFC_POOL_PIECE bytes, 56 MB, the price of mfc=5) and a frame that fits a piece gets one of them, zeroed; any other
+ * frame is asked of the VM there and then, as before. A piece is the pool's for good: a frame's surface holds one more
+ * reference, and a piece that comes back with a reference besides those two (somebody still maps it) leaves the pool.
+ * (The other ways were weighed in docs/ios27/VIDEO.md of scion-kernel: a carve-out in the device tree costs its RAM
+ * with mfc=5 off too, copying out of the 32 MB window costs the CPU time the block is there to save and cannot hold
+ * 1080p's frames, and the block's SysMMUs, which would lift the limit and give the pool's RAM back, are the next step.)
  */
 static bool
 sweet_mfc_frames_wanted(void)
@@ -221,13 +233,100 @@ sweet_mfc_frames_wanted(void)
 	return wanted > 0;
 }
 
+#define SWEET_MFC_POOL_MAX      32
+static IOBufferMemoryDescriptor *sweet_mfc_pool[SWEET_MFC_POOL_MAX];
+static IOLock *sweet_mfc_pool_lock;
+static uint32_t sweet_mfc_pool_told;
+
+/* at the root's start, under mfc=5 only: the pieces, each one piece below 4 GB (IOKit gives no other, or none) */
+static void
+sweet_mfc_pool_start(void)
+{
+	uint32_t want = 0, had = 0;
+	const uint32_t each = starlte_mfc_pool_piece(&want);
+	uint64_t first = 0;
+
+	if (sweet_mfc_pool_lock != NULL || (sweet_mfc_pool_lock = IOLockAlloc()) == NULL) {
+		return;
+	}
+	for (; had < want && had < SWEET_MFC_POOL_MAX; had++) {
+		IOByteCount piece = 0;
+		IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, each, 0x00000000FFFFF000ull);
+		const uint64_t at = mem != NULL ? mem->getPhysicalSegment(0, &piece, kIOMemoryMapperNone) : 0;
+		if (mem == NULL || at == 0 || piece < each || at + each > 0x100000000ull) {
+			OSSafeReleaseNULL(mem);
+			break;
+		}
+		sweet_mfc_pool[had] = mem;
+		first = had == 0 ? at : first;
+	}
+	IOLockLock(sweet_mfc_pool_lock);
+	starlte_mfc_pool_set(had);
+	IOLockUnlock(sweet_mfc_pool_lock);
+	IOLog("SWEET SURF: mfc=5: the frames' pool: %u of %u pieces of %u KB below 4 GB (the first at %#llx)%s\n", had, want,
+	    each >> 10, first, had < want ? ": the VM had no more (lowmem=1 on the line?); larger video stays in software" : "");
+}
+
+static IOBufferMemoryDescriptor *
+sweet_mfc_pool_take(uint32_t bytes)
+{
+	IOBufferMemoryDescriptor *mem = NULL;
+	int piece = -1;
+
+	if (sweet_mfc_pool_lock == NULL) {
+		return NULL;
+	}
+	IOLockLock(sweet_mfc_pool_lock);
+	piece = starlte_mfc_pool_take(bytes);
+	if (piece >= 0 && piece < SWEET_MFC_POOL_MAX && sweet_mfc_pool[piece] != NULL) {
+		mem = sweet_mfc_pool[piece];
+		mem->retain();          /* the surface's; the pool keeps its own */
+	}
+	IOLockUnlock(sweet_mfc_pool_lock);
+	if (mem != NULL) {
+		mem->setLength(round_page(bytes));
+		bzero(mem->getBytesNoCopy(), round_page(bytes));        /* the last frame in it was somebody else's */
+	}
+	return mem;
+}
+
+/* a frame's memory as its surface goes (the surface's own release follows): a pool's piece goes back to the pool */
+static void
+sweet_mfc_pool_back(IOMemoryDescriptor *memory)
+{
+	if (sweet_mfc_pool_lock == NULL) {
+		return;
+	}
+	IOLockLock(sweet_mfc_pool_lock);
+	for (uint32_t i = 0; i < SWEET_MFC_POOL_MAX; i++) {
+		if (sweet_mfc_pool[i] != NULL && sweet_mfc_pool[i] == memory) {
+			/* the pool's reference and the surface's; one more is a mapping somebody still has */
+			const bool mapped = memory->getRetainCount() > 2;
+			if (starlte_mfc_pool_give(i, mapped) && mapped) {
+				sweet_mfc_pool[i] = NULL;
+				memory->release();              /* the pool's: the piece is freed when the last mapping goes */
+				if (sweet_mfc_pool_told++ < 8) {
+					IOLog("SWEET SURF: mfc=5: piece %u of the frames' pool came back still mapped: out of the pool "
+					    "(%u are left free)\n", i, starlte_mfc_pool_free());
+				}
+			}
+			break;
+		}
+	}
+	IOLockUnlock(sweet_mfc_pool_lock);
+}
+
 static IOBufferMemoryDescriptor *
 sweet_surface_low_memory(uint32_t bytes)
 {
 	IOBufferMemoryDescriptor *mem = NULL;
 	if ((uint64_t)OSAddAtomic64(bytes, (volatile SInt64 *)&sweet_surface_low) + bytes <= SWEET_SURFACE_LOW_MAX) {
-		mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, bytes, 0x00000000FFFFF000ull);
+		mem = sweet_mfc_pool_take(bytes);
+		if (mem == NULL) {
+			mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
+			    kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, bytes, 0x00000000FFFFF000ull);
+		}
 	}
 	if (mem == NULL) {
 		OSAddAtomic64(-(SInt64)bytes, (volatile SInt64 *)&sweet_surface_low);
@@ -530,6 +629,9 @@ IOCoreSurfaceRoot::start(IOService *provider)
 		return false;
 	}
 	sweet_surface_init_lock();
+	if (sweet_mfc_frames_wanted()) {
+		sweet_mfc_pool_start();
+	}
 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
 	registerService();
 	IOLog("SWEET SURF: %s registered\n", getName());

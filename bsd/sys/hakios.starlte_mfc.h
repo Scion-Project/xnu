@@ -41,6 +41,17 @@ void sweet_mfc_frame_done(void *hold);
 void *sweet_mfc_test_memory(uint32_t bytes, uint8_t **memory, uint64_t *at);
 void sweet_mfc_test_memory_free(void *handle);
 
+/*
+ * The frames' pool (hakios.mfc_session.h; kept in bsd/dev/starlte_mfc_dec.c): pieces of memory below 4 GB the surfaces'
+ * driver takes when it starts under mfc=5, because minutes after boot the VM has no piece of a frame's size there.
+ * The surfaces' driver holds its own lock around these.
+ */
+uint32_t starlte_mfc_pool_piece(uint32_t *pieces);      /* a piece's bytes, and how many pieces to ask for */
+void starlte_mfc_pool_set(uint32_t pieces);             /* how many were had */
+int starlte_mfc_pool_take(uint32_t bytes);              /* the piece for a frame, or -1 */
+int starlte_mfc_pool_give(uint32_t piece, int still_mapped);    /* 0: it was no frame's */
+uint32_t starlte_mfc_pool_free(void);
+
 __END_DECLS
 
 #endif /* _SYS_HAKIOS_STARLTE_MFC_H_ */

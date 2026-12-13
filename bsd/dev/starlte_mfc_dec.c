@@ -693,3 +693,37 @@ starlte_mfc_decoder(const struct starlte_mfc_block *block, uint32_t steps)
 	mfc_say("5: /dev/hakios-mfc is there (H.264, 8-bit 4:2:0 frames; anything else is left to software)\n");
 }
 #endif /* ARM64_BOARD_CONFIG_STARLTE */
+
+/* The frames' pool (hakios.mfc_session.h), for the surfaces' driver (iokit/Kernel/arm/SweetSurface.cpp), under its lock. */
+static struct mfc_pool mfc_frames_pool;
+
+uint32_t
+starlte_mfc_pool_piece(uint32_t *pieces)
+{
+	*pieces = MFC_POOL_PIECES;
+	return MFC_POOL_PIECE;
+}
+
+void
+starlte_mfc_pool_set(uint32_t pieces)
+{
+	mfc_pool_set(&mfc_frames_pool, pieces);
+}
+
+int
+starlte_mfc_pool_take(uint32_t bytes)
+{
+	return mfc_pool_take(&mfc_frames_pool, bytes);
+}
+
+int
+starlte_mfc_pool_give(uint32_t piece, int still_mapped)
+{
+	return mfc_pool_give(&mfc_frames_pool, piece, still_mapped != 0);
+}
+
+uint32_t
+starlte_mfc_pool_free(void)
+{
+	return mfc_pool_free(&mfc_frames_pool);
+}
