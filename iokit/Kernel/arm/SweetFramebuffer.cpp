@@ -1151,11 +1151,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		if (interval == 0) {
 			nanoseconds_to_absolutetime(16666667ULL, &interval);
 		}
-		next = next == 0 ? t + interval : next + interval;
-		if (next <= t + interval / 8) {
-			next = t + interval / 8;        /* late (a long present): no burst, just the next one soon */
+		if (next == 0) {
+			next = now + interval;
+		} else {
+			next += interval;
 		}
-		sender->wakeAtTime(next);
+		/* If a long present or GPU wait pushed us past the deadline, advance on the
+		 * 60 Hz grid instead of resetting to t + interval/8 (which broke phase and
+		 * fired a premature tick 2 ms later). Zero leeway avoids timer coalescing. */
+		while (next <= t + interval / 8) {
+			next += interval;
+		}
+		sender->wakeAtTime(kIOTimeOptionsWithLeeway, next, 0);
 		return;
 	}
 #endif
@@ -2418,23 +2425,7 @@ AppleCLCD::dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint3
 		IOLog("A5XELTE FB dpp: VGF0 scales %ux%u to the panel from buffer %d on\n", w, h, t);
 		return true;
 	}
-	if (sweet_fb_dp.pending >= 0) {
-		/* the frame before is not on the panel yet: this one waits for its refresh (it never replaces it unseen) */
-		uint64_t began = mach_absolute_time();
-		for (unsigned ms = 0; !hakios_scanout_latched(); ms++) {
-			if (ms >= SWEET_FB_DPP_STUCK_MS) {
-				sweet_fb_dp.given_up = true;
-				sweet_fb_dp.why = "a flip not taken in 100 ms";
-				return false;
-			}
-			IOSleep(1);
-		}
-		uint64_t waited = mach_absolute_time() - began;
-		sweet_fb_dp.waited++;
-		sweet_fb_dp.wait_abs += waited;
-		if (waited > sweet_fb_dp.wait_max) {
-			sweet_fb_dp.wait_max = waited;
-		}
+	if (sweet_fb_dp.pending >= 0 && hakios_scanout_latched()) {
 		sweet_fb_dp.front = sweet_fb_dp.pending;
 		sweet_fb_dp.pending = -1;
 	}
