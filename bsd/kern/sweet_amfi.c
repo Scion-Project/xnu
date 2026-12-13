@@ -263,7 +263,17 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, sweet_amfi_register);
  * processes without it. Every signed binary on the root filesystem is a
  * platform binary. New signatures (ubc_cs_blob_add passes its writable copy;
  * revalidation passes the read-only blob itself) get their entitlements here.
+ *
+ * AMFI also gives each signature its validation category; nothing did here,
+ * so csops(CS_OPS_VALIDATION_CATEGORY) answered 0 (INVALID) for every process,
+ * and every code requirement with a "validation-category" fact (libxpc's and
+ * LightweightCodeRequirements' launch and peer constraints) failed against
+ * every process. A binary on the root filesystem is in the category AMFI gives
+ * the OS's own binaries, PLATFORM. Boot-arg sweetvcat=0 leaves it unset (the
+ * old behaviour).
  */
+static TUNABLE(uint32_t, sweet_vcat, "sweetvcat", 1);
+
 static int
 sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
     __unused cpu_type_t cpu_type, struct cs_blob *cs_blob,
@@ -275,6 +285,9 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
 	*cs_flags |= CS_SIGNED;
 	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
 		*cs_flags |= CS_PLATFORM_BINARY;
+		if (sweet_vcat && csblob_get_validation_category(cs_blob) == CS_VALIDATION_CATEGORY_INVALID) {
+			(void)csblob_set_validation_category(cs_blob, CS_VALIDATION_CATEGORY_PLATFORM);
+		}
 	}
 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
 		sweet_amfi_attach_entitlements(cs_blob);
