@@ -6837,6 +6837,10 @@ bad:
  * DYLD_INSERT_LIBRARIES=LIBRARY (several joined with ":"), because launchd
  * drops DYLD_ variables from job descriptions. Boot-arg sweetinject= sets it
  * at boot, with "," for the spaces: sweetinject=/path/lib.dylib,backboardd
+ * Two more kinds of word (13 Dec 2026, every app on Metal): "@bundle" is every
+ * program whose executable sits in an application, app extension or XPC
+ * service bundle (".app/", ".appex/", ".xpc/" in its path), "*" every program;
+ * "-NAME" keeps NAME out of its group whatever else the group names.
  */
 static char sweet_exec_inject[512];
 SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, sweet_exec_inject,
@@ -6856,6 +6860,20 @@ sweet_exec_inject_init(void)
 	}
 }
 STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_exec_inject_init);
+
+/* whether an executable's path is inside an .app, .appex or .xpc bundle (a directory of that name above it) */
+static bool
+sweet_exec_in_bundle(const char *path)
+{
+	static const char *const kinds[] = { ".app/", ".appex/", ".xpc/" };
+
+	for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+		if (strnstr(path, kinds[i], MAXPATHLEN) != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static bool
 sweet_exec_inject_env(struct image_params *imgp, char *env, size_t size)
@@ -6877,7 +6895,7 @@ sweet_exec_inject_env(struct image_params *imgp, char *env, size_t size)
 	while (*p != 0) {
 		const char *library;
 		size_t liblen;
-		bool matched = false;
+		bool matched = false, denied = false;
 
 		while (*p == ' ' || *p == ';') {
 			p++;
@@ -6893,11 +6911,23 @@ sweet_exec_inject_env(struct image_params *imgp, char *env, size_t size)
 			while (*p != 0 && *p != ' ' && *p != ';') {
 				p++;
 			}
-			if ((size_t)(p - word) == namelen && namelen != 0 && strncmp(word, name, namelen) == 0) {
+			size_t wordlen = (size_t)(p - word);
+
+			if (wordlen > 1 && word[0] == '-') {
+				if (wordlen - 1 == namelen && strncmp(word + 1, name, namelen) == 0) {
+					denied = true;
+				}
+			} else if (wordlen == 1 && word[0] == '*') {
+				matched = true;
+			} else if (wordlen == 7 && strncmp(word, "@bundle", 7) == 0) {
+				if (sweet_exec_in_bundle(path)) {
+					matched = true;
+				}
+			} else if (wordlen == namelen && namelen != 0 && strncmp(word, name, namelen) == 0) {
 				matched = true;
 			}
 		}
-		if (matched && liblen != 0 && used + 1 + liblen < size) {
+		if (matched && !denied && liblen != 0 && used + 1 + liblen < size) {
 			if (any) {
 				env[used++] = ':';
 			}
