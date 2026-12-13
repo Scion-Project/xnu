@@ -90,6 +90,16 @@
 #define XNU_VM_HAS_LINEAR_PAGES_ARRAY   1
 #endif
 
+/*
+ * (Scion) The boards whose page array starts above 4 GB with RAM below it beside the array (the boot loader's extra
+ * RAM, arm/pmap/pmap.h): KMA_LOMEM and ceilings below the array are kept to, or refused (vm_resident.c).
+ */
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+#define XNU_VM_HAS_HAKIOS_LOWMEM        1
+#else
+#define XNU_VM_HAS_HAKIOS_LOWMEM        0
+#endif
+
 
 #if HAS_MTE
 static_assert(!XNU_VM_HAS_DELAYED_PAGES, "MTE and delayed pages aren't compatible");

@@ -819,7 +819,7 @@ extern vm_grab_options_t vm_page_grab_options_for_object(vm_object_t object);
  */
 extern void vm_page_grab_prime(void);
 
-#if XNU_VM_HAS_LOPAGE
+#if XNU_VM_HAS_LOPAGE || XNU_VM_HAS_HAKIOS_LOWMEM
 extern vm_page_t vm_page_grablo(vm_grab_options_t options);
 #else
 static inline vm_page_t

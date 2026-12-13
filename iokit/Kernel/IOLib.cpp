@@ -719,6 +719,10 @@ IOKernelAllocateWithPhysicalRestrict(
 	mach_vm_size_t          adjustedSize;
 	mach_vm_address_t       alignMask;
 	IOLibPageMallocHeader * hdr;
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+	/* (Scion) the highest address the caller named, kept: maxPhys is cleared below for the cases stock XNU waves through */
+	const mach_vm_address_t askedMaxPhys = maxPhys;
+#endif
 
 	if (size == 0) {
 		return 0;
@@ -775,6 +779,32 @@ IOKernelAllocateWithPhysicalRestrict(
 			kr = kernel_memory_allocate(kernel_map, &virt,
 			    size, alignMask, options, IOMemoryTag(kernel_map));
 		}
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+		/*
+		 * (Scion) A caller that names a highest physical address gets memory every page of which is at or
+		 * below it, or none: a device whose DMA takes 32 address bits would write to the address cut short.
+		 * The page allocator keeps to it now (osfmk/vm/vm_resident.c); this looks at what it gave all the
+		 * same, and it is the only check for a ceiling below 4 GB, which KMA_LOMEM does not carry.
+		 */
+		if (askedMaxPhys != 0) {
+			static uint32_t said;
+			uint64_t at = 0, physical = 0;
+
+			if (KERN_SUCCESS == kr && !hakios_lowmem_kept(virt, (vm_size_t)size, askedMaxPhys, &at, &physical)) {
+				kmem_free(kernel_map, virt, (vm_size_t)size);
+				kr = KERN_NO_SPACE;
+				if (said++ < 20) {
+					printf("IOKit: !!! %llu bytes asked for at or below %#llx were given with the page at +%#llx at "
+					    "%#llx: freed, the caller gets none\n", (unsigned long long)size,
+					    (unsigned long long)askedMaxPhys, (unsigned long long)at, (unsigned long long)physical);
+				}
+			} else if (KERN_SUCCESS != kr && said++ < 20) {
+				printf("IOKit: no %llu bytes (%s) at or below %#llx: the caller gets none (kr %d; lowmem=%d)\n",
+				    (unsigned long long)size, contiguous ? "in one piece" : "in pages",
+				    (unsigned long long)askedMaxPhys, kr, hakios_lowmem_enabled());
+			}
+		}
+#endif
 		if (KERN_SUCCESS == kr) {
 			address = virt;
 #if IOTRACKING

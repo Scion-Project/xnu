@@ -1770,6 +1770,17 @@ extern memory_object_t device_pager_setup(memory_object_t, uintptr_t, vm_size_t,
 extern kern_return_t device_pager_populate_object( memory_object_t device,
     memory_object_offset_t offset, ppnum_t page_num, vm_size_t size);
 
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * (Scion) Memory below an address (vm_resident.c, boot-arg lowmem=1): whether such requests are served at all; IOKit's
+ * check that wired kernel memory keeps to the highest physical address it was asked for (false: *at is the offset of
+ * the first page above it, *physical where that page is); and the counts for kern.hakios.lowmem.
+ */
+extern bool hakios_lowmem_enabled(void);
+extern bool hakios_lowmem_kept(vm_offset_t address, vm_size_t size, uint64_t max_phys, uint64_t *at, uint64_t *physical);
+extern void hakios_lowmem_counts(unsigned int counts[6]);
+#endif
+
 #endif /* XNU_KERNEL_PRIVATE */
 __exported_pop
 __END_DECLS

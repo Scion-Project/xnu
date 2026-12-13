@@ -64,6 +64,9 @@ extern "C" {
 #include <sys/hakios.exynos_dpu.h>
 #include <sys/hakios.exynos_tmu_driver.h>
 #include <arm64/hakios_extra_ram.h>
+#include <sys/sysctl.h>              /* kern.hakios.lowmem */
+#include <vm/vm_kern_xnu.h>          /* hakios_lowmem_counts() */
+#include <IOKit/IOLocks.h>
 #include <sys/hakios.a5xelte_touch.h>
 #include <sys/hakios.herolte_gpu.h>
 #include <sys/hakios.herolte_touch.h>
@@ -2107,5 +2110,147 @@ hakios_dma32_alloc(vm_size_t size, uint64_t *pa)
 	}
 	*pa = phys;
 	return (vm_offset_t)md->getBytesNoCopy();
+}
+
+/*
+ * (Scion) kern.hakios.lowmem_test=N and kern.hakios.lowmem: what IOKit gives a caller that names a highest physical
+ * address, tried and said (nothing is kept: every buffer is released before the answer). The rule: at or below the
+ * mask, or nothing; never above it. With boot-arg lowmem=1 the requests below 4 GB are served from the RAM below it
+ * (osfmk/vm/vm_resident.c); without it they get nothing. N: the size in MB of the largest contiguous piece tried
+ * (1 to 64; a 1080p video frame is 3.1 MB).
+ */
+static char hakios_lowmem_last[1400] = "not run (sysctl kern.hakios.lowmem_test=4)";
+static IOLock *hakios_lowmem_lock;
+
+static bool
+hakios_lowmem_try(const char *name, IOOptionBits options, vm_size_t size, mach_vm_address_t mask, bool below,
+    bool possible, size_t *used)
+{
+	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    kIODirectionInOut | options, size, mask);
+	uint64_t first = 0, highest = 0, limit = mask | 0xFFFULL;
+	unsigned pieces = 0;
+	const char *verdict;
+	bool ok;
+
+	if (md == NULL) {
+		/* nothing: right when the mask cannot be met, or need not be (lowmem=1 not set) */
+		ok = !possible || mask != 0;
+		verdict = !possible ? "none, as it must be" : mask != 0 ? "none" : "NONE (the kernel is out of memory?)";
+		*used += scnprintf(hakios_lowmem_last + *used, sizeof(hakios_lowmem_last) - *used, "%s: %s; ", name, verdict);
+		printf("lowmem test: %s (%lu bytes, mask %#llx): %s\n", name, (unsigned long)size, (unsigned long long)mask, verdict);
+		return ok;
+	}
+	for (IOByteCount at = 0; at < size;) {
+		IOByteCount length = 0;
+		addr64_t physical = md->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
+
+		if (physical == 0 || length == 0) {
+			highest = ~0ULL;
+			break;
+		}
+		if (at == 0) {
+			first = physical;
+		}
+		if (physical + length - 1 > highest) {
+			highest = physical + length - 1;
+		}
+		pieces++;
+		at += length;
+	}
+	ok = !below || highest <= limit;
+	verdict = !below ? "no mask" : highest <= limit ? "kept" : "ABOVE THE MASK";
+	if (ok && !possible) {
+		ok = false;
+		verdict = "GIVEN WHERE THERE IS NO RAM";
+	}
+	*used += scnprintf(hakios_lowmem_last + *used, sizeof(hakios_lowmem_last) - *used, "%s: %#llx..%#llx in %u: %s; ", name,
+	    (unsigned long long)first, (unsigned long long)highest, pieces, verdict);
+	printf("lowmem test: %s (%lu bytes, mask %#llx): first %#llx, highest byte %#llx, %u piece%s: %s\n", name,
+	    (unsigned long)size, (unsigned long long)mask, (unsigned long long)first, (unsigned long long)highest, pieces,
+	    pieces == 1 ? "" : "s", verdict);
+	md->release();
+	return ok;
+}
+
+extern "C" int hakios_lowmem_selftest(unsigned megabytes);
+extern "C" int
+hakios_lowmem_selftest(unsigned megabytes)
+{
+	const mach_vm_address_t m32 = 0x00000000FFFFF000ULL, m31 = 0x000000007FFFF000ULL, m36 = 0x0000000FFFFFF000ULL;
+	const vm_size_t small = 3 * page_size, big = (vm_size_t)megabytes << 20;
+	unsigned counts[6];
+	size_t used = 0;
+	bool ok = true;
+
+	if (megabytes < 1 || megabytes > 64) {
+		return EINVAL;
+	}
+	if (hakios_lowmem_lock == NULL) {
+		IOLock *lock = IOLockAlloc();
+		if (!OSCompareAndSwapPtr(NULL, lock, &hakios_lowmem_lock)) {
+			IOLockFree(lock);
+		}
+	}
+	IOLockLock(hakios_lowmem_lock);
+	hakios_lowmem_last[0] = 0;
+	ok &= hakios_lowmem_try("one piece, no mask", kIOMemoryPhysicallyContiguous, small, 0, false, true, &used);
+	ok &= hakios_lowmem_try("one piece, 36 bits", kIOMemoryPhysicallyContiguous, small, m36, true, true, &used);
+	ok &= hakios_lowmem_try("pages, 32 bits", 0, small, m32, true, true, &used);
+	ok &= hakios_lowmem_try("one page, 32 bits", kIOMemoryPhysicallyContiguous, page_size, m32, true, true, &used);
+	ok &= hakios_lowmem_try("one piece, 32 bits", kIOMemoryPhysicallyContiguous, small, m32, true, true, &used);
+	ok &= hakios_lowmem_try("large piece, 32 bits", kIOMemoryPhysicallyContiguous, big, m32, true, true, &used);
+	ok &= hakios_lowmem_try("large in pages, 32 bits", 0, big, m32, true, true, &used);
+	/* the S9's RAM starts at 2 GB: nothing can be at or below 0x7FFFFFFF */
+	ok &= hakios_lowmem_try("pages, 31 bits", 0, small, m31, true, false, &used);
+	ok &= hakios_lowmem_try("one piece, 31 bits", kIOMemoryPhysicallyContiguous, small, m31, true, false, &used);
+	hakios_lowmem_counts(counts);
+	used += scnprintf(hakios_lowmem_last + used, sizeof(hakios_lowmem_last) - used, "%s (lowmem=%u; pages refused %u, "
+	    "missed %u, given %u; runs given %u, missed %u)", ok ? "PASS: nothing above its mask" : "FAIL", counts[0],
+	    counts[1], counts[2], counts[3], counts[4], counts[5]);
+	printf("lowmem test: %s (lowmem=%u; pages refused %u, missed %u, given %u; runs given %u, missed %u)\n",
+	    ok ? "PASS: nothing above its mask" : "FAIL", counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
+	IOLockUnlock(hakios_lowmem_lock);
+	return ok ? 0 : EIO;
+}
+
+extern "C" {
+SYSCTL_DECL(_kern_hakios);
+
+static int
+hakios_lowmem_test_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = 0, error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	return hakios_lowmem_selftest((unsigned)value);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, lowmem_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    hakios_lowmem_test_sysctl, "I", "IOKit buffers with physical masks tried and released; N: MB of the largest piece (1-64)");
+
+static int
+hakios_lowmem_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char *text = (char *)kalloc_data(sizeof(hakios_lowmem_last) + 160, (zalloc_flags_t)(Z_WAITOK | Z_ZERO));
+	unsigned counts[6];
+	int error;
+
+	if (text == NULL) {
+		return ENOMEM;
+	}
+	hakios_lowmem_counts(counts);
+	(void)scnprintf(text, sizeof(hakios_lowmem_last) + 160, "lowmem=%u; pages refused %u, missed %u, given %u; runs given %u, "
+	    "missed %u; last test: %s", counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], hakios_lowmem_last);
+	error = SYSCTL_OUT(req, text, strlen(text) + 1);
+	kfree_data(text, sizeof(hakios_lowmem_last) + 160);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, lowmem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    hakios_lowmem_sysctl, "A", "memory below an address: the counts, and the last kern.hakios.lowmem_test");
 }
 #endif /* ARM64_BOARD_CONFIG_STARLTE */

@@ -4782,6 +4782,124 @@ vm_page_grablo(vm_grab_options_t options)
 }
 
 #endif /* XNU_VM_HAS_LOPAGE */
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+
+/*
+ * (Scion) Memory below an address on a phone whose page array starts above it. The Galaxy S9's kernel window, and so
+ * vm_pages[], starts at 0x880000000; the RAM below 4 GB is the boot loader's "extra RAM" (arm/pmap/pmap.h): canonical
+ * pages beside the array, found through the radix tree, free and used like any other. The stock allocators cannot give
+ * them to a caller that needs them: vm_page_find_contiguous() walks the array only, so a request with a ceiling below
+ * the array found nothing, and vm_page_grablo() is vm_page_grab() on arm64, so KMA_LOMEM (IOKit's not-contiguous
+ * buffers with a 32-bit physical mask, IODMACommand's bounce pages) was given a page above 4 GB without a word
+ * (phone 2, 12 Dec 2026: mask 0xFFFFF000, memory at 0x892a65000).
+ *
+ * Now, always: KMA_LOMEM is given pages below 4 GB or nothing (vm_page_grablo() below; vm_page_alloc_list() fails
+ * rather than waits). And with boot-arg lowmem=1 (off by default until its phone test has passed) such requests are
+ * served: vm_page_find_contiguous() walks the extra RAM (vm/hakios.lowmem.h's scan index) when the ceiling is below
+ * the array, taking free pages and moving used ones away exactly as it does in the array. Without lowmem=1 they find
+ * nothing, as before, and the callers' own messages say so.
+ */
+#include <vm/hakios.lowmem.h>
+#include <arm/pmap/pmap.h>              /* hakios_extra_ram[] */
+
+static TUNABLE(uint32_t, hakios_lowmem_on, "lowmem", 0);
+static unsigned int hakios_lowmem_find_contiguous_last_idx = 0;
+/* (counted without a lock: for the log and kern.hakios.lowmem only) */
+unsigned int hakios_lowmem_refused;             /* KMA_LOMEM pages asked for and not given: lowmem=1 not set */
+unsigned int hakios_lowmem_missed;              /* ... or set, and no page below 4 GB to be had */
+unsigned int hakios_lowmem_pages_given;         /* KMA_LOMEM pages given, each below 4 GB */
+unsigned int hakios_lowmem_runs_given;          /* contiguous requests served from the extra RAM */
+unsigned int hakios_lowmem_runs_missed;         /* ... and not: no such run there */
+
+bool
+hakios_lowmem_enabled(void)
+{
+	return hakios_lowmem_on != 0 && hakios_extra_ram_pages != 0;
+}
+
+/*
+ * (Scion) A page below 4 GB, or none: what KMA_LOMEM asks for. On this board such pages are the extra RAM's, beside
+ * the page array (above); stock arm64 gave any page. With boot-arg lowmem=1 the
+ * page comes from cpm_allocate() with the ceiling, as x86's does when its low queue is empty; without it there is
+ * none, and the caller fails (vm_page_alloc_list() does not wait for one).
+ */
+vm_page_t
+vm_page_grablo(vm_grab_options_t options)
+{
+	vm_page_t mem = VM_PAGE_NULL;
+
+	if (!hakios_lowmem_enabled()) {
+		hakios_lowmem_refused++;
+		return VM_PAGE_NULL;
+	}
+	if (cpm_allocate(PAGE_SIZE, &mem, (ppnum_t)atop(0xFFFFFFFFull), 0, FALSE, KMA_LOMEM) != KERN_SUCCESS ||
+	    mem == VM_PAGE_NULL) {
+		hakios_lowmem_missed++;
+		return VM_PAGE_NULL;
+	}
+	assert(mem->vmp_q_state == VM_PAGE_NOT_ON_Q);
+
+	mem->vmp_busy = TRUE;
+
+	vm_page_lockspin_queues();
+
+	mem->vmp_gobbled = FALSE;
+	vm_page_gobble_count--;
+	vm_page_wire_count--;
+
+	vm_page_unlock_queues();
+
+	hakios_lowmem_pages_given++;
+	return vm_page_grab_finalize(options, mem);
+}
+
+/*
+ * (Scion) IOKit's check after an allocation with a highest physical address (iokit/Kernel/IOLib.cpp): whether every
+ * page of the wired kernel memory [address, address + size) is at or below max_phys. *at: the first that is not,
+ * and where it is (0: not mapped).
+ */
+static uint64_t
+hakios_lowmem_page_of(void *ctx, uint64_t at)
+{
+	return pmap_find_phys(kernel_pmap, (addr64_t)(*(vm_offset_t *)ctx + at));
+}
+
+bool
+hakios_lowmem_kept(vm_offset_t address, vm_size_t size, uint64_t max_phys, uint64_t *at, uint64_t *physical)
+{
+	uint64_t top = ptoa_64((uint64_t)vm_pages_first_pnum + vm_pages_count);
+	int64_t bad;
+
+	for (unsigned int i = 0; i < hakios_extra_ram_count && i < HAKIOS_EXTRA_RAM_MAX; i++) {
+		if (hakios_extra_ram[i].end > top) {
+			top = hakios_extra_ram[i].end;
+		}
+	}
+
+	if (!hakios_lowmem_ceiling_binds(max_phys, top)) {
+		return true;
+	}
+	bad = hakios_lowmem_first_above(hakios_lowmem_page_of, &address, size, PAGE_SHIFT, max_phys);
+	if (bad < 0) {
+		return true;
+	}
+	*at = (uint64_t)bad;
+	*physical = ptoa_64((uint64_t)pmap_find_phys(kernel_pmap, (addr64_t)(address + (vm_offset_t)bad)));
+	return false;
+}
+
+void
+hakios_lowmem_counts(unsigned int counts[6])
+{
+	counts[0] = hakios_lowmem_on;
+	counts[1] = hakios_lowmem_refused;
+	counts[2] = hakios_lowmem_missed;
+	counts[3] = hakios_lowmem_pages_given;
+	counts[4] = hakios_lowmem_runs_given;
+	counts[5] = hakios_lowmem_runs_missed;
+}
+
+#endif /* XNU_VM_HAS_HAKIOS_LOWMEM */
 #if CONFIG_SECLUDED_MEMORY
 
 /*!
@@ -7857,6 +7975,40 @@ vm_page_relocate(
 	npages = 0;             \
 	MACRO_END
 
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+/* (Scion) the walk over the extra RAM for vm_page_find_contiguous(): see vm_page_grablo() above */
+/* the page at index `idx` of the scan over the extra RAM; VM_PAGE_NULL where the VM has none (a canary's, past the end) */
+static vm_page_t
+hakios_lowmem_get(unsigned int idx)
+{
+	struct hakios_lowmem_range ranges[HAKIOS_EXTRA_RAM_MAX];
+	unsigned int n = hakios_extra_ram_count < HAKIOS_EXTRA_RAM_MAX ? hakios_extra_ram_count : HAKIOS_EXTRA_RAM_MAX;
+	uint64_t pnum;
+
+	for (unsigned int i = 0; i < n; i++) {
+		ranges[i].first = atop(hakios_extra_ram[i].pa);
+		ranges[i].pages = atop(hakios_extra_ram[i].end - hakios_extra_ram[i].pa);
+	}
+	pnum = hakios_lowmem_page(ranges, n, idx);
+	if (pnum == 0 || pnum < pmap_first_pnum || pnum >= vm_pages_first_pnum) {
+		return VM_PAGE_NULL;
+	}
+	return vm_page_find_canonical((ppnum_t)pnum);
+}
+
+/* a request for contiguous pages that only the extra RAM can serve, and may (lowmem=1) */
+static bool
+hakios_lowmem_scan(ppnum_t max_pnum)
+{
+	return hakios_lowmem_enabled() && hakios_lowmem_only_beside(max_pnum, vm_pages_first_pnum);
+}
+#define VM_PAGE_FIND_CONTIGUOUS_COUNT(low)      ((low) ? hakios_extra_ram_pages : vm_pages_count)
+#define VM_PAGE_FIND_CONTIGUOUS_GET(low, idx)   ((low) ? hakios_lowmem_get(idx) : vm_page_get(idx))
+#else /* XNU_VM_HAS_HAKIOS_LOWMEM */
+#define VM_PAGE_FIND_CONTIGUOUS_COUNT(low)      vm_pages_count
+#define VM_PAGE_FIND_CONTIGUOUS_GET(low, idx)   vm_page_get(idx)
+#endif /* XNU_VM_HAS_HAKIOS_LOWMEM */
+
 /*
  * Can we steal in-use (i.e. not free) pages when searching for
  * physically-contiguous pages ?
@@ -7892,6 +8044,12 @@ vm_page_find_contiguous(
 	clock_usec_t    tv_start_usec = 0, tv_end_usec = 0;
 #endif
 
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+	/* (Scion) a ceiling below the page array: the walk is over the extra RAM, by hakios_lowmem_get() (lowmem=1) */
+	const bool      low = hakios_lowmem_scan(max_pnum);
+#else
+	const bool      low = false;
+#endif
 	int             yielded = 0;
 	int             dumped_run = 0;
 	int             stolen_pages = 0;
@@ -7932,6 +8090,11 @@ full_scan_again:
 
 	wrapped = FALSE;
 
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+	if (low) {
+		idx_last_contig_page_found = hakios_lowmem_find_contiguous_last_idx;
+	} else
+#endif
 	if (flags & KMA_LOMEM) {
 		idx_last_contig_page_found = vm_page_lomem_find_contiguous_last_idx;
 	} else {
@@ -7942,7 +8105,7 @@ full_scan_again:
 	last_idx = orig_last_idx;
 
 	for (page_idx = last_idx, start_idx = last_idx;
-	    npages < contig_pages && page_idx < vm_pages_count;
+	    npages < contig_pages && page_idx < VM_PAGE_FIND_CONTIGUOUS_COUNT(low);
 	    page_idx++) {
 		vm_page_t m = NULL;
 
@@ -7958,8 +8121,18 @@ retry:
 			break;
 		}
 		scanned++;
-		m = vm_page_get(page_idx);
+		m = VM_PAGE_FIND_CONTIGUOUS_GET(low, page_idx);
 
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+		if (low && (m == VM_PAGE_NULL || VM_PAGE_GET_PHYS_PAGE(m) > max_pnum)) {
+			/*
+			 * (Scion) not the VM's page (a canary's), or above the ceiling: the extra RAM's ranges are
+			 * not in rising order, so the run ends here and the walk goes on
+			 */
+			RESET_STATE_OF_RUN();
+			goto did_consider;
+		}
+#endif
 		assert(vm_page_is_canonical(m));
 
 		if (max_pnum && VM_PAGE_GET_PHYS_PAGE(m) > max_pnum) {
@@ -8075,6 +8248,11 @@ did_consider:
 			 * Start again from the very first page.
 			 */
 			RESET_STATE_OF_RUN();
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+			if (low) {
+				idx_last_contig_page_found = hakios_lowmem_find_contiguous_last_idx = 0;
+			} else
+#endif
 			if (flags & KMA_LOMEM) {
 				idx_last_contig_page_found  = vm_page_lomem_find_contiguous_last_idx = 0;
 			} else {
@@ -8109,7 +8287,7 @@ did_consider:
 		while (start_idx < page_idx) {
 			vm_grab_options_t options = VM_PAGE_GRAB_OPTIONS_NONE;
 
-			m1 = vm_page_get(start_idx++);
+			m1 = VM_PAGE_FIND_CONTIGUOUS_GET(low, start_idx++);
 
 #if !VM_PAGE_FIND_CONTIGUOUS_CAN_STEAL
 			assert(m1->vmp_q_state == VM_PAGE_ON_FREE_Q);
@@ -8118,6 +8296,11 @@ did_consider:
 				vm_page_free_queue_steal(options, m1);
 			}
 		}
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+		if (low) {
+			hakios_lowmem_find_contiguous_last_idx = page_idx;
+		} else
+#endif
 		if (flags & KMA_LOMEM) {
 			vm_page_lomem_find_contiguous_last_idx = page_idx;
 		} else {
@@ -8141,7 +8324,7 @@ did_consider:
 			 * so that the page list is created in the
 			 * correct order - low -> high phys addresses
 			 */
-			m1 = vm_page_get(cur_idx--);
+			m1 = VM_PAGE_FIND_CONTIGUOUS_GET(low, cur_idx--);
 
 			if (m1->vmp_object == 0) {
 				/*
@@ -8221,7 +8404,7 @@ did_consider:
 			 * and 1 more to bump back over this page
 			 */
 			page_idx = tmp_start_idx + 2;
-			if (page_idx >= vm_pages_count) {
+			if (page_idx >= VM_PAGE_FIND_CONTIGUOUS_COUNT(low)) {
 				if (wrapped) {
 					if (list.vmpl_count) {
 						vm_page_unlock_queues();
@@ -8244,6 +8427,11 @@ did_consider:
 			 */
 			RESET_STATE_OF_RUN();
 
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+			if (low) {
+				idx_last_contig_page_found = hakios_lowmem_find_contiguous_last_idx = page_idx;
+			} else
+#endif
 			if (flags & KMA_LOMEM) {
 				idx_last_contig_page_found  = vm_page_lomem_find_contiguous_last_idx = page_idx;
 			} else {
@@ -8379,6 +8567,15 @@ done_scanning:
 		goto full_scan_again;
 	}
 
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+	if (low) {
+		if (list.vmpl_count != 0) {
+			hakios_lowmem_runs_given++;
+		} else {
+			hakios_lowmem_runs_missed++;
+		}
+	}
+#endif
 	return list.vmpl_head;
 }
 
@@ -8721,6 +8918,13 @@ vm_page_alloc_list(vm_size_t page_count, kma_flags_t flags, vm_page_t *list)
 				kr = KERN_RESOURCE_SHORTAGE;
 				goto out;
 			}
+#if XNU_VM_HAS_HAKIOS_LOWMEM
+			if (flags & KMA_LOMEM) {
+				/* (Scion) no page below 4 GB: said, not waited for (a page above it would be no answer) */
+				kr = KERN_RESOURCE_SHORTAGE;
+				goto out;
+			}
+#endif
 
 			/* VM privileged threads should have waited in vm_page_grab() and not get here. */
 			assert(!(current_thread()->options & TH_OPT_VMPRIV));
