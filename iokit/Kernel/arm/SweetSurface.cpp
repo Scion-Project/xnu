@@ -329,6 +329,27 @@ sweet_div_up(uint32_t a, uint32_t b)
 	return b > 1 ? (a + b - 1) / b : a;
 }
 
+/*
+ * sweetsurfdim=N: the largest side create accepts (hakios.sweetsurf_format.h; 16384 unless given). Read once. What the
+ * limits call publishes and what wrap accepts stay SWEET_SURFACE_MAX_DIM.
+ */
+static uint32_t
+sweet_surface_create_dim(void)
+{
+	static uint32_t most;
+	uint32_t m = most;
+	if (m == 0) {
+		uint32_t v = 0;
+		boolean_t found = PE_parse_boot_argn("sweetsurfdim", &v, sizeof(v));
+		m = ssf_create_dim(found ? 1 : 0, v);
+		most = m;
+		if (m != SSF_DIM_DEFAULT) {
+			IOLog("SWEET SURF: sweetsurfdim: a side may be up to %u (16384 is published)\n", m);
+		}
+	}
+	return m;
+}
+
 static uint32_t
 sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
 {
@@ -350,7 +371,8 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
-	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
+	uint32_t most = sweet_surface_create_dim();
+	if (!ssf_dims_ok(s->width, s->height, most) ||
 	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
 		return kIOReturnBadArgument;
 	}
@@ -379,15 +401,23 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 			p->bytesPerElement = (uint16_t)sweet_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
 			p->elementWidth = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementWidth", 1);
 			p->elementHeight = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementHeight", 1);
-			if (p->width > SWEET_SURFACE_MAX_DIM || p->height > SWEET_SURFACE_MAX_DIM ||
+			if (!ssf_dims_ok(p->width, p->height, most) ||
 			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
 				return kIOReturnBadArgument;
 			}
 			p->bytesPerRow = sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
 			    sweet_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
 			p->offset = sweet_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
-			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize",
-			    p->bytesPerRow * sweet_div_up(p->height, p->elementHeight));
+			/*
+			 * (the rows' bytes in 64 bits: in 32 the product wraps and the plane says it is smaller than it
+			 * is. A plane that gives its own size is taken at its word, as before.)
+			 */
+			uint32_t span = 0;
+			if (!ssf_span(p->bytesPerRow, sweet_div_up(p->height, p->elementHeight), SWEET_SURFACE_MAX_ALLOC, &span) &&
+			    pd->getObject("IOSurfacePlaneSize") == NULL) {
+				return kIOReturnNoMemory;
+			}
+			p->size = sweet_dict_u32(pd, "IOSurfacePlaneSize", span);
 			next = round_page((uint64_t)p->offset + p->size);
 			if ((uint64_t)p->offset + p->size > end) {
 				end = (uint64_t)p->offset + p->size;

@@ -62,6 +62,34 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
 	 * SWEET has no NVRAM controller; publish real CPU/device nodes without
 	 * inventing one. createNubs adds the topology's logical CPU/cluster IDs.
 	 */
+	/*
+	 * sweetmanifest=1 (off unless given; NOT run on a phone when written, 13 Dec 2026): an empty
+	 * /chosen/manifest-properties node. On an iPhone iBoot puts the properties of the boot manifest there.
+	 * libimage4's one-time set-up in a process looks up four nodes (/chosen, /product, /defaults and this one)
+	 * and traps when one is missing ("failed to get manifest properties"): mobileassetd died of it once or
+	 * twice a boot with dasd running (SIGTRAP in libimage4 under img4_chip_instantiate, 12 Dec 2026).
+	 * We were not booted from a manifest, so the node has no properties: nothing is said about a chip, a
+	 * board or a nonce, and whoever asks for one of them finds it absent.
+	 */
+	uint32_t manifest = 0;
+	if (PE_parse_boot_argn("sweetmanifest", &manifest, sizeof(manifest)) && manifest == 1) {
+		IORegistryEntry *chosen = root->childFromPath("chosen", gIODTPlane);
+		IORegistryEntry *have = chosen != NULL ? chosen->childFromPath("manifest-properties", gIODTPlane) : NULL;
+		if (chosen != NULL && have == NULL) {
+			IORegistryEntry *node = new IORegistryEntry;
+			if (node != NULL && node->init()) {
+				node->setName("manifest-properties");
+				bool ok = node->attachToParent(chosen, gIODTPlane);
+				IOLog("SWEET PE: sweetmanifest: empty /chosen/manifest-properties %s\n", ok ? "added" : "NOT added");
+			}
+			OSSafeReleaseNULL(node);
+		} else {
+			IOLog("SWEET PE: sweetmanifest: %s\n", chosen == NULL ? "no /chosen" : "the node is already there");
+		}
+		OSSafeReleaseNULL(have);
+		OSSafeReleaseNULL(chosen);
+	}
+
 	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
 	if (cpus != NULL) {
 		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
