@@ -470,6 +470,14 @@ dev_session_open(struct hakios_mfc27_open *o)
 	}
 	e = mfc_session_open(&S, &io, MFC_STREAM_H264, B.sessions, B.sessions_bytes, mfc_stream_buffer_bytes(&probe));
 	if (e == 0) {
+		/*
+		 * A client's session shows each picture at the call that decoded it (decoding order), as a VideoToolbox decoder
+		 * is to: nothing is held back, so "finish the delayed frames" in mid-stream (AVPlayer's, after a film's first
+		 * picture) needs no drain, which would end the firmware's instance. The self-test keeps the firmware's order.
+		 */
+		e = mfc_session_decode_order(&S);
+	}
+	if (e == 0) {
 		memcpy(stream_at(), header, o->header_bytes);
 		stream_end(o->header_bytes);
 		e = mfc_session_header(&S, &io, o->header_bytes, &probe);
