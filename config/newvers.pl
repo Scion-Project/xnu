@@ -59,7 +59,8 @@ my $BUILD_DATE = `date`;
 $BUILD_DATE =~ s/[\n\t]//g;
 my $BUILD_CONFIG = "unknown";
 $BUILD_CONFIG = $ENV{'CURRENT_KERNEL_CONFIG_LC'} if defined($ENV{'CURRENT_KERNEL_CONFIG_LC'});
-my $BUILDER=`whoami`;
+# Scion: the version string names the project's builder, never the account the build ran under (SCION_BUILDER overrides).
+my $BUILDER=$ENV{'SCION_BUILDER'} || 'Claudius';
 $BUILDER =~ s/[\n\t]//g;
 my $RC_STRING = $ENV{'RC_ProjectNameAndSourceVersion'} . "~" . $ENV{'RC_ProjectBuildVersion'} if defined($ENV{'RC_XBS'});
 

@@ -191,7 +191,7 @@ static const char starlte_default_bootargs[] =
     "cs_enforcement_disable=1 ignition_level=1 launchd_unsecure_cache=1 wdt=-1 "
     "a5fb_keep_on=1 sweetfb_scale=1 sweetfb_lw=828 sweetfb_lh=1792 a5fb_noconsole=1 a5fb_hz=60 sweetfb_gpu=1 "
     "vm_compression_limit=196608 cs_integrity_skip=1 sweetmemscale=4 sweetacl=1 sweetreboot=86400 usb_gadget=5 "
-    "sweetinject=/usr/lib/s.dylib,backboardd,Preferences;/usr/lib/m.dylib,PosterBoard,SpringBoard;/usr/lib/b.dylib,backboardd "
+    "sweetinject=/usr/lib/s.dylib,backboardd,Preferences;/usr/lib/m.dylib,@bundle,-Preferences,-Camera;/usr/lib/b.dylib,backboardd "
     "sbprof=0 sbmtl=1 extra_ram=1 extra_ram_mask=127 cpufreq_gov=1 cpufreq_gov_big_min=1794000 "
     "sweetm3unpin=2 sweetspeed=100351 "
     /*
