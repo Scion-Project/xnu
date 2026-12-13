@@ -675,7 +675,35 @@ AppleCLCD::start(IOService *provider)
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+	/*
+	 * The alignment of a plane's first byte that this display takes: 64. iOS 27 reads the property as a DICTIONARY
+	 * holding PlaneBaseAlignmentLinear (a number): QuartzCore's window server checks the type first and passes a number
+	 * by, but VideoToolbox (FigGetAlignmentForIOSurfaceOutputToDisplayService) asks the value for the key without a
+	 * check, so a plain number here is sent a dictionary's message and the asking program ends on the exception:
+	 * mediaplaybackd on every AVPlayer item (no film plays in any app), cameracaptured on the preview's last node.
+	 * sweetfb_align=1 publishes it as iOS expects, {PlaneBaseAlignmentLinear = 64}: the same value VideoToolbox falls
+	 * back to when the key is missing. 0 or absent: the plain number, as before (until a phone has shown the screen
+	 * unchanged with 1).
+	 */
+	{
+		uint32_t align_dict = 0;
+		OSDictionary *align = NULL;
+		OSNumber *linear = NULL;
+
+		PE_parse_boot_argn("sweetfb_align", &align_dict, sizeof(align_dict));
+		if (align_dict == 1) {
+			align = OSDictionary::withCapacity(1);
+			linear = OSNumber::withNumber(64ULL, 32);
+		}
+		if (align != NULL && linear != NULL && align->setObject("PlaneBaseAlignmentLinear", linear)) {
+			setProperty("DisplayPipePlaneBaseAlignment", align);
+			IOLog("SWEET FB: sweetfb_align=1: DisplayPipePlaneBaseAlignment is {PlaneBaseAlignmentLinear = 64}\n");
+		} else {
+			setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+		}
+		OSSafeReleaseNULL(linear);
+		OSSafeReleaseNULL(align);
+	}
 	/*
 	 * What this display takes as a layer. present() draws 4-byte BGRA layers only (layer 0 copied or scaled, the layers
 	 * above blended as premultiplied BGRA): no YCbCr layer, neither packed nor 4:2:0 two-plane, and no RGB of more than
