@@ -64,7 +64,6 @@
 #define FORMAT_420V             0x34323076u     /* '420v': 8-bit 4:2:0, two planes, video range */
 #define FORMAT_420F             0x34323066u     /* '420f': the same, full range */
 
-extern void proc_selfname(char *buf, int size);
 
 static LCK_GRP_DECLARE(mfc_grp, "starlte_mfc");
 static LCK_MTX_DECLARE(mfc_lock, &mfc_grp);     /* everything below, and every register of the block after stage 1 */
