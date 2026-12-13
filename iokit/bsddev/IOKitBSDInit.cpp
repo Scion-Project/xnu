@@ -2173,8 +2173,7 @@ hakios_lowmem_try(const char *name, IOOptionBits options, vm_size_t size, mach_v
 	return ok;
 }
 
-extern "C" int hakios_lowmem_selftest(unsigned megabytes);
-extern "C" int
+static int
 hakios_lowmem_selftest(unsigned megabytes)
 {
 	const mach_vm_address_t m32 = 0x00000000FFFFF000ULL, m31 = 0x000000007FFFF000ULL, m36 = 0x0000000FFFFFF000ULL;
