@@ -20,7 +20,9 @@
  *     chunk i lies between entries i and i + 1;
  *   - a chunk: blocks of Apple's LZ4 framing, each a 4-byte magic and little-endian 32-bit sizes: "bv41" (the decoded
  *     size, the encoded size, then an LZ4 block), "bv4-" (the size, then that many bytes stored), and "bv4$" (the end,
- *     which must be the chunk's last 4 bytes); the chunk decodes to 64 KiB, the last one to what remains.
+ *     which must be the chunk's last 4 bytes); the chunk decodes to 64 KiB, the last one to what remains;
+ *   - or a chunk kept as it is: the byte 0xff, then exactly the chunk's bytes (iOS 27 writes a snapshot's 8-byte last
+ *     chunk this way: 1441800-byte .ktx files, 22 chunks of 64 KiB and one of 8).
  * The LZ4 block itself is the public LZ4 block format (a token, literals, a 2-byte offset, a match length), decoded
  * here from that description with every length and offset checked against the input and the chunk's output.
  *
@@ -60,6 +62,8 @@
 #define LZ4C_BLOCK       LZ4C_MAGIC('b', 'v', '4', '1')
 #define LZ4C_STORED      LZ4C_MAGIC('b', 'v', '4', '-')
 #define LZ4C_END         LZ4C_MAGIC('b', 'v', '4', '$')
+/* the first byte of a chunk that is not compressed at all */
+#define LZ4C_RAW         0xffu
 
 static inline uint32_t
 lz4c_le32(const uint8_t *p)
@@ -162,6 +166,14 @@ lz4c_chunk(const uint8_t *src, size_t src_len, uint8_t *dst, size_t want)
 	const uint8_t *const iend = src + src_len;
 	size_t done = 0;
 
+	/* a chunk kept as it was: 0xff, then exactly its bytes (a short last chunk is written this way) */
+	if (src_len > 0 && src[0] == LZ4C_RAW) {
+		if (src_len - 1 != want) {
+			return EINVAL;
+		}
+		memcpy(dst, src + 1, want);
+		return 0;
+	}
 	for (;;) {
 		if (iend - ip < 4) {
 			return EINVAL;
