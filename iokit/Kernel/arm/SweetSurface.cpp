@@ -45,6 +45,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <sys/hakios.starlte_mfc.h>
 #include <arm64/sweet_speed.h>
 
@@ -88,6 +89,7 @@ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
 static uint64_t      sweet_surface_low;         /* of those, bytes of the video codec block's frames (mfcFrame) */
 #define SWEET_SURFACE_LOW_MAX           (192ull << 20)
+static volatile SInt32 sweet_surface_objects;   /* SweetSurface objects alive, in the table or not (kern.hakios.sweetsurf) */
 
 OSDefineMetaClassAndStructors(SweetSurface, OSObject);
 
@@ -96,6 +98,9 @@ static void sweet_mfc_pool_back(IOMemoryDescriptor *memory);
 void
 SweetSurface::free()
 {
+	if (state != NULL) {            /* (counted once it had its state page: sweet_surface_alloc) */
+		OSDecrementAtomic(&sweet_surface_objects);
+	}
 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
 	}
@@ -378,6 +383,7 @@ sweet_surface_alloc(void)
 		return NULL;
 	}
 	bzero(s->state->getBytesNoCopy(), page_size);
+	OSIncrementAtomic(&sweet_surface_objects);
 	return s;
 }
 
@@ -656,6 +662,8 @@ class IOSurfaceRootUserClient : public IOUserClient {
 	task_t   fTask;
 	IOLock  *fLock;
 	OSArray *fRefs;
+	int      fPid;                  /* who opened it, for kern.hakios.sweetsurf */
+	char     fName[20];
 
 	SweetSurfaceRef *findRef(uint32_t id, unsigned int *index);
 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
@@ -678,6 +686,9 @@ public:
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+	void census(uint32_t counts[4]);
+	int pid() const { return fPid; }
+	const char *name() const { return fName; }
 };
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
@@ -697,6 +708,69 @@ sweet_surf_log_once(const char *what, uint32_t n)
 	IOLog("SWEET SURF: %s %s %u\n", name, what, n);
 }
 
+/*
+ * kern.hakios.sweetsurf: who holds which surfaces, read when asked (no cost otherwise: a client joins a list when it opens
+ * and leaves it when it closes). The list holds no reference; a client is retained while the census looks at it. Its own
+ * lock (never held with another): the census takes a client's fLock after letting go of it, and fLock is taken before the
+ * table's lock elsewhere (trapRelease -> SweetSurfaceRef::free -> sweet_surface_put).
+ */
+#define SWEET_SURFACE_CLIENTS_MAX       256
+static IOLock *sweet_surface_clients_lock;
+static IOSurfaceRootUserClient *sweet_surface_clients[SWEET_SURFACE_CLIENTS_MAX];
+
+static void
+sweet_surface_client_add(IOSurfaceRootUserClient *c)
+{
+	if (sweet_surface_clients_lock == NULL) {
+		IOLock *lock = IOLockAlloc();
+		if (lock != NULL && !OSCompareAndSwapPtr(NULL, lock, &sweet_surface_clients_lock)) {
+			IOLockFree(lock);
+		}
+		if (sweet_surface_clients_lock == NULL) {
+			return;
+		}
+	}
+	IOLockLock(sweet_surface_clients_lock);
+	for (uint32_t i = 0; i < SWEET_SURFACE_CLIENTS_MAX; i++) {
+		if (sweet_surface_clients[i] == NULL) {
+			sweet_surface_clients[i] = c;
+			break;
+		}
+	}
+	IOLockUnlock(sweet_surface_clients_lock);
+}
+
+static void
+sweet_surface_client_remove(IOSurfaceRootUserClient *c)
+{
+	if (sweet_surface_clients_lock == NULL) {
+		return;
+	}
+	IOLockLock(sweet_surface_clients_lock);
+	for (uint32_t i = 0; i < SWEET_SURFACE_CLIENTS_MAX; i++) {
+		if (sweet_surface_clients[i] == c) {
+			sweet_surface_clients[i] = NULL;
+		}
+	}
+	IOLockUnlock(sweet_surface_clients_lock);
+}
+
+/* this client's surfaces: [0] how many, [1] their KB, [2] of them video codec frames (mfc=5), [3] mapped more than once */
+void
+IOSurfaceRootUserClient::census(uint32_t counts[4])
+{
+	counts[0] = counts[1] = counts[2] = counts[3] = 0;
+	IOLockLock(fLock);
+	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
+		SweetSurfaceRef *ref = (SweetSurfaceRef *)fRefs->getObject(i);
+		counts[0]++;
+		counts[1] += ref->surface->allocSize >> 10;
+		counts[2] += ref->surface->mfcFrame ? 1 : 0;
+		counts[3] += ref->count > 1 ? 1 : 0;
+	}
+	IOLockUnlock(fLock);
+}
+
 bool
 IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
@@ -706,12 +780,19 @@ IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt3
 	fTask = owningTask;
 	fLock = IOLockAlloc();
 	fRefs = OSArray::withCapacity(16);
-	return fLock != NULL && fRefs != NULL;
+	fPid = proc_selfpid();
+	proc_selfname(fName, sizeof(fName));
+	if (fLock == NULL || fRefs == NULL) {
+		return false;
+	}
+	sweet_surface_client_add(this);
+	return true;
 }
 
 void
 IOSurfaceRootUserClient::free()
 {
+	sweet_surface_client_remove(this);
 	OSSafeReleaseNULL(fRefs);
 	if (fLock != NULL) {
 		IOLockFree(fLock);
@@ -726,6 +807,7 @@ IOSurfaceRootUserClient::clientClose(void)
 	IOLockLock(fLock);
 	fRefs->flushCollection();
 	IOLockUnlock(fLock);
+	sweet_surface_client_remove(this);
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -1615,5 +1697,91 @@ IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 in
 	sweet_surf_log_once("trap", index);
 	*targetP = this;
 	return &sweet_surface_traps[index];
+}
+
+/*
+ * kern.hakios.sweetsurf (read): every surface by who has it mapped. One line: the table (surfaces, their users), the
+ * objects alive (a surface out of the table is held by the kernel alone: a port, the framebuffer, the codec driver), the
+ * bytes of buffer surfaces and of codec frames, the frames' pool; then per client with surfaces, "name[pid] N (KB, mfc F,
+ * multi M)", the largest first. Nothing is counted unless this is read.
+ */
+extern "C" {
+SYSCTL_DECL(_kern_hakios);
+
+static int
+sweet_surface_census_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const size_t size = 4096;
+	char *text = (char *)IOMallocZeroData(size);
+	IOSurfaceRootUserClient **held = (IOSurfaceRootUserClient **)IOMallocZeroData(sizeof(*held) * SWEET_SURFACE_CLIENTS_MAX);
+	uint32_t (*counts)[4] = (uint32_t (*)[4])IOMallocZeroData(sizeof(*counts) * SWEET_SURFACE_CLIENTS_MAX);
+	uint32_t inTable = 0, users = 0, frames = 0, clients = 0;
+	size_t used = 0;
+	int error;
+
+	if (text == NULL || held == NULL || counts == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	if (sweet_surface_lock != NULL) {
+		IOLockLock(sweet_surface_lock);
+		for (uint32_t id = 1; id < SWEET_SURFACE_MAX_ID; id++) {
+			if (sweet_surface_table[id] != NULL) {
+				inTable++;
+				users += sweet_surface_users[id];
+				frames += sweet_surface_table[id]->mfcFrame ? 1 : 0;
+			}
+		}
+		IOLockUnlock(sweet_surface_lock);
+	}
+	if (sweet_surface_clients_lock != NULL) {
+		IOLockLock(sweet_surface_clients_lock);
+		for (uint32_t i = 0; i < SWEET_SURFACE_CLIENTS_MAX; i++) {
+			if (sweet_surface_clients[i] != NULL) {
+				sweet_surface_clients[i]->retain();
+				held[clients++] = sweet_surface_clients[i];
+			}
+		}
+		IOLockUnlock(sweet_surface_clients_lock);
+	}
+	for (uint32_t i = 0; i < clients; i++) {
+		held[i]->census(counts[i]);
+	}
+	used += scnprintf(text + used, size - used, "table %u (users %u), objects %d, buffers %llu KB, mfc frames %u (%llu KB), "
+	    "pool free %u, clients %u:", inTable, users, sweet_surface_objects, sweet_surface_wired >> 10, frames,
+	    sweet_surface_low >> 10, sweet_mfc_pool_lock != NULL ? starlte_mfc_pool_free() : 0, clients);
+	for (uint32_t n = 0; n < clients; n++) {
+		uint32_t best = clients;
+		for (uint32_t i = 0; i < clients; i++) {
+			if (counts[i][0] != 0 && (best == clients || counts[i][1] > counts[best][1])) {
+				best = i;
+			}
+		}
+		if (best == clients) {
+			break;
+		}
+		used += scnprintf(text + used, size - used, " %s[%d] %u (%u KB, mfc %u, multi %u);", held[best]->name(),
+		    held[best]->pid(), counts[best][0], counts[best][1], counts[best][2], counts[best][3]);
+		counts[best][0] = 0;
+	}
+	error = SYSCTL_OUT(req, text, strlen(text) + 1);
+out:
+	for (uint32_t i = 0; held != NULL && i < clients; i++) {
+		held[i]->release();
+	}
+	if (counts != NULL) {
+		IOFreeData(counts, sizeof(*counts) * SWEET_SURFACE_CLIENTS_MAX);
+	}
+	if (held != NULL) {
+		IOFreeData(held, sizeof(*held) * SWEET_SURFACE_CLIENTS_MAX);
+	}
+	if (text != NULL) {
+		IOFreeData(text, size);
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetsurf, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sweet_surface_census_sysctl, "A", "IOSurfaces: the table, objects alive, bytes, and who has them mapped");
 }
 #endif /* SWEET */
