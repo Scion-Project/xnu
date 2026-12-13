@@ -169,6 +169,9 @@ synthetic(void)
 	CHECK(lz4c_chunk(before, sizeof(before), out, 8) != 0, "a match reaching before the chunk was taken");
 	const uint8_t stored[] = { 'b', 'v', '4', '-', 3, 0, 0, 0, 'a', 'b', 'c', 'b', 'v', '4', '$' };
 	CHECK(lz4c_chunk(stored, sizeof(stored), out, 3) == 0 && memcmp(out, "abc", 3) == 0, "a stored block was not taken");
+	const uint8_t raw[] = { 0xff, 0, 0, 0, 0, 'E', 'N', 'D', ' ' };
+	CHECK(lz4c_chunk(raw, sizeof(raw), out, 8) == 0 && memcmp(out, "\0\0\0\0END ", 8) == 0, "a chunk kept as it is (0xff) was not taken");
+	CHECK(lz4c_chunk(raw, sizeof(raw), out, 7) != 0 && lz4c_chunk(raw, sizeof(raw), out, 9) != 0, "a 0xff chunk of another length was taken");
 	const uint8_t unknown[] = { 'b', 'v', 'x', '2', 0, 0, 0, 0, 'b', 'v', '4', '$' };
 	CHECK(lz4c_chunk(unknown, sizeof(unknown), out, 0) != 0, "a block of another kind was taken");
 	printf("synthetic: libcompression made %u bv41 chunks, %u bv4- chunks, %u others\n", kinds_seen[0], kinds_seen[1], kinds_seen[2]);
