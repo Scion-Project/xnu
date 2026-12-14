@@ -41,6 +41,8 @@
 #include <sys/hakios.starlte_display_power.h>     /* bsd/dev/starlte_display_power.c: the screen as iOS asked */
 #include "hakios.sweetfb_lockblank.h"   /* sweetfb_lockblank's rule (scion-kernel drivers/display/sweetfb, fork_copy) */
 extern "C" uint64_t sweet_hid_power_down_at;    /* hid/SweetHID.cpp: the last Power key down */
+#include "hakios.sweetbl_policy.h"      /* when iOS's display off is honoured (scion-kernel drivers/display/sweetfb) */
+extern "C" void sweet_bl_backboardd_gone(uint64_t lived_ns);   /* SweetBacklight.cpp: its way back */
 #endif
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -530,6 +532,12 @@ public:
 	io_user_reference_t fFunc[SWEET_FB_NOTIFY_TYPES];
 	io_user_reference_t fRefcon[SWEET_FB_NOTIFY_TYPES];
 	uint32_t            fFIMask;        /* sweetfb_frameinfo: the keys this client enabled (selector 73) */
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	uint64_t            fOpenedAt;      /* mach_absolute_time() of the open */
+	uint64_t            fFirstOn;       /* of its first RequestPowerChange(1), 0 = none yet */
+	bool                fBackboardd;    /* opened by backboardd (SweetBacklight.cpp's way back counts its ends) */
+	bool                fGone;          /* clientClose counted */
+#endif
 
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -2596,6 +2604,12 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID,
 		return false;
 	}
 	fTask = owningTask;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	char who[24];
+	proc_selfname(who, sizeof(who));
+	fOpenedAt = mach_absolute_time();
+	fBackboardd = strcmp(who, "backboardd") == 0;
+#endif
 	return true;
 }
 
@@ -2613,6 +2627,14 @@ IOMobileFramebufferUserClient::start(IOService *provider)
 IOReturn
 IOMobileFramebufferUserClient::clientClose(void)
 {
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (fBackboardd && !fGone) {
+		uint64_t lived = 0;
+		fGone = true;
+		absolutetime_to_nanoseconds(mach_absolute_time() - fOpenedAt, &lived);
+		sweet_bl_backboardd_gone(lived);
+	}
+#endif
 	if (fFB != NULL) {
 		fFB->removeClient(this);
 		IOLockLock(fFB->fLock);
@@ -2763,7 +2785,32 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 				IOLog("SWEET FB CAV: RequestPowerChange(%llu) at %llu ms: CA renders %s\n", args->scalarInput[0],
 				    up / 1000000ULL, off ? "at most 10 Hz from now on (display off)" : "on vsync");
 			}
-#if defined(ARM64_BOARD_CONFIG_A5XELTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+			int keep_on = 0;
+			if (!off && fFirstOn == 0) {
+				fFirstOn = mach_absolute_time();
+			}
+			if (off && PE_parse_boot_argn("a5fb_keep_on", &keep_on, sizeof(keep_on)) && keep_on) {
+				/* backboardd's own off after it starts must not blank the phone; the user's lock (a Power
+				 * press just before) and auto-lock (the display on for 30 s and more) do (hakios.sweetbl_policy.h) */
+				uint64_t now_ns = 0, press_ns = 0, first_ns = 0;
+				uint64_t press = __atomic_load_n(&sweet_hid_power_down_at, __ATOMIC_RELAXED);
+				absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+				if (press != 0) {
+					absolutetime_to_nanoseconds(press, &press_ns);
+				}
+				if (fFirstOn != 0) {
+					absolutetime_to_nanoseconds(fFirstOn, &first_ns);
+				}
+				if (!sbl_off_allowed(now_ns, press_ns, first_ns)) {
+					IOLog("A5XELTE FB: display-off request ignored (a5fb_keep_on: no Power press in 3 s, on %llu s)\n",
+					    first_ns ? (now_ns - first_ns) / 1000000000ULL : 0);
+					break;
+				}
+				IOLog("A5XELTE FB: display-off %s\n", press_ns && now_ns - press_ns <= SBL_OFF_PRESS_NS ?
+				    "after Power press" : "after 30 s on (auto-lock)");
+			}
+#elif defined(ARM64_BOARD_CONFIG_A5XELTE)
 			int keep_on = 0;
 			if (off && PE_parse_boot_argn("a5fb_keep_on", &keep_on, sizeof(keep_on)) && keep_on) {
 				/* backboardd also asks for off on its own (right after the
