@@ -73,6 +73,12 @@
 #include <os/log_private.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/protos.h>
+#if defined(__arm64__)
+#include <pexpert/arm64/board_config.h>
+#endif
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#include "arm/hakios.sweetbl_policy.h"  /* sbl_sleep_disabled (scion-kernel drivers/display/sweetfb, profiles/ios-27.copy) */
+#endif
 #include <AssertMacros.h>
 
 #include <sys/time.h>
@@ -8511,6 +8517,17 @@ IOPMrootDomain::dispatchPowerEvent(
 					gSleepDisabledFlag = 0;
 				}
 			}
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+			/* the S9 cannot suspend a CPU (SweetCPU.cpp panics), so no system sleep unless sweetsleep=1 */
+			{
+				uint32_t sweetsleep = 0;
+				(void)PE_parse_boot_argn("sweetsleep", &sweetsleep, sizeof(sweetsleep));
+				if (sbl_sleep_disabled(sweetsleep)) {
+					gSleepDisabledFlag = 1;
+					IOLog("STARLTE PM: system sleep disabled (this kernel cannot suspend a CPU; sweetsleep=1 to try)\n");
+				}
+			}
+#endif
 
 			if (lowBatteryCondition || thermalEmergencyState) {
 				if (lowBatteryCondition) {
