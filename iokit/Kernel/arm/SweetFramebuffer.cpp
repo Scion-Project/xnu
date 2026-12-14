@@ -39,6 +39,8 @@
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 #include "hakios.sweetfb_present.h"   /* sweetfb_nowait's state machine (scion-kernel drivers/display/sweetfb, fork_copy) */
 #include <sys/hakios.starlte_display_power.h>     /* bsd/dev/starlte_display_power.c: the screen as iOS asked */
+#include "hakios.sweetfb_lockblank.h"   /* sweetfb_lockblank's rule (scion-kernel drivers/display/sweetfb, fork_copy) */
+extern "C" uint64_t sweet_hid_power_down_at;    /* hid/SweetHID.cpp: the last Power key down */
 #endif
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -396,6 +398,19 @@ static uint32_t sweet_fb_fi, sweet_fb_fi_sent;
  *  - every sel 12 call with its uptime; the swap record's brightness fields when they change.
  */
 static int sweet_fb_cav;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+/*
+ * sweetfb_lockblank (on by default; sweetfb_lockblank=0: the old way): after a Power press that locks the phone the
+ * panel is drawn black, and the first swap after lights it again. iOS 27 never sends RequestPowerChange(0) on this
+ * phone (CoreBrightness has no container for the panel), so the lock screen stayed lit while iOS dropped every touch
+ * (phone 2, 14 Dec 2026: "it hangs when I lock and try to unlock"). The rule, and why a lock is told from a wake by its
+ * frames: scion-kernel drivers/display/sweetfb/hakios.sweetfb_lockblank.h. Only the pixels go black (the off path's
+ * fade); the panel stays powered and nothing else is told.
+ */
+static uint32_t sweet_fb_lockblank = 1;
+static struct sflb_state sweet_fb_lb;
+static uint64_t sweet_fb_last_swap_at;          /* mach_absolute_time of the last SwapEnd */
+#endif
 /*
  * boot-arg sweetfb_rate=30 (off by default; NOT run on a phone when written, 9 Dec 2026; scion-kernel docs/ios27/SMOOTH.md):
  * the display said to refresh at most 30 times a second, by the answer CoreAnimation reads for it (sweetfb_cav's
@@ -717,6 +732,10 @@ AppleCLCD::start(IOService *provider)
 	setProperty("IOMFBYUV420UnSupported", true);
 	setProperty("IOMFBRGBMultiPlaneSupportKey", false);
 	PE_parse_boot_argn("sweetfb_cav", &sweet_fb_cav, sizeof(sweet_fb_cav));
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	PE_parse_boot_argn("sweetfb_lockblank", &sweet_fb_lockblank, sizeof(sweet_fb_lockblank));
+	IOLog("SWEET FB: lock blank %s (sweetfb_lockblank=%u)\n", sweet_fb_lockblank ? "on" : "off", sweet_fb_lockblank);
+#endif
 	{
 		/* also on with boot-arg sweetspeed&2048 */
 		if ((sweet_speed_flags() & 2048) != 0) {
@@ -858,6 +877,39 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
 	}
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	int lb = SFLB_NONE;
+	if (sweet_fb_lockblank) {
+		uint64_t press = __atomic_load_n(&sweet_hid_power_down_at, __ATOMIC_RELAXED);
+		uint64_t swapped = __atomic_load_n(&sweet_fb_last_swap_at, __ATOMIC_RELAXED);
+		uint64_t now_ns = 0, press_ns = 0, swap_ns = 0;
+		absolutetime_to_nanoseconds(now, &now_ns);
+		if (press != 0) {
+			absolutetime_to_nanoseconds(press, &press_ns);
+		}
+		if (swapped != 0) {
+			absolutetime_to_nanoseconds(swapped, &swap_ns);
+		}
+		/* iOS's own off (selector 12) is fPowerOff without a blank of ours */
+		lb = sflb_tick(&sweet_fb_lb, now_ns, press_ns, swap_ns, fb->fPowerOff && !sweet_fb_lb.blanked);
+		if (lb == SFLB_BLANK) {
+			fb->fPowerOff = true;           /* the fade below, as for RequestPowerChange(0) */
+			fb->fFadeStep = 0;
+		} else if (lb == SFLB_UNBLANK) {
+			fb->fPowerOff = false;
+			fb->fFadeStep = 0;
+			fb->fDirty = true;              /* redraw the latest frame, as RequestPowerChange(1) does */
+			if (sweet_fb_nowait) {
+				sfp_redraw(&fb->fPres);
+			}
+		}
+	}
+	if (lb != SFLB_NONE) {
+		IOLog("SWEET FB: lock blank: %s (%u black, %u lit again)\n",
+		    lb == SFLB_BLANK ? "black after a lock (no frame since the Power press)" : "lit again by a frame",
+		    sweet_fb_lb.blanks, sweet_fb_lb.unblanks);
+	}
+#endif
 	if (fb->fPowerOff) {
 		/* Fade out: halve every channel each vsync, then black, then idle. */
 		uint32_t step = fb->fFadeStep;
@@ -1376,6 +1428,7 @@ void
 AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 {
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
+	__atomic_store_n(&sweet_fb_last_swap_at, mach_absolute_time(), __ATOMIC_RELAXED);   /* sweetfb_lockblank */
 	if (size >= 0x366) {
 		sweet_fb_swap_brightness(rec);
 	}

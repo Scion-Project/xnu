@@ -1124,6 +1124,10 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 	collection->release();
 }
 
+/* the last press of the Power key (key 0 down), mach_absolute_time; SweetFramebuffer.cpp's lock blank reads it */
+extern "C" uint64_t sweet_hid_power_down_at;
+uint64_t sweet_hid_power_down_at;
+
 /* key: 0 power (side button), 1 volume up, 2 volume down, 3 Menu (a Home button's usage; the console's "button menu") */
 extern "C" void
 sweet_hid_key(int key, int down)
@@ -1133,6 +1137,9 @@ sweet_hid_key(int key, int down)
 		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
 	};
 
+	if (key == 0 && down) {
+		__atomic_store_n(&sweet_hid_power_down_at, mach_absolute_time(), __ATOMIC_RELAXED);
+	}
 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
 		gSweetButtons->key(usages[key], down != 0);
 	}
