@@ -13,7 +13,13 @@
  * tree published none.
  *
  * What it does. It exists, says so, and writes down what is asked of it: every key set on it and every key asked for
- * that it does not have (the first 48 of each), and every attempt to open it. It takes no brightness: the panel's
+ * that it does not have (the first 48 of each), and every attempt to open it. It gives CoreBrightness what it reads to
+ * build the display's container (scion-kernel drivers/display/sweetfb/hakios.sweetbl_policy.h says what and why): the
+ * backlight's calibration ("backlight-calibration-parameters") and the nits of each brightness step
+ * ("backlight-marketing-table"); without them the container's display has no nits table and backboardd crashes on it
+ * (14 December). If backboardd's framebuffer client still goes away twice in a row early (a crash loop; launchd reboots
+ * the phone at the third), the service withdraws itself for the rest of the boot and the next backboardd finds no
+ * backlight, as without backlight=1 (sweet_bl_backboardd_gone, from SweetFramebuffer.cpp). It takes no brightness: the panel's
  * brightness keeps coming with each swap (SweetFramebuffer.cpp, sweetspeed&512), so nothing here can fight it. What the
  * log shows on the phone decides what, if anything, it has to answer next.
  *
@@ -28,11 +34,13 @@
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
+#include "hakios.sweetbl_policy.h"      /* scion-kernel drivers/display/sweetfb, profiles/ios-27.copy */
 
 #define SWEET_BL_SAID   48      /* lines of each kind */
 
@@ -54,6 +62,10 @@ private:
 };
 
 OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
+static IOLock            *sweet_bl_lock;        /* sweet_bl_self and sweet_bl_rev */
+static AppleARMBacklight *sweet_bl_self;        /* published and not withdrawn */
+static struct sbl_revert  sweet_bl_rev;
 
 static uint32_t
 sweet_bl_mode(void)
@@ -102,9 +114,34 @@ AppleARMBacklight::start(IOService *provider)
 	}
 	OSSafeReleaseNULL(range);
 	OSSafeReleaseNULL(params);
+	/* CoreBrightness's calibration, 16.16 nits */
+	OSDictionary *calib = OSDictionary::withCapacity(SBL_CAL_N);
+	if (calib != NULL) {
+		for (unsigned i = 0; i < SBL_CAL_N; i++) {
+			n = OSNumber::withNumber(sbl_calibration[i].fixed, 32);
+			if (n != NULL) {
+				calib->setObject(sbl_calibration[i].key, n);
+				n->release();
+			}
+		}
+		setProperty("backlight-calibration-parameters", calib);
+		calib->release();
+	}
+	/* the nits table: little-endian 32-bit 16.16 values, as this (little-endian) kernel holds them */
+	setProperty("backlight-marketing-table", (void *)sbl_marketing_table, (unsigned)sizeof(sbl_marketing_table));
+	if (sweet_bl_lock == NULL) {
+		sweet_bl_lock = IOLockAlloc();
+	}
+	if (sweet_bl_lock != NULL) {
+		IOLockLock(sweet_bl_lock);
+		sweet_bl_self = this;
+		IOLockUnlock(sweet_bl_lock);
+	}
 	registerService();
-	IOLog("SWEET BACKLIGHT: backlight=%u: AppleARMBacklight published (backlight-control, brightness 0 to 65536); "
-	    "it takes nothing, it writes down what is asked of it\n", sweet_bl_mode());
+	IOLog("SWEET BACKLIGHT: backlight=%u: AppleARMBacklight published (backlight-control, brightness 0 to 65536, "
+	    "calibration %u to %u nits, %u-step nits table); it takes nothing, it writes down what is asked of it; "
+	    "%u early backboardd deaths in a row withdraw it\n", sweet_bl_mode(), SBL_NITS_MIN, SBL_NITS_MAX, SBL_TABLE_N,
+	    SBL_REVERT_DEATHS);
 	return true;
 }
 
@@ -158,5 +195,37 @@ AppleARMBacklight::newUserClient(task_t owningTask, void *securityID, UInt32 typ
 		IOLog("SWEET BACKLIGHT: open with type %u: %#x (no user client here)\n", (unsigned)type, ret);
 	}
 	return ret;
+}
+
+/* SweetFramebuffer.cpp: a framebuffer client of backboardd (pid) went away after lived_ns; it holds three, each process
+ * counts once */
+extern "C" void
+sweet_bl_backboardd_gone(int pid, uint64_t lived_ns)
+{
+	AppleARMBacklight *bl = NULL;
+	int withdraw;
+
+	if (sweet_bl_lock == NULL) {
+		return;
+	}
+	IOLockLock(sweet_bl_lock);
+	int counted = sweet_bl_self != NULL && pid != sweet_bl_rev.last_pid;
+	withdraw = sbl_client_gone(&sweet_bl_rev, pid, lived_ns, sweet_bl_self != NULL);
+	if (counted) {
+		IOLog("SWEET BACKLIGHT: backboardd[%d] gone after %llu s (%u early in a row)%s\n", pid,
+		    lived_ns / 1000000000ULL, sweet_bl_rev.short_deaths, withdraw ? ": withdrawn for this boot" : "");
+	}
+	if (withdraw) {
+		bl = sweet_bl_self;
+		sweet_bl_self = NULL;
+		bl->retain();
+	}
+	IOLockUnlock(sweet_bl_lock);
+	if (bl != NULL) {
+		IOLog("SWEET BACKLIGHT: CoreBrightness took backboardd down %u times in a row: AppleARMBacklight withdrawn, "
+		    "the next backboardd has no backlight (as backlight=0) until the next boot\n", SBL_REVERT_DEATHS);
+		bl->terminate();
+		bl->release();
+	}
 }
 #endif /* ARM64_BOARD_CONFIG_STARLTE */
