@@ -42,7 +42,7 @@
 #include "hakios.sweetfb_lockblank.h"   /* sweetfb_lockblank's rule (scion-kernel drivers/display/sweetfb, fork_copy) */
 extern "C" uint64_t sweet_hid_power_down_at;    /* hid/SweetHID.cpp: the last Power key down */
 #include "hakios.sweetbl_policy.h"      /* when iOS's display off is honoured (scion-kernel drivers/display/sweetfb) */
-extern "C" void sweet_bl_backboardd_gone(uint64_t lived_ns);   /* SweetBacklight.cpp: its way back */
+extern "C" void sweet_bl_backboardd_gone(int pid, uint64_t lived_ns);   /* SweetBacklight.cpp: its way back */
 #endif
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -536,6 +536,7 @@ public:
 	uint64_t            fOpenedAt;      /* mach_absolute_time() of the open */
 	uint64_t            fFirstOn;       /* of its first RequestPowerChange(1), 0 = none yet */
 	bool                fBackboardd;    /* opened by backboardd (SweetBacklight.cpp's way back counts its ends) */
+	int                 fPid;           /* of the process that opened it */
 	bool                fGone;          /* clientClose counted */
 #endif
 
@@ -2609,6 +2610,7 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID,
 	proc_selfname(who, sizeof(who));
 	fOpenedAt = mach_absolute_time();
 	fBackboardd = strcmp(who, "backboardd") == 0;
+	fPid = proc_selfpid();
 #endif
 	return true;
 }
@@ -2632,7 +2634,7 @@ IOMobileFramebufferUserClient::clientClose(void)
 		uint64_t lived = 0;
 		fGone = true;
 		absolutetime_to_nanoseconds(mach_absolute_time() - fOpenedAt, &lived);
-		sweet_bl_backboardd_gone(lived);
+		sweet_bl_backboardd_gone(fPid, lived);
 	}
 #endif
 	if (fFB != NULL) {

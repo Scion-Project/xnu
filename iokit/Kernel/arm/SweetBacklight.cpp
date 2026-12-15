@@ -197,9 +197,10 @@ AppleARMBacklight::newUserClient(task_t owningTask, void *securityID, UInt32 typ
 	return ret;
 }
 
-/* SweetFramebuffer.cpp: backboardd's framebuffer client went away after lived_ns */
+/* SweetFramebuffer.cpp: a framebuffer client of backboardd (pid) went away after lived_ns; it holds three, each process
+ * counts once */
 extern "C" void
-sweet_bl_backboardd_gone(uint64_t lived_ns)
+sweet_bl_backboardd_gone(int pid, uint64_t lived_ns)
 {
 	AppleARMBacklight *bl = NULL;
 	int withdraw;
@@ -208,9 +209,10 @@ sweet_bl_backboardd_gone(uint64_t lived_ns)
 		return;
 	}
 	IOLockLock(sweet_bl_lock);
-	withdraw = sbl_client_gone(&sweet_bl_rev, lived_ns, sweet_bl_self != NULL);
-	if (sweet_bl_self != NULL) {
-		IOLog("SWEET BACKLIGHT: backboardd's framebuffer client gone after %llu s (%u early in a row)%s\n",
+	int counted = sweet_bl_self != NULL && pid != sweet_bl_rev.last_pid;
+	withdraw = sbl_client_gone(&sweet_bl_rev, pid, lived_ns, sweet_bl_self != NULL);
+	if (counted) {
+		IOLog("SWEET BACKLIGHT: backboardd[%d] gone after %llu s (%u early in a row)%s\n", pid,
 		    lived_ns / 1000000000ULL, sweet_bl_rev.short_deaths, withdraw ? ": withdrawn for this boot" : "");
 	}
 	if (withdraw) {
