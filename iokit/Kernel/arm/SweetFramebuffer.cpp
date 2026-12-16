@@ -2606,8 +2606,13 @@ AppleCLCD::dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint3
 void
 AppleCLCD::fadeoffApply(unsigned act, int level)
 {
-	uint64_t now_ns = 0;
+	uint64_t now_ns = 0, press_ns = 0, press = __atomic_load_n(&sweet_hid_power_down_at, __ATOMIC_RELAXED);
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	if (press != 0) {
+		absolutetime_to_nanoseconds(press, &press_ns);
+	}
+	/* ms since the last Power key down (the press that locked or woke it), -1 if none or later */
+	long long since_press = press_ns != 0 && press_ns <= now_ns ? (long long)((now_ns - press_ns) / 1000000ULL) : -1;
 	if (act & SFO_ACT_LEVEL) {
 		(void)hakios_panel_brightness(level);
 		sweet_fb_fo_steps++;
@@ -2623,9 +2628,9 @@ AppleCLCD::fadeoffApply(unsigned act, int level)
 				row[x] = 0;
 			}
 		}
-		IOLog("SWEET FB: fade-off: display off (28) %s %llu ms after the off, %u brightness steps before it (to %d); the "
-		    "buffer drawn black %s\n", rc == 0 ? "sent" : rc == EIO ? "NOT SENT (EIO)" : rc == EBUSY ? "left to panel_sleep" :
-		    "not sent (no panel)", (now_ns - sweet_fb_fo.off_at) / 1000000ULL, sweet_fb_fo_steps, sweet_fb_fo.level,
+		IOLog("SWEET FB: fade-off: display off (28) %s %llu ms after the off (%lld ms after the Power press), %u brightness "
+		    "steps before it (to %d); the buffer drawn black %s\n", rc == 0 ? "sent" : rc == EIO ? "NOT SENT (EIO)" : rc == EBUSY ? "left to panel_sleep" :
+		    "not sent (no panel)", (now_ns - sweet_fb_fo.off_at) / 1000000ULL, since_press, sweet_fb_fo_steps, sweet_fb_fo.level,
 		    rc == 0 ? "behind it" : "in one write-only pass");
 		if (sweet_fb_fadeoff & 2) {
 			IOLog("SWEET FB: fade-off: the panel's power mode (0A) after the display off: %#x\n",
@@ -2637,9 +2642,9 @@ AppleCLCD::fadeoffApply(unsigned act, int level)
 		uint64_t on_ns = 0;
 		absolutetime_to_nanoseconds(sweet_fb_fo_on_at, &on_ns);
 		bool fresh = sweet_fb_shown_swap_at > sweet_fb_fo_on_at;
-		IOLog("SWEET FB: fade-off: display on (29) %s %llu ms after the on, %s, brightness %d (%u offs, %u ons, %u lit "
-		    "without a new frame)\n", rc == 0 ? "sent" : rc == EIO ? "NOT SENT (EIO)" : "not ours (panel_sleep or no panel)",
-		    now_ns > on_ns ? (now_ns - on_ns) / 1000000ULL : 0, fresh ? "iOS's new frame on the panel" :
+		IOLog("SWEET FB: fade-off: display on (29) %s %llu ms after the on (%lld ms after the Power press), %s, brightness %d "
+		    "(%u offs, %u ons, %u lit without a new frame)\n", rc == 0 ? "sent" : rc == EIO ? "NOT SENT (EIO)" :
+		    "not ours (panel_sleep or no panel)", now_ns > on_ns ? (now_ns - on_ns) / 1000000ULL : 0, since_press, fresh ? "iOS's new frame on the panel" :
 		    "no new frame yet (lit anyway)", sweet_fb_fo.level, sweet_fb_fo.offs, sweet_fb_fo.ons, sweet_fb_fo.late_ons);
 		sweet_fb_fo_on_retry = rc == EIO && sweet_fb_fo_on_retry < 3 ? sweet_fb_fo_on_retry + 1 : 0;
 		if ((sweet_fb_fadeoff & 2) && rc == 0) {
