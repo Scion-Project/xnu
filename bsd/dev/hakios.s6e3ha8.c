@@ -376,14 +376,21 @@ panel_read(uint8_t reg, uint8_t *buf, uint32_t len)
 	return false;
 }
 
-/* a read from an offset: B0 <offset> first (data type 0x15, Samsung's global parameter: for the next read alone) */
+/* a read from an offset: B0 <offset> before every try (data type 0x15, Samsung's global parameter: it holds for the
+ * next read alone, so a retry without it reads from 0; phone 2, F3: the first try answered an error report, the
+ * retry the register's first bytes) */
 static bool
 panel_read_at(uint8_t reg, uint8_t offset, uint8_t *buf, uint32_t len)
 {
-	if (offset != 0 && !dsim_packet(DCS_SHORT_PARAM | 0xB0u << 8 | (uint32_t)offset << 16, NULL, 0)) {
-		return false;
+	if (offset == 0) {
+		return panel_read(reg, buf, len);
 	}
-	return panel_read(reg, buf, len);
+	for (int attempt = 0; attempt < 3; attempt++) {
+		if (dsim_packet(DCS_SHORT_PARAM | 0xB0u << 8 | (uint32_t)offset << 16, NULL, 0) && dsim_read(reg, buf, len)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /* the level-1, -2 and -3 keys opened (and closed again in the other order), as Samsung's resource-init sequence does */
