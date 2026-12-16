@@ -192,6 +192,7 @@ SYSCTL_DECL(_kern_hakios);
 static vm_offset_t dsim;
 static lck_mtx_t *panel_lock;
 static int panel_level = -1;
+static uint32_t panel_sleep;            /* boot-arg panel_sleep (below) */
 static uint32_t panel_failures, read_failures;
 
 /* the gamma, once worked out from the MTP at start (read only after) */
@@ -572,18 +573,18 @@ hakios_panel_brightness(int level)
 	return panel_set(level);
 }
 
-/* a brightness in nits (iOS 27's swap brightness): the lowest level whose luminance row reaches it; the level sent, or -1 */
-int hakios_panel_brightness_nits(uint32_t nits);
+/* a brightness in nits (iOS 27's swap brightness) as a level 0-255, nothing sent: the lowest level whose luminance row
+ * reaches it (SweetFramebuffer.cpp's sweetfb_fadeoff ramps to it itself) */
+int hakios_panel_level_of_nits(uint32_t nits);
 int
-hakios_panel_brightness_nits(uint32_t nits)
+hakios_panel_level_of_nits(uint32_t nits)
 {
 	int level = 255;
 
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
 	if (frankel_panel_set != NULL) {
 		/* the Pixel 10's panels: 1400 nits at the top of their normal range (hakios.gs_panels.h), taken as linear */
-		level = nits >= 1400 ? 255 : (int)(nits * 255 / 1400);
-		return frankel_panel_set(level) == 0 ? level : -1;
+		return nits >= 1400 ? 255 : (int)(nits * 255 / 1400);
 	}
 #endif
 	if (gamma_ready && gamma_panel != NULL) {
@@ -596,7 +597,68 @@ hakios_panel_brightness_nits(uint32_t nits)
 	} else {
 		level = nits >= 400 ? 255 : (int)(nits * 255 / 400);
 	}
-	return panel_set(level) == 0 ? level : -1;
+	return level;
+}
+
+/* a brightness in nits, sent: the level sent, or -1 */
+int hakios_panel_brightness_nits(uint32_t nits);
+int
+hakios_panel_brightness_nits(uint32_t nits)
+{
+	int level = hakios_panel_level_of_nits(nits);
+
+	return hakios_panel_brightness(level) == 0 ? level : -1;
+}
+
+/*
+ * The display off or on, and nothing else (SweetFramebuffer.cpp, sweetfb_fadeoff: a lock goes dark in the panel, not by
+ * drawing the scanned-out buffer): 9F A5 A5, 28 or 29, 9F 5A 5A (Samsung's star_a3_s0_display_off_cmdtbl and
+ * _display_on_cmdtbl). No sleep-in or -out, no wait: the panel stays powered and keeps its state (DSC, PPS, TE, the
+ * brightness), it only stops showing its picture, and shows the next one it is sent after 29. Not with panel_sleep=1
+ * (that one's sleep-in owns the off). Thread context (the panel's lock). 0 sent, ENODEV without the panel (sweetspeed&512),
+ * EBUSY with panel_sleep=1, EIO if the DSIM did not take a packet.
+ */
+int hakios_s6e3ha8_display(bool on);
+int
+hakios_s6e3ha8_display(bool on)
+{
+	static const uint8_t key1_on[] = { 0x9F, 0xA5, 0xA5 }, key1_off[] = { 0x9F, 0x5A, 0x5A };
+	static const uint8_t display_off[] = { 0x28 }, display_on[] = { 0x29 };
+	bool ok;
+
+	if (dsim == 0 || panel_lock == NULL) {
+		return ENODEV;
+	}
+	if (panel_sleep) {
+		return EBUSY;
+	}
+	lck_mtx_lock(panel_lock);
+	ok = dsim_send(key1_on, sizeof(key1_on)) && dsim_send(on ? display_on : display_off, 1);
+	ok = dsim_send(key1_off, sizeof(key1_off)) && ok;       /* (the key off whatever happened) */
+	lck_mtx_unlock(panel_lock);
+	if (!ok) {
+		say("s6e3ha8: display %s (%s) NOT SENT (FIFOCTRL %x, INTSRC %x)\n", on ? "on" : "off", on ? "29" : "28",
+		    rd(DSIM_FIFOCTRL), rd(DSIM_INTSRC));
+	}
+	return ok ? 0 : EIO;
+}
+
+/* the panel's power mode (DCS 0A, one byte: bit 2 the display on, bit 4 out of sleep), read back for a phone test's
+ * evidence (sweetfb_fadeoff=3); -1 if the read did not come back */
+int hakios_s6e3ha8_power_mode(void);
+int
+hakios_s6e3ha8_power_mode(void)
+{
+	uint8_t mode = 0;
+	bool ok;
+
+	if (dsim == 0 || panel_lock == NULL) {
+		return -1;
+	}
+	lck_mtx_lock(panel_lock);
+	ok = panel_read(0x0A, &mode, 1);
+	lck_mtx_unlock(panel_lock);
+	return ok ? mode : -1;
 }
 
 
@@ -659,7 +721,6 @@ hakios_s6e3ha8_blank(int (*say_as)(const char *, ...))
  * screen as before -- dark only by its brightness). 0 sent, ENODEV without panel_sleep=1 (or panel=1), EIO if the DSIM
  * did not take a packet.
  */
-static uint32_t panel_sleep;
 static bool panel_asleep;
 
 int
