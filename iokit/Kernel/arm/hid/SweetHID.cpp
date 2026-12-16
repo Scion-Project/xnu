@@ -1125,7 +1125,6 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 }
 
 /* the last press of the Power key (key 0 down), mach_absolute_time; SweetFramebuffer.cpp's lock blank reads it */
-extern "C" uint64_t sweet_hid_power_down_at;
 uint64_t sweet_hid_power_down_at;
 
 /* key: 0 power (side button), 1 volume up, 2 volume down, 3 Menu (a Home button's usage; the console's "button menu") */

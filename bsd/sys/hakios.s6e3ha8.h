@@ -12,6 +12,12 @@ __BEGIN_DECLS
 /* panel_sleep=1: the screen's off puts the panel to sleep (28, 10), its on wakes it (11, the brightness, 29). Thread
  * context; waits about 120 ms. 0 sent, ENODEV without panel_sleep=1 (or the panel not set up), EIO if the DSIM did not
  * take a packet. */
+void hakios_s6e3ha8_init(void);
+
+int hakios_panel_brightness(int level);
+
+int hakios_panel_brightness_nits(unsigned int nits);
+
 int hakios_s6e3ha8_power(bool on);
 
 /* The display off (28) or on (29) alone, the panel powered and set up as it is (SweetFramebuffer.cpp's sweetfb_fadeoff).

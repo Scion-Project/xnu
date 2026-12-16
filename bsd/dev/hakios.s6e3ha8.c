@@ -581,7 +581,6 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFL
     panel_sysctl_brightness, "I", "the panel's brightness, 0-255 (-1: never set); writing sets it (Galaxy S9, panel=1)");
 
 /* brightness 0-255 for the framebuffer (SweetFramebuffer.cpp): 0, or an errno (EINVAL while the panel is not started) */
-int hakios_panel_brightness(int level);
 int
 hakios_panel_brightness(int level)
 {
@@ -621,7 +620,6 @@ hakios_panel_level_of_nits(uint32_t nits)
 }
 
 /* a brightness in nits, sent: the level sent, or -1 */
-int hakios_panel_brightness_nits(uint32_t nits);
 int
 hakios_panel_brightness_nits(uint32_t nits)
 {
