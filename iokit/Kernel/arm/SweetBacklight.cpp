@@ -40,6 +40,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.sweet_bl.h>
 #include "hakios.sweetbl_policy.h"      /* scion-kernel drivers/display/sweetfb, profiles/ios-27.copy */
 
 #define SWEET_BL_SAID   48      /* lines of each kind */
@@ -199,7 +200,7 @@ AppleARMBacklight::newUserClient(task_t owningTask, void *securityID, UInt32 typ
 
 /* SweetFramebuffer.cpp: a framebuffer client of backboardd (pid) went away after lived_ns; it holds three, each process
  * counts once */
-extern "C" void
+void
 sweet_bl_backboardd_gone(int pid, uint64_t lived_ns)
 {
 	AppleARMBacklight *bl = NULL;

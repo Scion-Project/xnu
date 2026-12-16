@@ -45,9 +45,9 @@
 #include "hakios.sweetfb_lockblank.h"   /* sweetfb_lockblank's rule (scion-kernel drivers/display/sweetfb, fork_copy) */
 #include "hakios.sweetfb_fadeoff.h"     /* sweetfb_fadeoff's off and on (scion-kernel drivers/display/sweetfb, fork_copy) */
 #include <sys/errno.h>
-extern "C" uint64_t sweet_hid_power_down_at;    /* hid/SweetHID.cpp: the last Power key down */
+#include <sys/hakios.sweet_hid.h>       /* hid/SweetHID.cpp: the last Power key down (sweet_hid_power_down_at) */
 #include "hakios.sweetbl_policy.h"      /* when iOS's display off is honoured (scion-kernel drivers/display/sweetfb) */
-extern "C" void sweet_bl_backboardd_gone(int pid, uint64_t lived_ns);   /* SweetBacklight.cpp: its way back */
+#include <sys/hakios.sweet_bl.h>        /* SweetBacklight.cpp: its way back (sweet_bl_backboardd_gone) */
 #endif
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -190,13 +190,7 @@ static uint32_t sweet_fb_sbx;
 #endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 /* the S6E3HA8 panel brightness (bsd/dev/hakios.s6e3ha8.c; on with boot-arg sweetspeed&512) */
-extern "C" void hakios_s6e3ha8_init(void);
-extern "C" int hakios_panel_brightness(int level);
-extern "C" int hakios_panel_brightness_nits(uint32_t nits);
-extern "C" int hakios_panel_level_of_nits(uint32_t nits);
-extern "C" int hakios_s6e3ha8_display(bool on);
-extern "C" int hakios_s6e3ha8_power_mode(void);
-extern "C" void hakios_panel_want_hook(void (*hook)(int level));
+#include <sys/hakios.s6e3ha8.h>
 /*
  * sweetfb_fadeoff (on by default; sweetfb_fadeoff=0: the old pixel fade; =3: also the panel's power mode read back after
  * each display off and on, for a phone test). A lock dims in the panel's own brightness, a step each vsync over 200 ms,
