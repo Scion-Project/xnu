@@ -43,6 +43,13 @@ extern void kperf_kernel_configure(char *);
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeysPrivate.h>
 #include <IOKit/IOCPU.h>
+#if defined(__arm64__)
+#include <pexpert/arm64/board_config.h>
+#endif
+#if defined(STARLTE)
+#include <arm64/sweet_m3off.h>
+#include <arm64/sweet_suspend.h>
+#endif
 #include "IOKitKernelInternal.h"
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -265,6 +272,9 @@ IOCPUSleepKernel(void)
 	IOPMrootDomain  *rootDomain = IOService::getPMRootDomain();
 
 	printf("IOCPUSleepKernel enter\n");
+#if defined(STARLTE)
+	sweet_suspend_pre_sleep();
+#endif
 	sched_override_available_cores_for_sleep();
 
 	rootDomain->tracePoint( kIOPMTracePointSleepPlatformActions );
@@ -300,6 +310,11 @@ IOCPUSleepKernel(void)
 		if (target->getCPUNumber() == (UInt32)boot_cpu_id) {
 			bootCPU = target;
 		} else if (target->getCPUState() == kIOCPUStateRunning) {
+#if defined(STARLTE)
+			if (sweet_m3off_is_off(target->getCPUNumber())) {
+				continue;
+			}
+#endif
 #if defined(__x86_64__)
 			currentShutdownTarget = target;
 #endif
@@ -312,6 +327,9 @@ IOCPUSleepKernel(void)
 	assert(cpu_number() == boot_cpu_id);
 
 	console_suspend();
+#if defined(STARLTE)
+	sweet_suspend_console_suspended();
+#endif
 
 	rootDomain->tracePoint( kIOPMTracePointSleepPlatformDriver );
 	rootDomain->stop_watchdog_timer();
@@ -340,6 +358,9 @@ IOCPUSleepKernel(void)
 	rootDomain->start_watchdog_timer();
 
 	console_resume();
+#if defined(STARLTE)
+	sweet_suspend_console_resumed();
+#endif
 
 	rootDomain->tracePoint( kIOPMTracePointWakeCPUs );
 
@@ -349,6 +370,11 @@ IOCPUSleepKernel(void)
 
 		// Skip the already-woken boot CPU.
 		if (target->getCPUNumber() != (UInt32)boot_cpu_id) {
+#if defined(STARLTE)
+			if (sweet_m3off_is_off(target->getCPUNumber())) {
+				continue;
+			}
+#endif
 			if (target->getCPUState() == kIOCPUStateRunning) {
 				panic("Spurious wakeup of cpu %u", (unsigned int)(target->getCPUNumber()));
 			}
@@ -359,6 +385,9 @@ IOCPUSleepKernel(void)
 		}
 	}
 
+#if defined(STARLTE)
+	sweet_suspend_post_resume();
+#endif
 	rootDomain->tracePoint( kIOPMTracePointWakePlatformActions );
 	IOPlatformActionsPostResume();
 

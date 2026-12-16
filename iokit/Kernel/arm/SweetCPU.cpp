@@ -8,15 +8,20 @@
 #if defined(SWEET)
 #include <IOKit/IOCPU.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformActions.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <arm64/proc_reg.h>
 #include <machine/atomic.h>
 #include <kern/clock.h>
+#include <kern/cpu_number.h>
 #include <kern/processor.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#if defined(STARLTE)
+#include <arm64/sweet_suspend.h>
+#endif
 
 extern "C" void sweet_secondary_entry(void);
 extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
@@ -295,8 +300,12 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
 	ml_set_max_cpus(topology->max_cpu_id + 1);
 	IOLog(CPU_PORT_NAME " CPU: %u/%u CPUs initialized, SGI1 verified\n",
 	    topology->num_cpus, topology->num_cpus);
+#if defined(STARLTE)
+	/* sweetsleep= Stage A probe + Stage B s2idle (osfmk/arm64/sweet_suspend.c); before sweet_c2_start */
+	sweet_suspend_init();
+#endif
 #if defined(STARLTE) || defined(FRANKEL)
-	/* core power-down in idle: nothing unless sweetc2 or sweetc2dry (osfmk/arm64/sweet_c2.c) */
+	/* core power-down in idle: nothing unless sweetc2, sweetc2dry or sweetsleep Stage A (osfmk/arm64/sweet_c2.c) */
 	sweet_c2_start();
 #endif
 #if defined(STARLTE)
@@ -336,9 +345,13 @@ SweetCPU::initCPU(bool boot)
 {
 	if (!boot) {
 #if defined(STARLTE)
-		/* an M3 started again after m3off took it offline: Samsung's hotplug-in PMU writes, then as at boot */
-		if (!sweet_m3off_back(getCPUNumber())) {
-			panic(CPU_PORT_NAME " CPU: cpu=%u resume is not implemented (not taken offline by m3off)", getCPUNumber());
+		/* Stage B s2idle resume (boot CPU or secondary), or an M3 started again after m3off took it offline */
+		if (sweet_suspend_cpu_back(getCPUNumber())) {
+			if (getCPUNumber() == (UInt32)boot_cpu_id && ml_is_quiescing()) {
+				IOCPURunPlatformActiveActions();
+			}
+		} else if (!sweet_m3off_back(getCPUNumber())) {
+			panic(CPU_PORT_NAME " CPU: cpu=%u resume is not implemented (not taken offline by m3off or sweetsleep)", getCPUNumber());
 		}
 #else
 		panic(CPU_PORT_NAME " CPU: cpu=%u resume is not implemented", getCPUNumber());
@@ -419,12 +432,17 @@ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
 #endif
 	    (__atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0
 #if defined(STARLTE)
-	    /* again, after m3off took it offline: only that, and only with the PMU reading it off */
-	    && !sweet_m3off_may_start(getCPUNumber())
+	    /* again, after m3off or Stage B system sleep took it offline */
+	    && !sweet_m3off_may_start(getCPUNumber()) && !sweet_suspend_may_start(getCPUNumber())
 #endif
 	    )) {
 		panic(CPU_PORT_NAME " CPU: cpu=%u unsupported restart", getCPUNumber());
 	}
+#if defined(STARLTE)
+	if (sweet_suspend_may_start(getCPUNumber()) && sweet_suspend_wake_secondary(getCPUNumber())) {
+		return KERN_SUCCESS;
+	}
+#endif
 	vm_offset_t entry = ml_static_vtop((vm_offset_t)&sweet_secondary_entry);
 #if defined(HEROLTE)
 	/* With RAM in the second DRAM bank (0x880000000) CPU_ON returns 0 but
@@ -476,6 +494,12 @@ void
 SweetCPU::quiesceCPU(void)
 {
 #if defined(STARLTE)
+	if (ml_is_quiescing() && sweet_suspend_s2idle_enabled()) {
+		if (getCPUNumber() == (UInt32)boot_cpu_id) {
+			IOCPURunPlatformQuiesceActions();
+		}
+		sweet_suspend_quiesce();
+	}
 	/* cpu_sleep() on a core XNU takes offline (processor_exit): only m3off's M3s; CPU_OFF, never returns */
 	sweet_m3off_dying();
 #else
@@ -486,6 +510,15 @@ SweetCPU::quiesceCPU(void)
 void
 SweetCPU::haltCPU(void)
 {
+#if defined(STARLTE)
+	if (ml_is_quiescing() && sweet_suspend_s2idle_enabled()) {
+		if (getCPUNumber() != (UInt32)boot_cpu_id) {
+			sweet_suspend_halt_secondary(getCPUNumber());
+		}
+		setCPUState(kIOCPUStateStopped);
+		return;
+	}
+#endif
 	panic(CPU_PORT_NAME " CPU: CPU halt/suspend is not implemented");
 }
 

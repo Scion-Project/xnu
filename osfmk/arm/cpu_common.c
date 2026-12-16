@@ -903,6 +903,12 @@ ml_get_wake_timebase(void)
 	return wake_abstime;
 }
 
+void
+ml_set_wake_timebase(uint64_t abstime)
+{
+	wake_abstime = abstime;
+}
+
 /*
  * Called while running on a specific CPU to wait for it to handle the
  * self-IPI that clears SIGPdisabled.

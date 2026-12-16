@@ -49,6 +49,11 @@
 #include <pexpert/pexpert.h>
 #include <os/atomic_private.h>
 #include <pexpert/arm64/sweet_gic.h>
+#if defined(STARLTE)
+#include <arm64/hakios.sweet_suspend.h>
+#include <arm64/sweet_suspend.h>
+#include <arm64/sweet_m3off.h>
+#endif
 
 #if defined(STARLTE)
 #define C2_NAME "STARLTE C2"
@@ -96,7 +101,7 @@ struct sweet_c2_cpu {
 	uint32_t state;                 /* C2_OUT, C2_IN: written by the core, read by core 0 */
 	uint64_t gen;                   /* bumped at every entry and exit: a wake-up of an old entry does nothing */
 	uint64_t bc_deadline;
-	uint8_t checked, refused, disabled, timed;
+	uint8_t checked, refused, disabled, timed, in_cpd;
 	uint32_t refuse_why;
 	uint32_t events;
 	/* sweetc2dry */
@@ -220,8 +225,10 @@ c2_psci(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
 #define C2_INTR_GRP2_STAT       0x0208u
 #define C2_INTR_GRP2_CLEAR      0x020cu
 
-static vm_offset_t c2_pmu, c2_intr;
+static vm_offset_t c2_pmu, c2_intr, c2_apm_mbox;
 static uint32_t c2_pmu_lock;
+static uint32_t c2_cpd_on, c2_m3_down_mask, c2_cpd_active;
+static uint64_t c2_cpd_residency_abs, c2_cpd_entries, c2_cpd_resumes, c2_cpd_returns, c2_cpd_fails;
 
 static inline uint32_t
 c2_rd(vm_offset_t base, uint32_t off)
@@ -264,15 +271,37 @@ c2_pmu_give(void)
 	os_atomic_store(&c2_pmu_lock, 0, release);
 }
 
-static void
-c2_pmu_enter(unsigned int cpu)
+static uint64_t
+c2_pmu_enter(unsigned int cpu, uint64_t pred)
 {
 	if (c2_flags & C2_F_NOPMU) {
-		return;
+		return C2_POWER_STATE;
 	}
 	uint32_t bit = c2_bit(cpu);
+	uint64_t pstate = C2_POWER_STATE;
+	uint32_t inform = SWS_CPU_INFORM_C2;
 	c2_pmu_take();
-	c2_wr(c2_pmu, C2_PMU_CPU_INFORM(cpu), 1);                     /* CPU_INFORM_C2 */
+	if (cpu >= SWS_M3_FIRST && cpu < C2_NCPU) {
+		c2_m3_down_mask |= 1u << (cpu - SWS_M3_FIRST);
+		if (c2_cpd_on != 0u && c2_apm_mbox != 0 && !c2_cpd_active && pred >= c2_cpd_residency_abs) {
+			bool all_m3_down = true;
+			for (unsigned int m = SWS_M3_FIRST; m < C2_NCPU; m++) {
+				if ((c2_m3_down_mask & (1u << (m - SWS_M3_FIRST))) == 0u && !sweet_m3off_is_off(m)) {
+					all_m3_down = false;
+					break;
+				}
+			}
+			if (all_m3_down) {
+				c2_cpd_active = 1u;
+				c2_cpd_entries++;
+				c2_cpu[cpu].in_cpd = 1;
+				inform = SWS_CPU_INFORM_CPD;
+				pstate = SWS_PSCI_STATE_CPD;
+				c2_set(c2_apm_mbox, SWS_APM_MBOX_CPD_OFF, SWS_APM_MBOX_CPD_BIT, true);
+			}
+		}
+	}
+	c2_wr(c2_pmu, C2_PMU_CPU_INFORM(cpu), inform);
 	c2_set(c2_intr, C2_INTR_GRP2_ENABLE, bit, true);
 	if ((c2_rd(c2_intr, C2_INTR_GRP1_STAT) & bit) == bit) {
 		c2_set(c2_intr, C2_INTR_GRP1_CLEAR, bit, true);
@@ -280,6 +309,7 @@ c2_pmu_enter(unsigned int cpu)
 	c2_set(c2_pmu, C2_PMU_EVT_GRP2_EN, bit, true);
 	__builtin_arm_dsb(DSB_SY);
 	c2_pmu_give();
+	return pstate;
 }
 
 static void
@@ -290,6 +320,13 @@ c2_pmu_exit(unsigned int cpu)
 	}
 	uint32_t bit = c2_bit(cpu);
 	c2_pmu_take();
+	if (cpu >= SWS_M3_FIRST && cpu < C2_NCPU) {
+		c2_m3_down_mask &= ~(1u << (cpu - SWS_M3_FIRST));
+		if (c2_cpd_active != 0u && c2_apm_mbox != 0) {
+			c2_cpd_active = 0u;
+			c2_set(c2_apm_mbox, SWS_APM_MBOX_CPD_OFF, SWS_APM_MBOX_CPD_BIT, false);
+		}
+	}
 	c2_wr(c2_pmu, C2_PMU_CPU_INFORM(cpu), 0);
 	c2_set(c2_intr, C2_INTR_GRP2_ENABLE, bit, false);
 	if ((c2_rd(c2_intr, C2_INTR_GRP2_STAT) & bit) == bit) {
@@ -301,9 +338,10 @@ c2_pmu_exit(unsigned int cpu)
 }
 
 #else
-static inline void
-c2_pmu_enter(__unused unsigned int cpu)
+static inline uint64_t
+c2_pmu_enter(__unused unsigned int cpu, __unused uint64_t pred)
 {
+	return C2_POWER_STATE;
 }
 
 static inline void
@@ -467,7 +505,9 @@ c2_enter(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t now
 			return false;
 		}
 	}
-	c2_pmu_enter(cpu);
+	c->in_cpd = 0;
+	uint64_t pred = untimed ? UINT64_MAX : (cdp->rtcPop > now ? cdp->rtcPop - now : 0);
+	uint64_t pstate = c2_pmu_enter(cpu, pred);
 	/* The reset path reads this core's cpu_data with the MMU and caches off (reset_vector: cpu_phys_id,
 	 * cpu_reset_handler; start_cpu: the stack tops): it must be in memory, not only in a cache. */
 	CleanPoC_DcacheRegion_Force((vm_offset_t)cdp, sizeof(*cdp));
@@ -477,10 +517,12 @@ c2_enter(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t now
 	}
 	__builtin_arm_dsb(DSB_SY);
 
-	int64_t rc = c2_psci(C2_PSCI_CPU_SUSPEND, C2_POWER_STATE, c2_entry_pa, cpu);
+	int64_t rc = c2_psci(C2_PSCI_CPU_SUSPEND, pstate, c2_entry_pa, cpu);
 
 	/* Returned: the core did not lose power (a wake-up was already pending), or the firmware refused. */
 	uint64_t t = mach_absolute_time();
+	bool was_cpd = c->in_cpd != 0;
+	c->in_cpd = 0;
 	c2_pmu_exit(cpu);
 	os_atomic_store(&c->state, C2_OUT, release);
 	os_atomic_inc(&c->gen, release);
@@ -490,10 +532,22 @@ c2_enter(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t now
 	c->asleep_abs += t - now;
 	if (rc == 0) {
 		c->returns++;
+#if defined(STARLTE)
+		if (was_cpd) {
+			c2_cpd_returns++;
+		}
+#else
+		(void)was_cpd;
+#endif
 		c->consecutive_fails = 0;
 		c2_event(cpu, 'P', (int64_t)c2_us(t - now));
 	} else {
 		c->fails++;
+#if defined(STARLTE)
+		if (was_cpd) {
+			c2_cpd_fails++;
+		}
+#endif
 		c->last_err = rc;
 		c2_event(cpu, 'F', rc);
 		if (++c->consecutive_fails >= C2_MAX_FAILS) {
@@ -562,6 +616,12 @@ sweet_c2_resume(cpu_data_t *cdp)
 	bool ours = os_atomic_load(&c->state, acquire) == C2_IN;
 
 	if (ours) {
+#if defined(STARLTE)
+		if (c->in_cpd != 0) {
+			c2_cpd_resumes++;
+		}
+#endif
+		c->in_cpd = 0;
 		c2_pmu_exit(cpu);
 		os_atomic_store(&c->state, C2_OUT, release);
 		os_atomic_inc(&c->gen, release);
@@ -621,6 +681,14 @@ sweet_c2_format(char *buf, size_t len)
 	size_t n = 0;
 	n += (size_t)snprintf(buf + n, len - n, "mode %u mask 0x%x flags %u max %u armed %u enable %u block %u dry %u psci %lld\n",
 	    c2_mode, c2_mask, c2_flags, c2_max, c2_armed, sweet_c2_enable, c2_block_count, c2_dry, c2_psci_version);
+#if defined(STARLTE)
+	if (c2_cpd_on != 0u && n < len) {
+		uint32_t cl1 = c2_pmu != 0 ? (c2_rd(c2_pmu, SWS_PMU_CL1_NONCPU_STAT) & 0xfu) : 0u;
+		n += (size_t)snprintf(buf + n, len - n,
+		    "cpd on %u entries %llu resumes %llu returns %llu fails %llu cl1_noncpu 0x%x\n",
+		    c2_cpd_on, c2_cpd_entries, c2_cpd_resumes, c2_cpd_returns, c2_cpd_fails, cl1);
+	}
+#endif
 	for (unsigned int cpu = 0; cpu < C2_NCPU && n < len; cpu++) {
 		struct sweet_c2_cpu *c = &c2_cpu[cpu];
 		if (c->entries + c->unexpected + c->idles + (uint64_t)c->refused == 0) {
@@ -659,6 +727,11 @@ c2_check_system(void)
 		return "fewer than two cores, or more than eight";
 	}
 	for (unsigned int i = 0; i < topo->num_cpus; i++) {
+#if defined(STARLTE)
+		if (sweet_m3off_is_off(i)) {
+			continue;
+		}
+#endif
 		cpu_data_t *cdp = cpu_datap((int)i);
 		if (cdp == NULL || (os_atomic_load(&cdp->cpu_signal, relaxed) & SIGPdisabled)) {
 			return "a core is not running (cpus= did not start it, or it is not up yet)";
@@ -698,7 +771,16 @@ c2_check_system(void)
 	if (c2_pmu == 0 || c2_intr == 0) {
 		return "cannot map the PMU";
 	}
+	if (c2_cpd_on != 0u) {
+		c2_apm_mbox = ml_io_map(SWS_APM_MBOX_PA, SWS_APM_MBOX_SIZE);
+		if (c2_apm_mbox == 0) {
+			return "cannot map APM mailbox for CPD";
+		}
+	}
 	for (unsigned int i = 0; i < topo->num_cpus; i++) {
+		if (sweet_m3off_is_off(i)) {
+			continue;
+		}
 		if ((c2_rd(c2_pmu, C2_PMU_STATUS(i)) & 0xf) != 0xf) {
 			return "the PMU does not show every running core on (CLUSTERn_CPUm_STATUS)";
 		}
@@ -784,12 +866,24 @@ void
 sweet_c2_start(void)
 {
 	uint32_t v;
+	uint32_t sws_mask = 0;
 	if (PE_parse_boot_argn("sweetc2", &v, sizeof(v))) {
 		c2_mode = v;
 	}
 	if (PE_parse_boot_argn("sweetc2dry", &v, sizeof(v))) {
 		c2_dry = v != 0;
 	}
+#if defined(STARLTE)
+	uint32_t sws = sweet_suspend_mode();
+	sws_mask = sws_idle_cpu_mask(sws);
+	if (c2_mode == 0 && sws_mask != 0) {
+		c2_mode = (sws_mask & 0xf0u) != 0u ? 2u : 1u;
+	}
+	if (sws_cpd_allowed(sws)) {
+		c2_cpd_on = 1u;
+		nanoseconds_to_absolutetime((uint64_t)SWS_RESIDENCY_CPD_US * NSEC_PER_USEC, &c2_cpd_residency_abs);
+	}
+#endif
 	if (c2_mode == 0 && !c2_dry) {
 		return;                 /* the default: nothing below runs, cpu_idle() is unchanged */
 	}
@@ -809,7 +903,7 @@ sweet_c2_start(void)
 	if (PE_parse_boot_argn("sweetc2flags", &v, sizeof(v))) {
 		c2_flags = v;
 	}
-	c2_mask = c2_mode == 1 ? 0x0eu : c2_mode == 2 ? 0xfeu : 0;
+	c2_mask = sws_mask != 0 ? sws_mask : (c2_mode == 1 ? 0x0eu : c2_mode == 2 ? 0xfeu : 0);
 	if (c2_only >= 0) {
 		c2_mask &= (c2_only < C2_NCPU) ? (1u << c2_only) : 0;
 	}

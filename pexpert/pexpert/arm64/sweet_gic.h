@@ -26,6 +26,9 @@ bool starlte_gic_spi_handle(uint32_t intid);
 
 uint32_t a5xelte_gic_cpu_lost(void);            /* osfmk/arm64/sweet_c2.c: which of this core's GIC settings a power-down lost */
 void a5xelte_gic_quiesce(void);                 /* bsd/dev/starlte_warm.c: every interrupt off before a warm restart */
+void starlte_gic_sleep_save(const uint32_t *wake_mask, unsigned int nwords);
+void starlte_gic_sleep_restore(void);
+bool starlte_gic_spi_is_pending(uint32_t intid);
 
 __END_DECLS
 
