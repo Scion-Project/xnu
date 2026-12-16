@@ -193,6 +193,8 @@ static vm_offset_t dsim;
 static lck_mtx_t *panel_lock;
 static int panel_level = -1;
 static uint32_t panel_sleep;            /* boot-arg panel_sleep (below) */
+static void (*panel_want_hook)(int level);      /* sweetfb_fadeoff: the framebuffer ramps what the sysctl is asked */
+static int panel_wanted = -1;                   /* the level last asked of it through the sysctl, with the hook */
 static uint32_t panel_failures, read_failures;
 
 /* the gamma, once worked out from the MTP at start (read only after) */
@@ -547,13 +549,31 @@ panel_set(int level)
 static int
 panel_sysctl_brightness(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	int value = panel_level, error;
+	void (*want)(int) = __atomic_load_n(&panel_want_hook, __ATOMIC_ACQUIRE);
+	int value = want != NULL && panel_wanted >= 0 ? panel_wanted : panel_level, error;
 
 	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
 	if (error != 0 || req->newptr == 0) {
 		return error;
 	}
+	if (want != NULL && dsim != 0 && value >= 0 && value <= 255) {
+		panel_wanted = value;
+		want(value);            /* the framebuffer ramps to it (and dims, and turns the display off and on) */
+		return 0;
+	}
 	return panel_set(value);
+}
+
+/*
+ * sweetfb_fadeoff (SweetFramebuffer.cpp): the brightness written to kern.hakios.brightness (backboardd's b.dylib: the slider
+ * and SpringBoard's dim, which is the lock's dim) is handed to the framebuffer, which ramps the panel to it a step a vsync
+ * through hakios_panel_brightness(). A read gives the level last asked for. NULL hands it back to panel_set() at once.
+ */
+void hakios_panel_want_hook(void (*hook)(int level));
+void
+hakios_panel_want_hook(void (*hook)(int level))
+{
+	__atomic_store_n(&panel_want_hook, hook, __ATOMIC_RELEASE);
 }
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY | CTLFLAG_KERN,

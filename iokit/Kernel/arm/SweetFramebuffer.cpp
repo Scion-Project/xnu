@@ -196,6 +196,7 @@ extern "C" int hakios_panel_brightness_nits(uint32_t nits);
 extern "C" int hakios_panel_level_of_nits(uint32_t nits);
 extern "C" int hakios_s6e3ha8_display(bool on);
 extern "C" int hakios_s6e3ha8_power_mode(void);
+extern "C" void hakios_panel_want_hook(void (*hook)(int level));
 /*
  * sweetfb_fadeoff (on by default; sweetfb_fadeoff=0: the old pixel fade; =3: also the panel's power mode read back after
  * each display off and on, for a phone test). A lock dims in the panel's own brightness, a step each vsync over 200 ms,
@@ -213,6 +214,13 @@ static uint64_t sweet_fb_fo_on_at;              /* mach_absolute_time() of the o
 static uint64_t sweet_fb_shown_swap_at;         /* the SwapEnd time of the frame last put on the panel */
 static uint32_t sweet_fb_fo_steps;              /* brightness steps since the off */
 static uint32_t sweet_fb_fo_on_retry;           /* display on (29) not taken by the DSIM: tried again next tick (3 times) */
+/* the panel's brightness as asked through kern.hakios.brightness (backboardd's b.dylib: the slider and SpringBoard's dim, the
+ * lock's own dim; on this phone the swap record carries none): ramped like the swap brightness */
+static void
+sweet_fb_fo_want_level(int level)
+{
+	__atomic_store_n(&sweet_fb_fo_want, level < 0 ? 0 : level > 255 ? 255 : level, __ATOMIC_RELAXED);
+}
 /* iOS 27 IOMobileFramebufferSwapSetBrightness (IOMobileFramebuffer kern_SwapSetBrightness): the swap record (the
  * framebuffer object + 0x18) carries a "brightness set" byte at +0x354 and the brightness, a double, at +0x35e.
  * A change goes to the panel (sweetspeed&512): <= 1.0 taken as a fraction, else as nits. Integer decode, no FP in here. */
@@ -780,6 +788,9 @@ AppleCLCD::start(IOService *provider)
 	IOLog("SWEET FB: lock blank %s (sweetfb_lockblank=%u)\n", sweet_fb_lockblank ? "on" : "off", sweet_fb_lockblank);
 	PE_parse_boot_argn("sweetfb_fadeoff", &sweet_fb_fadeoff, sizeof(sweet_fb_fadeoff));
 	sfo_init(&sweet_fb_fo);
+	if (sweet_fb_fadeoff) {
+		hakios_panel_want_hook(sweet_fb_fo_want_level);
+	}
 	IOLog("SWEET FB: fade-off %s (sweetfb_fadeoff=%u): %s\n", sweet_fb_fadeoff ? "on" : "off", sweet_fb_fadeoff,
 	    sweet_fb_fadeoff ? "a lock dims by the panel's brightness and goes dark by its display off (28); a wake lights it "
 	    "(29) after iOS's first new frame" : "a lock fades the picture by the CPU (the old way)");
