@@ -2655,6 +2655,8 @@ AppleCLCD::fadeoffApply(unsigned act, int level)
 		if ((sweet_fb_fadeoff & 2) && rc == 0) {
 			IOLog("SWEET FB: fade-off: the panel's power mode (0A) after the display on: %#x\n",
 			    hakios_s6e3ha8_power_mode());
+			IOLog("SWEET FB: fade-off: the panel's colour block after the display on: %d (1 as sent)\n",
+			    hakios_s6e3ha8_color_check());
 		}
 	}
 }
