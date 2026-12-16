@@ -17,7 +17,10 @@
  *      +0x104 enabled layer mask
  *   6  SwapWait, 7 GetID, 8 GetDisplaySize -> [w, h],
  *   12 RequestPowerChange [state]: 0 = display off (backboardd, power
- *      button / auto-lock), else on. Off fades the panel out over a few
+ *      button / auto-lock), else on. On the S9 (sweetfb_fadeoff, default)
+ *      off dims the panel's brightness over 200 ms and then sends it display
+ *      off (DCS 28); on sends display on (29) after iOS's first new frame.
+ *      Elsewhere (and sweetfb_fadeoff=0) off fades the picture over a few
  *      vsyncs (halving each pixel) and keeps it black until on again;
  *      the panel itself stays powered (AMOLED black pixels are off).
  *   18 IsMainDisplay,
@@ -40,6 +43,8 @@
 #include "hakios.sweetfb_present.h"   /* sweetfb_nowait's state machine (scion-kernel drivers/display/sweetfb, fork_copy) */
 #include <sys/hakios.starlte_display_power.h>     /* bsd/dev/starlte_display_power.c: the screen as iOS asked */
 #include "hakios.sweetfb_lockblank.h"   /* sweetfb_lockblank's rule (scion-kernel drivers/display/sweetfb, fork_copy) */
+#include "hakios.sweetfb_fadeoff.h"     /* sweetfb_fadeoff's off and on (scion-kernel drivers/display/sweetfb, fork_copy) */
+#include <sys/errno.h>
 extern "C" uint64_t sweet_hid_power_down_at;    /* hid/SweetHID.cpp: the last Power key down */
 #include "hakios.sweetbl_policy.h"      /* when iOS's display off is honoured (scion-kernel drivers/display/sweetfb) */
 extern "C" void sweet_bl_backboardd_gone(int pid, uint64_t lived_ns);   /* SweetBacklight.cpp: its way back */
@@ -188,6 +193,34 @@ static uint32_t sweet_fb_sbx;
 extern "C" void hakios_s6e3ha8_init(void);
 extern "C" int hakios_panel_brightness(int level);
 extern "C" int hakios_panel_brightness_nits(uint32_t nits);
+extern "C" int hakios_panel_level_of_nits(uint32_t nits);
+extern "C" int hakios_s6e3ha8_display(bool on);
+extern "C" int hakios_s6e3ha8_power_mode(void);
+extern "C" void hakios_panel_want_hook(void (*hook)(int level));
+/*
+ * sweetfb_fadeoff (on by default; sweetfb_fadeoff=0: the old pixel fade; =3: also the panel's power mode read back after
+ * each display off and on, for a phone test). A lock dims in the panel's own brightness, a step each vsync over 200 ms,
+ * and goes dark by the panel's display off (DCS 28); a wake lights it (DCS 29) once iOS's first new frame is on the panel,
+ * at the brightness from before the lock's dim. The buffer the panel scans out is never drawn while the panel is lit (the
+ * old fade halved it by the CPU each vsync while the panel read it: bands down the screen at every lock, phone 2, 16
+ * December 2026). iOS's swap brightness goes the same way (ramped, as Apple's display firmware does). The rule:
+ * scion-kernel drivers/display/sweetfb/hakios.sweetfb_fadeoff.h; the panel stays powered, nothing else is told.
+ */
+static uint32_t sweet_fb_fadeoff = 1;
+static struct sfo_state sweet_fb_fo;
+static int sweet_fb_fo_want = -1;               /* the swap brightness as a level, for the next tick (-1: nothing new) */
+static bool sweet_fb_fo_off;                    /* fPowerOff as the rule last saw it */
+static uint64_t sweet_fb_fo_on_at;              /* mach_absolute_time() of the on it waits on */
+static uint64_t sweet_fb_shown_swap_at;         /* the SwapEnd time of the frame last put on the panel */
+static uint32_t sweet_fb_fo_steps;              /* brightness steps since the off */
+static uint32_t sweet_fb_fo_on_retry;           /* display on (29) not taken by the DSIM: tried again next tick (3 times) */
+/* the panel's brightness as asked through kern.hakios.brightness (backboardd's b.dylib: the slider and SpringBoard's dim, the
+ * lock's own dim; on this phone the swap record carries none): ramped like the swap brightness */
+static void
+sweet_fb_fo_want_level(int level)
+{
+	__atomic_store_n(&sweet_fb_fo_want, level < 0 ? 0 : level > 255 ? 255 : level, __ATOMIC_RELAXED);
+}
 /* iOS 27 IOMobileFramebufferSwapSetBrightness (IOMobileFramebuffer kern_SwapSetBrightness): the swap record (the
  * framebuffer object + 0x18) carries a "brightness set" byte at +0x354 and the brightness, a double, at +0x35e.
  * A change goes to the panel (sweetspeed&512): <= 1.0 taken as a fraction, else as nits. Integer decode, no FP in here. */
@@ -220,7 +253,15 @@ sweet_fb_swap_brightness(const uint8_t *rec)
 		/* (a floor of 16/255 so a misread value never leaves the panel black) */
 		int want = (int)(milli * 255 / 1000);
 		want = want < 16 ? 16 : want;
-		level = hakios_panel_brightness(want) == 0 ? want : -1;
+		if (sweet_fb_fadeoff) {
+			__atomic_store_n(&sweet_fb_fo_want, want, __ATOMIC_RELAXED);    /* ramped to at the vsync */
+			level = want;
+		} else {
+			level = hakios_panel_brightness(want) == 0 ? want : -1;
+		}
+	} else if (sweet_fb_fadeoff) {
+		level = hakios_panel_level_of_nits((uint32_t)(milli / 1000 < 5 ? 5 : milli / 1000));
+		__atomic_store_n(&sweet_fb_fo_want, level, __ATOMIC_RELAXED);
 	} else {
 		level = hakios_panel_brightness_nits((uint32_t)(milli / 1000 < 5 ? 5 : milli / 1000));
 	}
@@ -517,6 +558,7 @@ public:
 	bool dppSetup(void);
 	bool dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint32_t h);
 	void dppLeave(const char *why, bool restore, int how);
+	void fadeoffApply(unsigned act, int level);
 #endif
 };
 
@@ -744,6 +786,14 @@ AppleCLCD::start(IOService *provider)
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	PE_parse_boot_argn("sweetfb_lockblank", &sweet_fb_lockblank, sizeof(sweet_fb_lockblank));
 	IOLog("SWEET FB: lock blank %s (sweetfb_lockblank=%u)\n", sweet_fb_lockblank ? "on" : "off", sweet_fb_lockblank);
+	PE_parse_boot_argn("sweetfb_fadeoff", &sweet_fb_fadeoff, sizeof(sweet_fb_fadeoff));
+	sfo_init(&sweet_fb_fo);
+	if (sweet_fb_fadeoff) {
+		hakios_panel_want_hook(sweet_fb_fo_want_level);
+	}
+	IOLog("SWEET FB: fade-off %s (sweetfb_fadeoff=%u): %s\n", sweet_fb_fadeoff ? "on" : "off", sweet_fb_fadeoff,
+	    sweet_fb_fadeoff ? "a lock dims by the panel's brightness and goes dark by its display off (28); a wake lights it "
+	    "(29) after iOS's first new frame" : "a lock fades the picture by the CPU (the old way)");
 #endif
 	{
 		/* also on with boot-arg sweetspeed&2048 */
@@ -918,8 +968,50 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		    lb == SFLB_BLANK ? "black after a lock (no frame since the Power press)" : "lit again by a frame",
 		    sweet_fb_lb.blanks, sweet_fb_lb.unblanks);
 	}
+	/* sweetfb_fadeoff: the off and on (iOS's selector 12 and the lock blank alike: fPowerOff) and the brightness, a step a
+	 * tick; what it asks of the panel is done once fLock is let go (fadeoffApply) */
+	unsigned fo_act = 0;
+	int fo_level = -1;
+	bool fo_dimming = false;
+	if (sweet_fb_fadeoff) {
+		uint64_t fo_now = 0;
+		absolutetime_to_nanoseconds(now, &fo_now);
+		int want = __atomic_exchange_n(&sweet_fb_fo_want, -1, __ATOMIC_RELAXED);
+		if (want >= 0) {
+			sfo_want(&sweet_fb_fo, fo_now, want);
+		}
+		if (fb->fPowerOff != sweet_fb_fo_off) {
+			sweet_fb_fo_off = fb->fPowerOff;
+			if (sweet_fb_fo_off) {
+				uint64_t press = __atomic_load_n(&sweet_hid_power_down_at, __ATOMIC_RELAXED), press_ns = 0;
+				if (press != 0 && press <= now) {
+					absolutetime_to_nanoseconds(press, &press_ns);
+				}
+				sweet_fb_fo_steps = 0;
+				sfo_off(&sweet_fb_fo, fo_now, press_ns);
+			} else {
+				sweet_fb_fo_on_at = now;
+				sfo_on(&sweet_fb_fo, fo_now);
+			}
+		}
+		fo_act = sfo_tick(&sweet_fb_fo, fo_now, sweet_fb_shown_swap_at > sweet_fb_fo_on_at, &fo_level);
+		fo_dimming = sweet_fb_fo.phase == SFO_DIMMING;
+	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (fb->fPowerOff && sweet_fb_fadeoff && !fo_dimming) {
+		/* dark (or going dark this tick): nothing drawn, nothing shown */
+		IOLockUnlock(fb->fLock);
+		if (fo_act != 0 || sweet_fb_fo_on_retry != 0) {
+			fb->fadeoffApply(fo_act, fo_level);
+		}
+		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+		return;
+	}
+	if (fb->fPowerOff && !sweet_fb_fadeoff) {
+#else
 	if (fb->fPowerOff) {
+#endif
 		/* Fade out: halve every channel each vsync, then black, then idle. */
 		uint32_t step = fb->fFadeStep;
 		if (step <= 6) {
@@ -991,6 +1083,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	uint8_t *rec = NULL;
 	uint64_t recSeq = 0;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
+	uint64_t recSwapAt = 0;         /* sweetfb_fadeoff: the SwapEnd time of the frame shown this tick */
+#endif
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
 	if (flush && sweet_fb_nowait) {
 		/* sweetfb_nowait: taken only when its chains are done (or for the old path: see hakios.sweetfb_present.h) */
 		uint32_t pid, idle_before = fb->fPres.idle_fallbacks;
@@ -1012,6 +1107,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			recSeq = fb->fPendingSeq;
 			fb->fDirty = false;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
+			recSwapAt = __atomic_load_n(&sweet_fb_last_swap_at, __ATOMIC_RELAXED);
 			IOLockWakeup(fb->fLock, &fb->fDirty, false);    /* kern.hakios.sweetfb_hold: a swap waiting for this */
 #endif
 		}
@@ -1019,6 +1115,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	IOLockUnlock(fb->fLock);
 	uint64_t fi_fence = 0;  /* sweetfb_frameinfo: when this frame's chains were seen done */
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (fo_act != 0 || sweet_fb_fo_on_retry != 0) {
+		fb->fadeoffApply(fo_act, fo_level);     /* (the brightness while lit or dimming; the display on) */
+	}
 	{
 		/* kern.hakios.sweetfb_dpp: off at the next tick; a write of 1 lets a DPP that gave itself up try again */
 		uint32_t rearm = __atomic_load_n(&sweet_fb_dpp_rearm, __ATOMIC_ACQUIRE);
@@ -1056,6 +1155,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 #endif
 		uint64_t bytes = fb->present(rec);
 		sweet_fb_frames_shown++;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+		__atomic_store_n(&sweet_fb_shown_swap_at, recSwapAt, __ATOMIC_RELAXED);        /* sweetfb_fadeoff's "fresh" */
+#endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 		if (bytes != 0) {
 			if (sweet_fb_dp.path == 2) {
@@ -2507,6 +2609,62 @@ AppleCLCD::dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint3
  * that buffer, or the CPU's scaled copy if the GPU cannot), so that what the DECON reads there is the frame on the
  * panel, not an old one. `how`: SWEET_FB_DPP_LEAVE_*, when it is asked for again.
  */
+/*
+ * sweetfb_fadeoff's actions on the panel, from the vsync tick with fLock let go: the brightness, the display off (28) and
+ * only then the buffer black (nobody sees it; if the DSIM did not take the 28, one write-only pass, no read), the display
+ * on (29, after the brightness of the same tick). A 29 the DSIM did not take is tried again at the next ticks (3 times).
+ */
+void
+AppleCLCD::fadeoffApply(unsigned act, int level)
+{
+	uint64_t now_ns = 0, press_ns = 0, press = __atomic_load_n(&sweet_hid_power_down_at, __ATOMIC_RELAXED);
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	if (press != 0) {
+		absolutetime_to_nanoseconds(press, &press_ns);
+	}
+	/* ms since the last Power key down (the press that locked or woke it), -1 if none or later */
+	long long since_press = press_ns != 0 && press_ns <= now_ns ? (long long)((now_ns - press_ns) / 1000000ULL) : -1;
+	if (act & SFO_ACT_LEVEL) {
+		(void)hakios_panel_brightness(level);
+		sweet_fb_fo_steps++;
+	}
+	if (act & SFO_ACT_OFF) {
+		int rc = hakios_s6e3ha8_display(false);
+		if (sweet_fb_dp.attached) {
+			dppLeave("the display off", true, SWEET_FB_DPP_LEAVE_AGAIN);  /* (the boot framebuffer again, unseen) */
+		}
+		for (uint32_t y = 0; y < fHeight; y++) {
+			volatile uint32_t *row = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+			for (uint32_t x = 0; x < fWidth; x++) {
+				row[x] = 0;
+			}
+		}
+		IOLog("SWEET FB: fade-off: display off (28) %s %llu ms after the off (%lld ms after the Power press), %u brightness "
+		    "steps before it (to %d); the buffer drawn black %s\n", rc == 0 ? "sent" : rc == EIO ? "NOT SENT (EIO)" : rc == EBUSY ? "left to panel_sleep" :
+		    "not sent (no panel)", (now_ns - sweet_fb_fo.off_at) / 1000000ULL, since_press, sweet_fb_fo_steps, sweet_fb_fo.level,
+		    rc == 0 ? "behind it" : "in one write-only pass");
+		if (sweet_fb_fadeoff & 2) {
+			IOLog("SWEET FB: fade-off: the panel's power mode (0A) after the display off: %#x\n",
+			    hakios_s6e3ha8_power_mode());
+		}
+	}
+	if ((act & SFO_ACT_ON) || sweet_fb_fo_on_retry != 0) {
+		int rc = hakios_s6e3ha8_display(true);
+		uint64_t on_ns = 0;
+		absolutetime_to_nanoseconds(sweet_fb_fo_on_at, &on_ns);
+		bool fresh = sweet_fb_shown_swap_at > sweet_fb_fo_on_at;
+		IOLog("SWEET FB: fade-off: display on (29) %s %llu ms after the on (%lld ms after the Power press), %s, brightness %d "
+		    "(%u offs, %u ons, %u lit without a new frame)\n", rc == 0 ? "sent" : rc == EIO ? "NOT SENT (EIO)" :
+		    "not ours (panel_sleep or no panel)", now_ns > on_ns ? (now_ns - on_ns) / 1000000ULL : 0, since_press, fresh ? "iOS's new frame on the panel" :
+		    "no new frame yet (lit anyway)", sweet_fb_fo.level, sweet_fb_fo.offs, sweet_fb_fo.ons, sweet_fb_fo.late_ons);
+		sweet_fb_fo_on_retry = rc == EIO && sweet_fb_fo_on_retry < 3 ? sweet_fb_fo_on_retry + 1 : 0;
+		if ((sweet_fb_fadeoff & 2) && rc == 0) {
+			IOLog("SWEET FB: fade-off: the panel's power mode (0A) after the display on: %#x\n",
+			    hakios_s6e3ha8_power_mode());
+		}
+	}
+}
+
 void
 AppleCLCD::dppLeave(const char *why, bool restore, int how)
 {

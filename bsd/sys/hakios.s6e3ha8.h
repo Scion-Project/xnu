@@ -14,6 +14,19 @@ __BEGIN_DECLS
  * take a packet. */
 int hakios_s6e3ha8_power(bool on);
 
+/* The display off (28) or on (29) alone, the panel powered and set up as it is (SweetFramebuffer.cpp's sweetfb_fadeoff).
+ * Thread context, no wait. 0 sent, ENODEV without the panel, EBUSY with panel_sleep=1, EIO if the DSIM did not take it. */
+int hakios_s6e3ha8_display(bool on);
+
+/* DCS 0A read back (bit 2: the display on), -1 if the read failed; for a phone test's evidence. */
+int hakios_s6e3ha8_power_mode(void);
+
+/* kern.hakios.brightness's writes handed to `hook' (SweetFramebuffer.cpp's ramp) instead of the panel; NULL: back */
+void hakios_panel_want_hook(void (*hook)(int level));
+
+/* nits as a brightness level 0-255, nothing sent */
+int hakios_panel_level_of_nits(unsigned int nits);
+
 __END_DECLS
 
 #endif /* _SYS_HAKIOS_S6E3HA8_H_ */
