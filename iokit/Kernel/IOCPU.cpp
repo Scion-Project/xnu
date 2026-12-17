@@ -385,13 +385,14 @@ IOCPUSleepKernel(void)
 		}
 	}
 
-#if defined(STARLTE)
-	sweet_suspend_post_resume();
-#endif
 	rootDomain->tracePoint( kIOPMTracePointWakePlatformActions );
 	IOPlatformActionsPostResume();
 
 	sched_restore_available_cores_after_sleep();
+#if defined(STARLTE)
+	/* Run ONLY after sched_restore_available_cores_after_sleep() waits for every secondary to finish initCPU(). */
+	sweet_suspend_post_resume();
+#endif
 
 	thread_kern_set_pri(self, old_pri);
 	printf("IOCPUSleepKernel exit\n");

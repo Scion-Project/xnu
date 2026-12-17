@@ -1,8 +1,9 @@
 /*
  * SWEET SUSPEND: Galaxy S9 (STARLTE, Exynos 9810) Stage A PSCI probe and Stage B suspend-to-idle (s2idle).
  *
- * Gated off by default (sweetsleep=0). Policy, hardware wake-source encodings, and save/restore ordering state
- * machine live in osfmk/arm64/hakios.sweet_suspend.h (copied from scion-kernel drivers/power/exynos/).
+ * Gated off by default (sweetsleep=0). Policy, hardware wake-source encodings, breadcrumb/RST_STAT codecs, and
+ * save/restore ordering state machine live in scion-kernel drivers/power/exynos/hakios.sweet_suspend{,_hw}.h
+ * (copied to osfmk/arm64/ by profiles/ios-27.copy).
  *
  * Stage B (sweetsleep bit 0 = 1):
  *   - Non-boot CPUs halted by IOCPUSleepKernel() park cleanly in WFE with ARM_CPU_ON_SLEEP_PATH (default) or
@@ -13,7 +14,10 @@
  *     PMIC (GPA0-1 falling edge) / enabled wake GIC SPIs / optional unattended auto-wake timer (bit 6 or
  *     kern.hakios.suspend.wake_s).
  *   - On wake, restores GIC SPIs and enters arm_init_cpu(&BootCpuData, 0) -> SweetCPU::initCPU(false) ->
- *     IOCPUSleepKernel() secondary wake. No printf/IOLog is ever called inside IRQ-disabled quiesceCPU().
+ *     IOCPUSleepKernel() secondary wake -> sched_restore_available_cores_after_sleep() -> sweet_suspend_post_resume().
+ *   - Every Stage B transition stamps a 64-byte checksummed breadcrumb in non-secure reserved RAM (0x9105f000,
+ *     uncached Device mapping, aligned 32-bit stores + dsb sy) so a silent death during console-suspended sleep
+ *     is printed at the next boot alongside Exynos PMU RST_STAT (+0x404) and INFORM2/3.
  */
 #include <arm64/sweet_suspend.h>
 
@@ -50,13 +54,20 @@
 uint32_t sweet_suspend_wake_secs;
 
 static uint32_t sws_mode;
-static vm_offset_t sws_pmu, sws_intr, sws_alive;
+static vm_offset_t sws_pmu, sws_intr, sws_alive, sws_bc_va;
 static uint32_t sws_lock;
 static struct sws_machine sws_m;
 
 static uint32_t sws_sec_wake[SWS_MAX_CPUS];
-static enum sws_cpu_state sws_sec_mode[SWS_MAX_CPUS];
+static uint32_t sws_sec_mode[SWS_MAX_CPUS];
+static uint8_t sws_sec_was_cpuoff[SWS_MAX_CPUS];
 static int32_t sws_sec_cpuoff_rc[SWS_MAX_CPUS];
+static uint32_t sws_boot_resuming;
+
+/* Previous-boot warm-reset breadcrumb + PMU RST_STAT / INFORM2 / INFORM3 captured at boot. */
+static struct sws_breadcrumb sws_prev_bc, sws_cur_bc;
+static bool sws_prev_bc_valid;
+static uint32_t sws_boot_rst_stat, sws_boot_inform2, sws_boot_inform3;
 
 /* Read-only PSCI & PMU probe results (SWS_F_PSCI_PROBE). */
 static bool sws_probed, sws_pmu_probed;
@@ -109,6 +120,57 @@ static void
 sws_lock_give(void)
 {
 	os_atomic_store(&sws_lock, 0u, release);
+}
+
+/* Aligned 32-bit Device-memory accessors for persistent warm-reset breadcrumb at SWS_BREADCRUMB_PA (0x9105f000). */
+static void
+sws_bc_read_raw(struct sws_breadcrumb *out)
+{
+	if (sws_bc_va == 0) {
+		return;
+	}
+	volatile uint32_t *src = (volatile uint32_t *)sws_bc_va;
+	uint32_t *dst = (uint32_t *)(void *)out;
+	for (unsigned int i = 0u; i < SWS_BREADCRUMB_WORDS; i++) {
+		dst[i] = src[i];
+	}
+}
+
+static void
+sws_bc_write_raw(const struct sws_breadcrumb *in)
+{
+	if (sws_bc_va == 0) {
+		return;
+	}
+	volatile uint32_t *dst = (volatile uint32_t *)sws_bc_va;
+	const uint32_t *src = (const uint32_t *)(const void *)in;
+	for (unsigned int i = 0u; i < SWS_BREADCRUMB_WORDS; i++) {
+		dst[i] = src[i];
+	}
+	__builtin_arm_dsb(DSB_SY);
+}
+
+/* Caller holds sws_lock (or runs on boot CPU while all secondaries are quiesced). */
+static void
+sws_bc_mark_locked(enum sws_bc_step step, unsigned int cpu)
+{
+	if (sws_bc_va == 0) {
+		return;
+	}
+	uint64_t cnt = __builtin_arm_rsr64("CNTVCT_EL0");
+	sws_cur_bc.seq++;
+	sws_cur_bc.cycle = (uint32_t)sws_m.cycles;
+	sws_cur_bc.step = (uint32_t)step;
+	sws_cur_bc.phase = (uint32_t)sws_m.phase;
+	sws_cur_bc.cpu = (uint32_t)cpu;
+	sws_cur_bc.saved_mask = sws_m.saved_mask;
+	sws_cur_bc.wake_reason = (uint32_t)sws_m.last_wake;
+	sws_cur_bc.order_err = (uint32_t)sws_m.order_errors;
+	sws_cur_bc.err_info = sws_pack_err_info(&sws_m);
+	sws_cur_bc.cnt_lo = (uint32_t)cnt;
+	sws_cur_bc.cnt_hi = (uint32_t)(cnt >> 32);
+	sws_breadcrumb_seal(&sws_cur_bc);
+	sws_bc_write_raw(&sws_cur_bc);
 }
 
 static int64_t
@@ -212,7 +274,39 @@ sweet_suspend_init(void)
 	sws_pmu = ml_io_map(SWS_PMU_PA, SWS_PMU_SIZE);
 	sws_intr = ml_io_map(SWS_INTR_GEN_PA, SWS_INTR_GEN_SIZE);
 	sws_alive = ml_io_map(SWS_ALIVE_PA, SWS_ALIVE_SIZE);
+	sws_bc_va = ml_io_map(SWS_BREADCRUMB_PA, PAGE_SIZE);
 	os_atomic_store(&sws_mode, mode, release);
+
+	/* Read PMU reset reason + previous boot's warm-reset Stage B breadcrumb before overwriting it. */
+	if (sws_pmu != 0) {
+		sws_boot_rst_stat = sws_rd(sws_pmu, SWS_PMU_RST_STAT);
+		sws_boot_inform2 = sws_rd(sws_pmu, SWS_PMU_INFORM2);
+		sws_boot_inform3 = sws_rd(sws_pmu, SWS_PMU_INFORM3);
+		printf(SWS_NAME ": reset: rst_stat=0x%x (%s) inform2=0x%x inform3=0x%x\n",
+		    sws_boot_rst_stat, sws_rst_stat_name(sws_boot_rst_stat),
+		    sws_boot_inform2, sws_boot_inform3);
+	}
+	if (sws_bc_va != 0) {
+		sws_bc_read_raw(&sws_prev_bc);
+		sws_prev_bc_valid = sws_breadcrumb_valid(&sws_prev_bc);
+		if (sws_prev_bc_valid) {
+			printf(SWS_NAME ": prev boot #%u: mode=0x%x cyc=%u step=%s phase=%s cpu=%u "
+			    "saved=0x%x wake=%s oerr=%u err=0x%x seq=%u\n",
+			    sws_prev_bc.boot_seq, sws_prev_bc.mode, sws_prev_bc.cycle,
+			    sws_bc_step_name((enum sws_bc_step)sws_prev_bc.step),
+			    sws_phase_name((enum sws_sys_phase)sws_prev_bc.phase),
+			    sws_prev_bc.cpu, sws_prev_bc.saved_mask,
+			    sws_wake_reason_name((enum sws_wake_reason)sws_prev_bc.wake_reason),
+			    sws_prev_bc.order_err, sws_prev_bc.err_info, sws_prev_bc.seq);
+		} else {
+			printf(SWS_NAME ": prev boot: none (bc magic=0x%x ver=%u)\n",
+			    sws_prev_bc.magic, sws_prev_bc.version);
+		}
+		sws_cur_bc.boot_seq = sws_prev_bc_valid ? (sws_prev_bc.boot_seq + 1u) : 1u;
+		sws_cur_bc.mode = mode;
+		sws_cur_bc.seq = 0u;
+		sws_bc_mark_locked(SWS_BC_INIT, (unsigned int)boot_cpu_id);
+	}
 
 	if (sws_psci_probe_wanted(mode)) {
 		sws_psci_ver = sws_smc(SWS_PSCI_VERSION, 0, 0, 0);
@@ -269,8 +363,13 @@ sweet_suspend_pre_sleep(void)
 		return;
 	}
 	sweet_c2_block(1);
+	/* Bring back any m3off-offlined M3s before sched_override_available_cores_for_sleep() tries to power all cores. */
+	for (uint32_t c = SWS_M3_FIRST + 1u; c < sws_m.ncpus; c++) {
+		if (sweet_m3off_is_off(c)) {
+			(void)sweet_m3off_give(c);
+		}
+	}
 	sws_lock_take();
-	/* Sync any M3 cores already offlined by m3off=2 into the suspend state machine. */
 	for (uint32_t c = SWS_M3_FIRST + 1u; c < sws_m.ncpus; c++) {
 		bool off = sweet_m3off_is_off(c);
 		if (off && sws_m.cpu[c] == SWS_CPU_ONLINE) {
@@ -280,6 +379,7 @@ sweet_suspend_pre_sleep(void)
 		}
 	}
 	(void)sws_begin_sleep(&sws_m);
+	sws_bc_mark_locked(SWS_BC_PRE_SLEEP, (unsigned int)boot_cpu_id);
 	sws_lock_give();
 }
 
@@ -291,6 +391,7 @@ sweet_suspend_halt_secondary(unsigned int cpu)
 	}
 	sws_lock_take();
 	(void)sws_halt_secondary(&sws_m, cpu);
+	sws_bc_mark_locked(SWS_BC_HALT_SEC, cpu);
 	sws_lock_give();
 }
 
@@ -302,6 +403,7 @@ sweet_suspend_console_suspended(void)
 	}
 	sws_lock_take();
 	(void)sws_suspend_console(&sws_m);
+	sws_bc_mark_locked(SWS_BC_CONSOLE_OFF, (unsigned int)boot_cpu_id);
 	sws_lock_give();
 }
 
@@ -313,6 +415,7 @@ sweet_suspend_console_resumed(void)
 	}
 	sws_lock_take();
 	(void)sws_resume_console(&sws_m);
+	sws_bc_mark_locked(SWS_BC_CONSOLE_ON, (unsigned int)boot_cpu_id);
 	sws_lock_give();
 }
 
@@ -338,14 +441,25 @@ sweet_suspend_post_resume(void)
 	}
 	sws_lock_take();
 	(void)sws_finish_resume(&sws_m);
+	sws_bc_mark_locked(SWS_BC_FINISH_RESUME, (unsigned int)boot_cpu_id);
 	uint64_t cycles = sws_m.cycles;
 	enum sws_wake_reason wr = sws_m.last_wake;
 	uint64_t ok = sws_m.sec_cpuoff_ok, fb = sws_m.sec_cpuoff_fallback, oerr = sws_m.order_errors;
+	enum sws_err_op eop = sws_m.last_err_op;
+	enum sws_sys_phase eph = sws_m.last_err_phase;
+	uint32_t emask = sws_m.last_err_mask, ecpu = sws_m.last_err_cpu;
 	sws_lock_give();
 	sweet_c2_block(0);
-	printf(SWS_NAME ": cycle %llu woke by %s after %llu ms; kernel wake %llu us (min %llu max %llu); "
-	    "cpuoff ok=%llu fb=%llu order_err=%llu\n", cycles, sws_wake_reason_name(wr), sws_sleep_ms_last,
-	    lat_us, sws_wake_us_min, sws_wake_us_max, ok, fb, oerr);
+	if (oerr == 0ULL) {
+		printf(SWS_NAME ": cycle %llu woke by %s after %llu ms; kernel wake %llu us (min %llu max %llu); "
+		    "cpuoff ok=%llu fb=%llu order_err=0\n", cycles, sws_wake_reason_name(wr), sws_sleep_ms_last,
+		    lat_us, sws_wake_us_min, sws_wake_us_max, ok, fb);
+	} else {
+		printf(SWS_NAME ": cycle %llu woke by %s after %llu ms; kernel wake %llu us (min %llu max %llu); "
+		    "cpuoff ok=%llu fb=%llu order_err=%llu (%s@%s m=0x%x c=%u)\n",
+		    cycles, sws_wake_reason_name(wr), sws_sleep_ms_last, lat_us, sws_wake_us_min, sws_wake_us_max,
+		    ok, fb, oerr, sws_err_op_name(eop), sws_phase_name(eph), emask, ecpu);
+	}
 }
 
 void __dead2
@@ -361,12 +475,15 @@ sweet_suspend_quiesce(void)
 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
 		__builtin_arm_wsr64("CNTP_CTL_EL0", 0ULL);
 		__builtin_arm_isb(ISB_SY);
+		os_atomic_store(&sws_sec_wake[cpu], 0u, release);
 
 		if (sws_sec_cpu_off_wanted(mode) && sws_pmu != 0 && sws_intr != 0) {
 			sws_pmu_core_off(cpu);
 			sws_lock_take();
-			sws_sec_mode[cpu] = SWS_CPU_OFF_PSCI;
+			os_atomic_store(&sws_sec_mode[cpu], (uint32_t)SWS_CPU_OFF_PSCI, release);
+			sws_sec_was_cpuoff[cpu] = 1u;
 			(void)sws_quiesce_secondary(&sws_m, cpu, true, 0);
+			sws_bc_mark_locked(SWS_BC_QUIESCE_SEC, cpu);
 			sws_lock_give();
 			cdp->cpu_sleep_token = ARM_CPU_ON_SLEEP_PATH;
 			CleanPoC_DcacheRegion_Force((vm_offset_t)cdp, sizeof(*cdp));
@@ -377,19 +494,24 @@ sweet_suspend_quiesce(void)
 			sws_pmu_core_on(cpu);
 			sws_sec_cpuoff_rc[cpu] = rc;
 			sws_lock_take();
-			sws_m.sec_cpuoff_ok--;
+			if (sws_m.sec_cpuoff_ok > 0u) {
+				sws_m.sec_cpuoff_ok--;
+			}
 			sws_m.sec_cpuoff_fallback++;
 			sws_m.cpu[cpu] = SWS_CPU_PARKED_WFE;
-			sws_sec_mode[cpu] = SWS_CPU_PARKED_WFE;
+			sws_sec_was_cpuoff[cpu] = 0u;
+			os_atomic_store(&sws_sec_mode[cpu], (uint32_t)SWS_CPU_PARKED_WFE, release);
+			sws_bc_mark_locked(SWS_BC_QUIESCE_SEC, cpu);
 			sws_lock_give();
 		} else {
 			sws_lock_take();
-			sws_sec_mode[cpu] = SWS_CPU_PARKED_WFE;
+			sws_sec_was_cpuoff[cpu] = 0u;
+			os_atomic_store(&sws_sec_mode[cpu], (uint32_t)SWS_CPU_PARKED_WFE, release);
 			(void)sws_quiesce_secondary(&sws_m, cpu, false, 0);
+			sws_bc_mark_locked(SWS_BC_QUIESCE_SEC, cpu);
 			sws_lock_give();
 		}
 
-		os_atomic_store(&sws_sec_wake[cpu], 0u, release);
 		cdp->cpu_sleep_token = ARM_CPU_ON_SLEEP_PATH;
 		CleanPoC_DcacheRegion_Force((vm_offset_t)cdp, sizeof(*cdp));
 		__builtin_arm_dsb(DSB_SY);
@@ -402,7 +524,7 @@ sweet_suspend_quiesce(void)
 		__builtin_unreachable();
 	}
 
-	/* Boot CPU: ensure every secondary reached ARM_CPU_ON_SLEEP_PATH, then enter Stage B s2idle WFI loop. */
+	/* Boot CPU: ensure every secondary reached ARM_CPU_ON_SLEEP_PATH (and settled CPU_OFF vs WFE fallback). */
 	const ml_topology_info_t *topo = ml_get_topology_info();
 	for (unsigned int i = 0; i < topo->num_cpus; i++) {
 		if (i == (unsigned int)boot_cpu_id) {
@@ -415,6 +537,16 @@ sweet_suspend_quiesce(void)
 		while (*(volatile unsigned int *)&target->cpu_sleep_token != ARM_CPU_ON_SLEEP_PATH) {
 			__builtin_arm_yield();
 		}
+		if (sws_sec_cpu_off_wanted(mode) && sws_pmu != 0 &&
+		    os_atomic_load(&sws_sec_mode[i], acquire) == (uint32_t)SWS_CPU_OFF_PSCI) {
+			for (unsigned int tries = 0u; tries < 500u; tries++) {
+				if ((sws_rd(sws_pmu, SWS_PMU_STATUS(i)) & 0xfu) == 0u ||
+				    os_atomic_load(&sws_sec_mode[i], acquire) != (uint32_t)SWS_CPU_OFF_PSCI) {
+					break;
+				}
+				delay(100);
+			}
+		}
 	}
 
 	ml_broadcast_cpu_event(CPU_DOWN, (int)cpu);
@@ -424,11 +556,15 @@ sweet_suspend_quiesce(void)
 	ml_set_reset_time(UINT64_MAX);
 	cdp->cpu_sleep_token = ARM_CPU_ON_SLEEP_PATH;
 	sws_sleep_start_cnt = hw_start;
+	sws_lock_take();
 	(void)sws_quiesce_boot(&sws_m, abs_now, hw_start);
+	sws_bc_mark_locked(SWS_BC_QUIESCE_BOOT, cpu);
+	sws_lock_give();
 
 	uint32_t wake_words[16];
 	sws_build_wake_gic_words(wake_words);
 	starlte_gic_sleep_save(wake_words, 16u);
+	sws_bc_mark_locked(SWS_BC_GIC_SAVE, cpu);
 
 	uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
 	if (frq == 0ULL) {
@@ -446,8 +582,10 @@ sweet_suspend_quiesce(void)
 	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
 	__builtin_arm_wsr64("CNTP_CTL_EL0", 0ULL);
 	__builtin_arm_isb(ISB_SY);
+	sws_bc_mark_locked(SWS_BC_WFI_ENTER, cpu);
 
 	enum sws_wake_reason reason = SWS_WAKE_NONE;
+	uint32_t wfi_ticks = 0u;
 	for (;;) {
 		uint64_t now_cnt = __builtin_arm_rsr64("CNTVCT_EL0");
 		uint32_t gpa0 = sws_alive != 0 ?
@@ -458,6 +596,10 @@ sweet_suspend_quiesce(void)
 		reason = sws_decode_wake_reason(gpa0, gpa2, wspi, auto_exp);
 		if (reason != SWS_WAKE_NONE) {
 			break;
+		}
+		if (++wfi_ticks >= 20u) {
+			wfi_ticks = 0u;
+			sws_bc_mark_locked(SWS_BC_WFI_TICK, cpu);
 		}
 		uint64_t next = now_cnt + tick_50ms;
 		if (auto_deadline != 0ULL && auto_deadline < next) {
@@ -475,8 +617,14 @@ sweet_suspend_quiesce(void)
 	sws_wake_start_cnt = wake_cnt;
 	sws_sleep_ms_last = (wake_cnt >= sws_sleep_start_cnt) ?
 	    ((wake_cnt - sws_sleep_start_cnt) * 1000ULL) / frq : 0ULL;
+	sws_bc_mark_locked(SWS_BC_WFI_EXIT, cpu);
 	starlte_gic_sleep_restore();
+	sws_bc_mark_locked(SWS_BC_GIC_RESTORE, cpu);
+	sws_lock_take();
 	(void)sws_wake_boot(&sws_m, reason, wake_cnt);
+	os_atomic_store(&sws_boot_resuming, 1u, release);
+	sws_bc_mark_locked(SWS_BC_WAKE_BOOT, cpu);
+	sws_lock_give();
 
 	arm_init_cpu(cdp, 0);
 	__builtin_unreachable();
@@ -488,8 +636,8 @@ sweet_suspend_may_start(unsigned int cpu)
 	if (cpu == (unsigned int)boot_cpu_id || cpu >= SWS_MAX_CPUS || !sweet_suspend_s2idle_enabled()) {
 		return false;
 	}
-	enum sws_cpu_state st = sws_sec_mode[cpu];
-	return st == SWS_CPU_PARKED_WFE || st == SWS_CPU_OFF_PSCI;
+	uint32_t st = os_atomic_load(&sws_sec_mode[cpu], acquire);
+	return st == (uint32_t)SWS_CPU_PARKED_WFE || st == (uint32_t)SWS_CPU_OFF_PSCI;
 }
 
 bool
@@ -498,13 +646,20 @@ sweet_suspend_wake_secondary(unsigned int cpu)
 	if (cpu == (unsigned int)boot_cpu_id || cpu >= SWS_MAX_CPUS) {
 		return false;
 	}
-	if (sws_sec_mode[cpu] == SWS_CPU_PARKED_WFE) {
+	sws_lock_take();
+	uint32_t st = os_atomic_load(&sws_sec_mode[cpu], acquire);
+	(void)sws_kick_secondary(&sws_m, cpu);
+	os_atomic_store(&sws_sec_mode[cpu], (uint32_t)SWS_CPU_WAKING, release);
+	sws_bc_mark_locked(SWS_BC_KICK_SEC, cpu);
+	sws_lock_give();
+
+	if (st == (uint32_t)SWS_CPU_PARKED_WFE) {
 		os_atomic_store(&sws_sec_wake[cpu], 1u, release);
 		__builtin_arm_dsb(DSB_SY);
 		__asm__ volatile ("sev" ::: "memory");
 		return true;
 	}
-	if (sws_sec_mode[cpu] == SWS_CPU_OFF_PSCI && sws_pmu != 0) {
+	if (st == (uint32_t)SWS_CPU_OFF_PSCI && sws_pmu != 0) {
 		for (unsigned int tries = 0; tries < 5000u; tries++) {
 			if ((sws_rd(sws_pmu, SWS_PMU_STATUS(cpu)) & 0xfu) == 0u) {
 				break;
@@ -522,23 +677,27 @@ sweet_suspend_cpu_back(unsigned int cpu)
 		return false;
 	}
 	if (cpu == (unsigned int)boot_cpu_id && ml_is_quiescing()) {
-		sws_lock_take();
-		bool ok = (sws_m.phase == SWS_PHASE_BOOT_RESUME);
-		if (ok) {
-			(void)sws_boot_active(&sws_m);
+		if (os_atomic_xchg(&sws_boot_resuming, 0u, acq_rel) == 0u) {
+			return false;
 		}
+		sws_lock_take();
+		(void)sws_boot_active(&sws_m);
+		sws_bc_mark_locked(SWS_BC_BOOT_ACTIVE, cpu);
 		sws_lock_give();
-		return ok;
+		return true;
 	}
 	if (cpu != (unsigned int)boot_cpu_id) {
-		enum sws_cpu_state st = sws_sec_mode[cpu];
-		if (st == SWS_CPU_PARKED_WFE || st == SWS_CPU_OFF_PSCI) {
-			if (st == SWS_CPU_OFF_PSCI) {
+		uint32_t st = os_atomic_load(&sws_sec_mode[cpu], acquire);
+		if (st == (uint32_t)SWS_CPU_WAKING || st == (uint32_t)SWS_CPU_PARKED_WFE ||
+		    st == (uint32_t)SWS_CPU_OFF_PSCI) {
+			if (sws_sec_was_cpuoff[cpu] != 0u) {
 				sws_pmu_core_on(cpu);
+				sws_sec_was_cpuoff[cpu] = 0u;
 			}
 			sws_lock_take();
 			(void)sws_wake_secondary(&sws_m, cpu);
-			sws_sec_mode[cpu] = SWS_CPU_ONLINE;
+			os_atomic_store(&sws_sec_mode[cpu], (uint32_t)SWS_CPU_ONLINE, release);
+			sws_bc_mark_locked(SWS_BC_SEC_BACK, cpu);
 			sws_lock_give();
 			return true;
 		}
@@ -560,6 +719,27 @@ sweet_suspend_format(char *buf, size_t len)
 	    mode, sws_system_sleep_allowed(mode) ? 1u : 0u, sws_idle_cpu_mask(mode),
 	    sws_cpd_allowed(mode) ? 1u : 0u, sws_sec_cpu_off_wanted(mode) ? 1u : 0u,
 	    sws_auto_wake_secs(mode), os_atomic_load(&sweet_suspend_wake_secs, relaxed));
+	if (sws_pmu != 0 && n < len) {
+		n += (size_t)scnprintf(buf + n, len - n,
+		    "reset rst_stat=0x%x (%s) inform2=0x%x inform3=0x%x\n",
+		    sws_boot_rst_stat, sws_rst_stat_name(sws_boot_rst_stat),
+		    sws_boot_inform2, sws_boot_inform3);
+	}
+	if (n < len) {
+		if (sws_prev_bc_valid) {
+			n += (size_t)scnprintf(buf + n, len - n,
+			    "prev_boot #%u mode=0x%x cyc=%u step=%s phase=%s cpu=%u saved=0x%x wake=%s oerr=%u err=0x%x seq=%u\n",
+			    sws_prev_bc.boot_seq, sws_prev_bc.mode, sws_prev_bc.cycle,
+			    sws_bc_step_name((enum sws_bc_step)sws_prev_bc.step),
+			    sws_phase_name((enum sws_sys_phase)sws_prev_bc.phase),
+			    sws_prev_bc.cpu, sws_prev_bc.saved_mask,
+			    sws_wake_reason_name((enum sws_wake_reason)sws_prev_bc.wake_reason),
+			    sws_prev_bc.order_err, sws_prev_bc.err_info, sws_prev_bc.seq);
+		} else {
+			n += (size_t)scnprintf(buf + n, len - n,
+			    "prev_boot none (bc magic=0x%x ver=%u)\n", sws_prev_bc.magic, sws_prev_bc.version);
+		}
+	}
 	if (sws_probed && n < len) {
 		n += (size_t)scnprintf(buf + n, len - n,
 		    "psci version 0x%llx (%lld) features suspend=%lld off=%lld on=%lld aff=%lld syssusp=%lld\n",
@@ -583,6 +763,12 @@ sweet_suspend_format(char *buf, size_t len)
 		    sws_m.cycles, sws_wake_reason_name(sws_m.last_wake), sws_sleep_ms_last,
 		    sws_wake_us_last, sws_wake_us_min, sws_wake_us_max,
 		    sws_m.sec_cpuoff_ok, sws_m.sec_cpuoff_fallback, sws_m.order_errors);
+	}
+	if (sws_m.order_errors > 0 && n < len) {
+		n += (size_t)scnprintf(buf + n, len - n,
+		    "last_order_err op=%s phase=%s mask=0x%x cpu=%u\n",
+		    sws_err_op_name(sws_m.last_err_op), sws_phase_name(sws_m.last_err_phase),
+		    sws_m.last_err_mask, sws_m.last_err_cpu);
 	}
 	if (n < len) {
 		n += (size_t)scnprintf(buf + n, len - n,

@@ -105,7 +105,7 @@ struct c2_ret_snap {
 
 enum { C2_OUT = 0, C2_IN = 1 };
 enum { C2_WD_IDLE = 0, C2_WD_PROBING = 1, C2_WD_STUCK = 2 };
-enum { C2_ENTER = 0, C2_R_OFF, C2_R_CPU, C2_R_CHECK, C2_R_BLOCK, C2_R_LIMIT, C2_R_SHORT, C2_R_HISTORY, C2_R_TIMED };
+enum { C2_ENTER = 0, C2_R_OFF, C2_R_CPU, C2_R_CHECK, C2_R_BLOCK, C2_R_LIMIT, C2_R_SHORT, C2_R_HISTORY, C2_R_TIMED, C2_R_BACKOFF };
 
 /* the latency table: the device tree's idle-states (exynos9810-starlte_eur_open_26.dts lines 4811-4833) */
 struct c2_lat {
@@ -123,11 +123,11 @@ static const uint32_t c2_bucket_us[C2_BUCKETS - 1] = { 1000, 2000, 3500, 10000, 
 
 struct sweet_c2_cpu {
 	/* the core's own */
-	uint64_t entries, resumes, returns, fails, unexpected, gic_lost, bc_busy;
-	uint64_t r_short, r_history, r_block, r_limit, r_timed, r_tripped;
-	uint64_t asleep_abs, enter_abs, idle_start_abs, last_idle_abs;
+	uint64_t entries, resumes, returns, denied, fails, unexpected, gic_lost, bc_busy;
+	uint64_t r_short, r_history, r_block, r_limit, r_timed, r_tripped, r_backoff;
+	uint64_t asleep_abs, enter_abs, idle_start_abs, last_idle_abs, backoff_until_abs;
 	int64_t last_err;
-	uint32_t consecutive_fails;
+	uint32_t consecutive_fails, consecutive_denied;
 	uint32_t state;                 /* C2_OUT, C2_IN: written by the core, read by core 0 */
 	uint64_t gen;                   /* bumped at every entry and exit: a wake-up of an old entry does nothing */
 	uint64_t bc_deadline;
@@ -140,8 +140,8 @@ struct sweet_c2_cpu {
 	uint64_t res_pre_inform_c2state;
 	uint32_t ret_pre_inform_last;
 	uint64_t ret_pre_inform_non1;
-	uint32_t ret_fail_logged, ret_ok_logged;
-	struct c2_ret_snap fail_snap, ret_ok_snap;
+	uint32_t ret_fail_logged, ret_deny_logged, ret_ok_logged;
+	struct c2_ret_snap fail_snap, deny_snap, ret_ok_snap;
 	/* residency watchdog (written by c2_thread, read by resume/format) */
 	uint64_t stuck, wd_probes, wd_recover_attempts, wd_recovered;
 	uint64_t wd_probe_gen, wd_probe_abs;
@@ -178,7 +178,7 @@ extern void pe_init_fiq(void);
 /* the first events of each core, printed by the log thread */
 struct c2_event {
 	uint8_t cpu;
-	char kind;              /* E entered, R back by reset, P PSCI returned 0, F PSCI failed, U reset not ours, X refused, I inform, K inform-after, M pre-exit inform on resume, G GIC lost, C checked, S stuck, W watchdog recovered */
+	char kind;              /* E entered, R back by reset, P PSCI returned 0, D EL3 denied (fast/live), F PSCI failed, U reset not ours, X refused, I inform, K inform-after, M pre-exit inform on resume, G GIC lost, C checked, S stuck, W watchdog recovered */
 	int64_t value;
 };
 #define C2_RING 96
@@ -326,7 +326,8 @@ c2_psci(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
 static vm_offset_t c2_pmu, c2_intr, c2_apm_mbox, c2_trampoline;
 static uint32_t c2_pmu_lock;
 static uint32_t c2_cpd_on, c2_m3_down_mask, c2_cpd_active;
-static uint64_t c2_cpd_residency_abs, c2_cpd_entries, c2_cpd_resumes, c2_cpd_returns, c2_cpd_fails;
+static uint64_t c2_cpd_entries, c2_cpd_resumes, c2_cpd_returns, c2_cpd_denied, c2_cpd_fails;
+static uint64_t c2_cpd_r_sib, c2_cpd_r_short, c2_cpd_r_sib_short, c2_cpd_r_active, c2_cpd_blk_cpu[4];
 
 static inline uint32_t
 c2_rd(vm_offset_t base, uint32_t off)
@@ -370,7 +371,7 @@ c2_pmu_give(void)
 }
 
 static uint64_t
-c2_pmu_enter(unsigned int cpu, uint64_t pred)
+c2_pmu_enter(unsigned int cpu, uint64_t now, uint64_t pred)
 {
 	if (c2_flags & C2_F_NOPMU) {
 		return C2_POWER_STATE;
@@ -381,21 +382,47 @@ c2_pmu_enter(unsigned int cpu, uint64_t pred)
 	c2_pmu_take();
 	if (cpu >= SWS_M3_FIRST && cpu < C2_NCPU) {
 		c2_m3_down_mask |= 1u << (cpu - SWS_M3_FIRST);
-		if (c2_cpd_on != 0u && c2_apm_mbox != 0 && !c2_cpd_active && pred >= c2_cpd_residency_abs) {
-			bool all_m3_down = true;
+		if (c2_cpd_on != 0u) {
+			uint32_t m3_down = c2_m3_down_mask;
+			uint32_t min_sib_rem_us = UINT32_MAX;
 			for (unsigned int m = SWS_M3_FIRST; m < C2_NCPU; m++) {
-				if ((c2_m3_down_mask & (1u << (m - SWS_M3_FIRST))) == 0u && !sweet_m3off_is_off(m)) {
-					all_m3_down = false;
-					break;
+				uint32_t mb = 1u << (m - SWS_M3_FIRST);
+				if ((m3_down & mb) == 0u) {
+					if (sweet_m3off_is_off(m)) {
+						m3_down |= mb;
+					}
+				} else if (m != cpu && c2_cpu[m].timed != 0) {
+					uint64_t rem_abs = c2_cpu[m].bc_deadline > now ? (c2_cpu[m].bc_deadline - now) : 0ULL;
+					uint64_t rem_us = c2_us(rem_abs);
+					if (rem_us < (uint64_t)min_sib_rem_us) {
+						min_sib_rem_us = (uint32_t)rem_us;
+					}
 				}
 			}
-			if (all_m3_down) {
+			uint32_t pred_us = pred == UINT64_MAX ? UINT32_MAX :
+			    (c2_us(pred) > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)c2_us(pred));
+			enum sws_cpd_reject cr = sws_cpd_decide(c2_apm_mbox != 0, c2_cpd_active != 0u,
+			    m3_down, pred_us, min_sib_rem_us);
+			if (cr == SWS_CPD_OK) {
 				c2_cpd_active = 1u;
 				c2_cpd_entries++;
 				c2_cpu[cpu].in_cpd = 1;
 				inform = SWS_CPU_INFORM_CPD;
 				pstate = SWS_PSCI_STATE_CPD;
 				c2_set(c2_apm_mbox, SWS_APM_MBOX_CPD_OFF, SWS_APM_MBOX_CPD_BIT, true);
+			} else if (cr == SWS_CPD_R_SIBLING_ON) {
+				c2_cpd_r_sib++;
+				for (unsigned int i = 0u; i < 4u; i++) {
+					if ((m3_down & (1u << i)) == 0u) {
+						c2_cpd_blk_cpu[i]++;
+					}
+				}
+			} else if (cr == SWS_CPD_R_SHORT) {
+				c2_cpd_r_short++;
+			} else if (cr == SWS_CPD_R_SIBLING_SHORT) {
+				c2_cpd_r_sib_short++;
+			} else if (cr == SWS_CPD_R_ACTIVE) {
+				c2_cpd_r_active++;
 			}
 		}
 	}
@@ -504,7 +531,7 @@ c2_pmu_snapshot(void)
 
 #else
 static inline uint64_t
-c2_pmu_enter(__unused unsigned int cpu, __unused uint64_t pred)
+c2_pmu_enter(__unused unsigned int cpu, __unused uint64_t now, __unused uint64_t pred)
 {
 	return C2_POWER_STATE;
 }
@@ -630,7 +657,7 @@ c2_untimed(cpu_data_t *cdp)
 }
 
 static int
-c2_decide(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t pred, bool untimed)
+c2_decide(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t now, uint64_t pred, bool untimed)
 {
 	if (!os_atomic_load(&c2_armed, acquire) || !os_atomic_load(&sweet_c2_enable, relaxed)) {
 		return C2_R_OFF;
@@ -682,6 +709,10 @@ c2_decide(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t pr
 	if (!(c2_flags & C2_F_NOHISTORY) && c->last_idle_abs < l->residency_abs) {
 		c->r_history++;
 		return C2_R_HISTORY;
+	}
+	if (c->backoff_until_abs != 0ULL && now < c->backoff_until_abs) {
+		c->r_backoff++;
+		return C2_R_BACKOFF;
 	}
 	return C2_ENTER;
 }
@@ -738,7 +769,7 @@ c2_enter(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t now
 	}
 	c->in_cpd = 0;
 	uint64_t pred = untimed ? UINT64_MAX : (cdp->rtcPop > now ? cdp->rtcPop - now : 0);
-	uint64_t pstate = c2_pmu_enter(cpu, pred);
+	uint64_t pstate = c2_pmu_enter(cpu, now, pred);
 	c->entries++;
 	/* The reset path reads this core's cpu_data with the MMU and caches off (reset_vector: cpu_phys_id,
 	 * cpu_reset_handler; start_cpu: the stack tops): it must be in memory, not only in a cache. */
@@ -796,15 +827,18 @@ c2_enter(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t now
 		timer_call_cancel(&c->bc_call);
 	}
 	int64_t rc = (int64_t)(int32_t)res.x0;
-	if (rc == 0) {
+#if defined(STARLTE)
+	bool core_alive = (c2_pmu == 0 || (snap.pmu_stat & 0xfu) == 0xfu);
+	enum sws_c2_ret_class rcls = sws_classify_c2_return(res.x0, snap.us, core_alive);
+#else
+	int rcls = (res.x0 == 0ULL) ? 0 : 2;
+#endif
+	if (rcls == 0) {
 		snap.kind = 'P';
 		c->returns++;
-		if ((res.x0 >> 32) != 0ULL) {
-			c->ret_hi32_nz++;
-		}
-		if (!c->ret_ok_snap.valid || (res.x0 >> 32) != 0ULL) {
+		if (!c->ret_ok_snap.valid) {
 			c->ret_ok_snap = snap;
-			if (c->ret_ok_logged < 2 || ((res.x0 >> 32) != 0ULL && c->ret_ok_logged < 4)) {
+			if (c->ret_ok_logged < 2) {
 				c->ret_ok_logged++;
 				c2_ret_push(&snap);
 			}
@@ -817,30 +851,62 @@ c2_enter(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t now
 		(void)was_cpd;
 #endif
 		c->consecutive_fails = 0;
+		c->consecutive_denied = 0;
+		c->backoff_until_abs = 0;
 		c2_event(cpu, 'P', (int64_t)snap.us);
-	} else {
-		snap.kind = 'F';
-		c->fails++;
+		return true;
+	}
 #if defined(STARLTE)
+	if (rcls == SWS_C2_RET_DENIED) {
+		snap.kind = 'D';
+		c->denied++;
+		c->consecutive_fails = 0;
+		if ((res.x0 >> 32) != 0ULL) {
+			c->ret_hi32_nz++;
+		}
 		if (rcc == SWS_PSCI_RC_NON_PSCI) {
 			c->non_psci_fails++;
 		}
 		if (was_cpd) {
-			c2_cpd_fails++;
+			c2_cpd_denied++;
 		}
-#endif
-		c->last_err = rc;
-		c->fail_snap = snap;
-		if (c->ret_fail_logged < 4) {
-			c->ret_fail_logged++;
+		c->deny_snap = snap;
+		uint32_t bo_ms = sws_c2_denied_backoff_ms(++c->consecutive_denied);
+		uint64_t bo_abs = 0;
+		nanoseconds_to_absolutetime((uint64_t)bo_ms * NSEC_PER_MSEC, &bo_abs);
+		c->backoff_until_abs = t + bo_abs;
+		if (c->ret_deny_logged < 4) {
+			c->ret_deny_logged++;
 			c2_ret_push(&snap);
 		}
-		c2_event(cpu, 'F', rc);
-		if (++c->consecutive_fails >= C2_MAX_FAILS) {
-			c->disabled = 1;
-		}
+		c2_event(cpu, 'D', rc);
+		return false;           /* fall back to __builtin_arm_wfi() for this idle period */
 	}
-	return true;
+#endif
+	snap.kind = 'F';
+	c->fails++;
+	if ((res.x0 >> 32) != 0ULL) {
+		c->ret_hi32_nz++;
+	}
+#if defined(STARLTE)
+	if (rcc == SWS_PSCI_RC_NON_PSCI) {
+		c->non_psci_fails++;
+	}
+	if (was_cpd) {
+		c2_cpd_fails++;
+	}
+#endif
+	c->last_err = rc;
+	c->fail_snap = snap;
+	if (c->ret_fail_logged < 4) {
+		c->ret_fail_logged++;
+		c2_ret_push(&snap);
+	}
+	c2_event(cpu, 'F', rc);
+	if (++c->consecutive_fails >= C2_MAX_FAILS) {
+		c->disabled = 1;
+	}
+	return false;                   /* fall back to __builtin_arm_wfi() on real failure too */
 }
 
 void
@@ -869,7 +935,7 @@ sweet_c2_idle(cpu_data_t *cdp)
 	}
 
 	bool slept = false;
-	if (c2_decide(cdp, c, cpu, pred, untimed) == C2_ENTER) {
+	if (c2_decide(cdp, c, cpu, now, pred, untimed) == C2_ENTER) {
 		slept = c2_enter(cdp, c, cpu, now, untimed);     /* does not come back here if the core lost power */
 	}
 	if (!slept) {
@@ -933,6 +999,8 @@ sweet_c2_resume(cpu_data_t *cdp)
 		}
 		c->resumes++;
 		c->consecutive_fails = 0;
+		c->consecutive_denied = 0;
+		c->backoff_until_abs = 0;
 		c->asleep_abs += now - c->enter_abs;
 		c->last_idle_abs = now - c->idle_start_abs;
 		if (was_stuck) {
@@ -1001,8 +1069,14 @@ sweet_c2_format(char *buf, size_t len)
 	if (c2_cpd_on != 0u && n < len) {
 		uint32_t cl1 = c2_pmu != 0 ? (c2_rd(c2_pmu, SWS_PMU_CL1_NONCPU_STAT) & 0xfu) : 0u;
 		n += (size_t)scnprintf(buf + n, len - n,
-		    "cpd on %u entries %llu resumes %llu returns %llu fails %llu cl1_noncpu 0x%x\n",
-		    c2_cpd_on, c2_cpd_entries, c2_cpd_resumes, c2_cpd_returns, c2_cpd_fails, cl1);
+		    "cpd on %u entries %llu resumes %llu returns %llu denied %llu fails %llu cl1_noncpu 0x%x\n",
+		    c2_cpd_on, c2_cpd_entries, c2_cpd_resumes, c2_cpd_returns, c2_cpd_denied, c2_cpd_fails, cl1);
+		if (n < len) {
+			n += (size_t)scnprintf(buf + n, len - n,
+			    "cpd rej: sib %llu (c4=%llu c5=%llu c6=%llu c7=%llu) short %llu sib_short %llu active %llu\n",
+			    c2_cpd_r_sib, c2_cpd_blk_cpu[0], c2_cpd_blk_cpu[1], c2_cpd_blk_cpu[2], c2_cpd_blk_cpu[3],
+			    c2_cpd_r_short, c2_cpd_r_sib_short, c2_cpd_r_active);
+		}
 	}
 #endif
 	for (unsigned int cpu = 0; cpu < C2_NCPU && n + 1 < len; cpu++) {
@@ -1013,9 +1087,9 @@ sweet_c2_format(char *buf, size_t len)
 		}
 		/* Keep every line well under 256 bytes so the serial/USB console never drops newlines. */
 		n += (size_t)scnprintf(buf + n, len - n,
-		    "cpu%u %s: in %llu back-by-reset %llu psci-returned %llu failed %llu (last %lld) stuck %llu wd-rec %llu%s, "
+		    "cpu%u %s: in %llu back-by-reset %llu psci-returned %llu denied %llu failed %llu (last %lld) stuck %llu wd-rec %llu%s, "
 		    "asleep %llu ms\n",
-		    cpu, c2_lat[c2_cluster(cpu)].name, c->entries, c->resumes, c->returns, c->fails, c->last_err,
+		    cpu, c2_lat[c2_cluster(cpu)].name, c->entries, c->resumes, c->returns, c->denied, c->fails, c->last_err,
 		    c->stuck, c->wd_recovered, c->disabled ? " DISABLED" : "", c2_us(c->asleep_abs) / 1000);
 		char inf_tag[32];
 		if (c->inform_cleared) {
@@ -1030,20 +1104,34 @@ sweet_c2_format(char *buf, size_t len)
 		}
 		n += (size_t)scnprintf(buf + n, len - n,
 		    "cpu%u aux: core0 %llu/%llu/%llu gic-lost %llu unexp %llu inf 0x%x%s; refused%s%s "
-		    "short %llu hist %llu timed %llu blk %llu lim %llu trip %llu\n",
+		    "short %llu hist %llu timed %llu blk %llu lim %llu boff %llu trip %llu\n",
 		    cpu, c->bc_arms, c->bc_fires, c->bc_busy, c->gic_lost, c->unexpected, c->init_inform, inf_tag,
 		    c->refused ? " BY SELF-CHECK" : "",
 		    c->refused ? (c->refuse_why & 1 ? " (ids)" : c->refuse_why & 2 ? " (reset handler)" :
 		    c->refuse_why & 4 ? " (pmu status)" : " (cpu inform)") : "",
-		    c->r_short, c->r_history, c->r_timed, c->r_block, c->r_limit, c->r_tripped);
+		    c->r_short, c->r_history, c->r_timed, c->r_block, c->r_limit, c->r_backoff, c->r_tripped);
 #if defined(STARLTE)
-		if (c->resumes + c->returns + c->fails > 0 && n < len) {
+		if (c->resumes + c->returns + c->denied + c->fails > 0 && n < len) {
 			n += (size_t)scnprintf(buf + n, len - n,
 			    "cpu%u inf-pre: res 0x%x/0x%x(c2s=%llu) ret 0x%x(non1=%llu) hi32=%llu nonpsci=%llu\n",
 			    cpu, c->res_pre_inform_first, c->res_pre_inform_last, c->res_pre_inform_c2state,
 			    c->ret_pre_inform_last, c->ret_pre_inform_non1, c->ret_hi32_nz, c->non_psci_fails);
 		}
 #endif
+		if (c->deny_snap.valid && n < len) {
+			const struct c2_ret_snap *ds = &c->deny_snap;
+			n += (size_t)scnprintf(buf + n, len - n,
+			    "cpu%u deny-last: #%llu %s us=%llu ps=0x%x x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+			    cpu, ds->entry_no, c2_rc_class_name(ds->rc_class), ds->us, ds->pstate,
+			    ds->x0, ds->x1, ds->x2, ds->x3);
+#if defined(STARLTE)
+			if (n < len) {
+				n += (size_t)scnprintf(buf + n, len - n,
+				    "cpu%u deny-pmu: pre_inf=0x%x stat=0x%x cl1=0x%x g2en=0x%x g1st=0x%x g2st=0x%x eg2=0x%x\n",
+				    cpu, ds->pre_inform, ds->pmu_stat, ds->cl1_stat, ds->g2en, ds->g1st, ds->g2st, ds->eg2);
+			}
+#endif
+		}
 		if (c->fail_snap.valid && n < len) {
 			const struct c2_ret_snap *fs = &c->fail_snap;
 			n += (size_t)scnprintf(buf + n, len - n,
@@ -1423,7 +1511,6 @@ sweet_c2_start(void)
 	}
 	if (sws_cpd_allowed(sws)) {
 		c2_cpd_on = 1u;
-		nanoseconds_to_absolutetime((uint64_t)SWS_RESIDENCY_CPD_US * NSEC_PER_USEC, &c2_cpd_residency_abs);
 	}
 #endif
 	if (c2_mode == 0 && !c2_dry) {
