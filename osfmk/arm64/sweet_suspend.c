@@ -58,9 +58,11 @@ static uint32_t sws_sec_wake[SWS_MAX_CPUS];
 static enum sws_cpu_state sws_sec_mode[SWS_MAX_CPUS];
 static int32_t sws_sec_cpuoff_rc[SWS_MAX_CPUS];
 
-/* Read-only PSCI probe results (SWS_F_PSCI_PROBE). */
-static bool sws_probed;
+/* Read-only PSCI & PMU probe results (SWS_F_PSCI_PROBE). */
+static bool sws_probed, sws_pmu_probed;
 static int64_t sws_psci_ver, sws_feat_suspend, sws_feat_off, sws_feat_on, sws_feat_aff, sws_feat_syssusp;
+static uint32_t sws_boot_inform[SWS_MAX_CPUS], sws_boot_status[SWS_MAX_CPUS];
+static uint32_t sws_boot_grp2_en, sws_boot_grp1_stat, sws_boot_grp2_stat, sws_boot_evt_grp2;
 
 /* Wake latency telemetry (CNTVCT_EL0 ticks -> microseconds). */
 static uint64_t sws_wake_start_cnt;
@@ -218,6 +220,24 @@ sweet_suspend_init(void)
 		printf(SWS_NAME ": psci probe: version=0x%llx (%lld) features(suspend=%lld off=%lld on=%lld aff=%lld syssusp=%lld)\n",
 		    (unsigned long long)(uint32_t)sws_psci_ver, sws_psci_ver, sws_feat_suspend, sws_feat_off,
 		    sws_feat_on, sws_feat_aff, sws_feat_syssusp);
+		if (sws_pmu != 0 && sws_intr != 0) {
+			for (unsigned int i = 0; i < SWS_MAX_CPUS; i++) {
+				sws_boot_inform[i] = sws_rd(sws_pmu, SWS_PMU_CPU_INFORM(i));
+				sws_boot_status[i] = sws_rd(sws_pmu, SWS_PMU_STATUS(i)) & 0xfu;
+			}
+			sws_boot_grp2_en = sws_rd(sws_intr, SWS_INTR_GRP2_ENABLE);
+			sws_boot_grp1_stat = sws_rd(sws_intr, SWS_INTR_GRP1_STAT);
+			sws_boot_grp2_stat = sws_rd(sws_intr, SWS_INTR_GRP2_STAT);
+			sws_boot_evt_grp2 = sws_rd(sws_pmu, SWS_PMU_EVT_GRP2_EN);
+			sws_pmu_probed = true;
+			printf(SWS_NAME ": pmu probe: cpu_inform 0x%x 0x%x 0x%x 0x%x | 0x%x 0x%x 0x%x 0x%x; "
+			    "status %x%x%x%x|%x%x%x%x; intr grp2_en=0x%x grp1_st=0x%x grp2_st=0x%x evt_grp2=0x%x\n",
+			    sws_boot_inform[0], sws_boot_inform[1], sws_boot_inform[2], sws_boot_inform[3],
+			    sws_boot_inform[4], sws_boot_inform[5], sws_boot_inform[6], sws_boot_inform[7],
+			    sws_boot_status[0], sws_boot_status[1], sws_boot_status[2], sws_boot_status[3],
+			    sws_boot_status[4], sws_boot_status[5], sws_boot_status[6], sws_boot_status[7],
+			    sws_boot_grp2_en, sws_boot_grp1_stat, sws_boot_grp2_stat, sws_boot_evt_grp2);
+		}
 	}
 	printf(SWS_NAME ": sweetsleep=0x%x (s2idle=%u idle_mask=0x%x cpd=%u sec_cpuoff=%u auto_wake=%u s, ncpus=%u)\n",
 	    mode, sws_system_sleep_allowed(mode) ? 1u : 0u, sws_idle_cpu_mask(mode),
@@ -540,6 +560,16 @@ sweet_suspend_format(char *buf, size_t len)
 		    "psci version 0x%llx (%lld) features suspend=%lld off=%lld on=%lld aff=%lld syssusp=%lld\n",
 		    (unsigned long long)(uint32_t)sws_psci_ver, sws_psci_ver, sws_feat_suspend,
 		    sws_feat_off, sws_feat_on, sws_feat_aff, sws_feat_syssusp);
+	}
+	if (sws_pmu_probed && n < len) {
+		n += (size_t)scnprintf(buf + n, len - n,
+		    "pmu_boot cpu_inform 0x%x 0x%x 0x%x 0x%x | 0x%x 0x%x 0x%x 0x%x "
+		    "status %x%x%x%x|%x%x%x%x intr grp2_en=0x%x grp1_st=0x%x grp2_st=0x%x evt_grp2=0x%x\n",
+		    sws_boot_inform[0], sws_boot_inform[1], sws_boot_inform[2], sws_boot_inform[3],
+		    sws_boot_inform[4], sws_boot_inform[5], sws_boot_inform[6], sws_boot_inform[7],
+		    sws_boot_status[0], sws_boot_status[1], sws_boot_status[2], sws_boot_status[3],
+		    sws_boot_status[4], sws_boot_status[5], sws_boot_status[6], sws_boot_status[7],
+		    sws_boot_grp2_en, sws_boot_grp1_stat, sws_boot_grp2_stat, sws_boot_evt_grp2);
 	}
 	if (n < len) {
 		n += (size_t)scnprintf(buf + n, len - n,
