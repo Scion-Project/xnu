@@ -166,6 +166,73 @@ main(void)
 	starlte_hwdog_core_tick(&none); starlte_hwdog_core_stop(&none, HWDOG_SUSPENDED); starlte_hwdog_core_last_feed(&none);
 	check("not mapped: every call is a no-op", none.state == HWDOG_OFF && !starlte_hwdog_core_sleep_unsafe(&none));
 
+
+	/* ---- the SWD1 record: where a watchdog reset lands ---------------------------------------------------- */
+	uint32_t rec[STARLTE_SWD_WORDS];
+	struct starlte_swd prev; int pv, pw; uint32_t dest;
+
+	for (int i = 0; i < STARLTE_SWD_WORDS; i++) rec[i] = 0xdeadbeef;
+	dest = starlte_swd_boot(rec, 0x20000000, 0, &prev, &pv, &pw);
+	check("garbage in the page: no valid record, not a watchdog end, BOOT", !pv && !pw && dest == STARLTE_INFORM3_BOOT);
+	check("a fresh record written (magic, version, armed, checksum)", rec[0] == STARLTE_SWD_MAGIC && rec[1] == 1 &&
+	    rec[2] == STARLTE_SWD_ARMED && rec[7] == starlte_swd_sum(rec) && rec[6] == 0x20000000);
+
+	unsigned seed = 12345; int bad_recov = 0;
+	for (int k = 0; k < 20000; k++) {
+		for (int i = 0; i < STARLTE_SWD_WORDS; i++) { seed = seed * 1103515245u + 12345u; rec[i] = seed ^ (seed >> 7); }
+		if (k % 3 == 0) { rec[0] = STARLTE_SWD_MAGIC; rec[1] = 1; rec[4] = 2; rec[5] = 10; rec[2] = 1; }   /* near-valid */
+		if (starlte_swd_boot(rec, 0, 0, &prev, &pv, &pw) != STARLTE_INFORM3_BOOT) bad_recov++;
+	}
+	check("20000 random / near-valid records with a bad checksum: never recovery", bad_recov == 0);
+
+	struct starlte_swd v2 = { STARLTE_SWD_ARMED, 100, 2, 50, 0 };
+	starlte_swd_write(rec, &v2); rec[1] = 2; rec[7] = starlte_swd_sum(rec);
+	check("another version: treated as empty", !starlte_swd_read(rec, &prev));
+	struct starlte_swd v9 = { STARLTE_SWD_ARMED, 100, 9, 50, 0 };
+	starlte_swd_write(rec, &v9);
+	check("a count beyond 3 (with a good checksum): treated as empty", !starlte_swd_read(rec, &prev));
+
+	/* boot 1: nothing before; dies by the watchdog at 100 s */
+	for (int i = 0; i < STARLTE_SWD_WORDS; i++) rec[i] = 0;
+	dest = starlte_swd_boot(rec, 0, 0, &prev, &pv, &pw);
+	check("boot 1 (cold): BOOT", dest == STARLTE_INFORM3_BOOT && !pw);
+	dest = starlte_swd_alive(rec, 100, 0);
+	/* boot 2: the first watchdog end */
+	dest = starlte_swd_boot(rec, 0x1, 0, &prev, &pv, &pw);
+	check("boot 2: the previous boot ended by a watchdog (armed, not clean); its reset still goes to BOOT",
+	    pv && pw && prev.up_s == 100 && dest == STARLTE_INFORM3_BOOT);
+	starlte_swd_alive(rec, 50, 0);
+	starlte_swd_end(rec, STARLTE_SWD_SWFIRE, 52);
+	/* boot 3: two in a row, 152 s: a third within the window goes to recovery */
+	dest = starlte_swd_boot(rec, 0x1, 0, &prev, &pv, &pw);
+	check("boot 3: the previous one's sweetwdog fire is seen", pw && (prev.flags & STARLTE_SWD_SWFIRE) && prev.up_s == 52);
+	check("boot 3: two watchdog ends in 152 s -> this boot's watchdog reset goes to recovery", dest == STARLTE_INFORM3_RECOV);
+	check("boot 3: still recovery at 400 s (152 + 400 < 600)", starlte_swd_alive(rec, 400, 0) == STARLTE_INFORM3_RECOV);
+	check("boot 3: back to BOOT at 450 s (152 + 450 >= 600)", starlte_swd_alive(rec, 450, 0) == STARLTE_INFORM3_BOOT);
+	check("boot 3: 10 min up clears the run", starlte_swd_alive(rec, 600, 0) == STARLTE_INFORM3_BOOT &&
+	    starlte_swd_read(rec, &prev) && prev.count == 0);
+
+	/* a clean end (restart / power-off / panic / warm) breaks a run */
+	for (int i = 0; i < STARLTE_SWD_WORDS; i++) rec[i] = 0;
+	starlte_swd_boot(rec, 0, 0, &prev, &pv, &pw); starlte_swd_alive(rec, 30, 0);
+	starlte_swd_boot(rec, 0, 0, &prev, &pv, &pw); starlte_swd_alive(rec, 30, 0);
+	starlte_swd_end(rec, STARLTE_SWD_CLEAN, 31);
+	dest = starlte_swd_boot(rec, 0, 0, &prev, &pv, &pw);
+	check("a restart between watchdog ends: not a watchdog end, the run starts again, BOOT", !pw && dest == STARLTE_INFORM3_BOOT &&
+	    starlte_swd_read(rec, &prev) && prev.count == 0);
+
+	for (int i = 0; i < STARLTE_SWD_WORDS; i++) rec[i] = 0xffffffff;
+	check("sweetwdogrec=1 (test builds): recovery always, even with no record",
+	    starlte_swd_boot(rec, 0, 1, &prev, &pv, &pw) == STARLTE_INFORM3_RECOV && starlte_swd_alive(rec, 900, 1) == STARLTE_INFORM3_RECOV);
+
+	/* broken variant: a record that never notes the uptime (the tick does not call alive) still counts the boot as 0 s */
+	for (int i = 0; i < STARLTE_SWD_WORDS; i++) rec[i] = 0;
+	starlte_swd_boot(rec, 0, 0, &prev, &pv, &pw);
+	starlte_swd_boot(rec, 0, 0, &prev, &pv, &pw);
+	dest = starlte_swd_boot(rec, 0, 0, &prev, &pv, &pw);
+	check("three armed boots that never noted their uptime: the third's reset goes to recovery (a boot loop)",
+	    dest == STARLTE_INFORM3_RECOV);
+
 	printf("hwdog_test: %d failed\n", fails);
 	return fails != 0;
 }

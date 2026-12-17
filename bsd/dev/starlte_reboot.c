@@ -60,9 +60,11 @@ static volatile uint8_t *starlte_pmsg_va;
 extern char *debug_buf_base;
 extern char *debug_buf_ptr;
 static void starlte_hwdog_last_feed(void);      /* the SoC watchdog (below): one feed before a reset path */
+static void starlte_swd_clean_end(void);        /* its record (below): this boot ends by a deliberate reset */
 
+/* The PMU reset with INFORM3 = 0x12345674 (recovery) or 0x12345670 (S-Boot boots BOOT); INFORM2 = 0x12345678. */
 static void
-starlte_reset_to_recovery(void)
+starlte_reset_inform(uint32_t inform3)
 {
 	volatile uint32_t *pmu = starlte_pmu_va;
 	if (pmu == NULL) {
@@ -70,13 +72,23 @@ starlte_reset_to_recovery(void)
 	}
 	(void)ml_set_interrupts_enabled(FALSE);
 	pmu[0x808 / 4] = 0x12345678U;
-	pmu[0x80c / 4] = 0x12345674U;
+	pmu[0x80c / 4] = inform3;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	pmu[0x400 / 4] = 1;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	for (;;) {
 		__asm__ volatile ("wfe");
 	}
+}
+
+static void
+starlte_reset_to_recovery(void)
+{
+	if (starlte_pmu_va == NULL) {
+		return;
+	}
+	starlte_swd_clean_end();
+	starlte_reset_inform(0x12345674U);
 }
 
 static void
@@ -217,6 +229,7 @@ starlte_reset_normal(void)
 {
 	volatile uint32_t *pmu = starlte_halt_pmu_va;
 	(void)ml_set_interrupts_enabled(FALSE);
+	starlte_swd_clean_end();
 	pmu[0x808 / 4] = 0x12345678U;
 	pmu[0x80c / 4] = 0x12345670U;
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -438,7 +451,11 @@ starlte_wdog_fire(void)
 		__asm__ volatile ("dsb sy" ::: "memory");
 	}
 	starlte_hwdog_last_feed();
-	starlte_reset_to_recovery();
+	if (starlte_swd_rec != NULL) {
+		starlte_swd_end(starlte_swd_rec, STARLTE_SWD_SWFIRE, starlte_uptime_s());
+		starlte_reset_inform(starlte_swd_alive(starlte_swd_rec, starlte_uptime_s(), starlte_swd_rec_always != 0));
+	}
+	starlte_reset_to_recovery();                    /* (no record: as before) */
 }
 
 /*
@@ -462,6 +479,36 @@ starlte_wdog_fire(void)
 #include "starlte_hwdog.h"
 static struct starlte_hwdog starlte_hwdog;
 static uint32_t starlte_hwdog_want, starlte_hwdog_state_ro;
+static volatile uint32_t *starlte_swd_rec;      /* the SWD1 record (starlte_hwdog.h), in the pmsg mapping */
+static uint32_t starlte_swd_rec_always, starlte_swd_inform3 = STARLTE_INFORM3_BOOT, starlte_swd_ticks;
+static char starlte_swd_last[200] = "none";
+SYSCTL_STRING(_kern, OID_AUTO, sweetwdog_last, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, starlte_swd_last,
+    sizeof(starlte_swd_last), "how the previous boot ended, as the watchdog record saw it");
+
+static uint32_t
+starlte_uptime_s(void)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return (uint32_t)(ns / NSEC_PER_SEC);
+}
+
+static void
+starlte_swd_clean_end(void)
+{
+	starlte_swd_end(starlte_swd_rec, STARLTE_SWD_CLEAN, starlte_uptime_s());
+}
+
+/* INFORM2/3 preset for a reset no code sees (WDT1's): only the two values every reset path here writes. */
+static void
+starlte_swd_preset(uint32_t inform3)
+{
+	if (starlte_pmu_va != NULL && starlte_hwdog.state == HWDOG_RUNNING) {
+		starlte_pmu_va[0x808 / 4] = 0x12345678U;
+		starlte_pmu_va[0x80c / 4] = inform3;
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+}
 static int
 starlte_hwdog_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -487,6 +534,7 @@ starlte_hwdog_resume(void)
 {
 	boolean_t on = ml_set_interrupts_enabled(FALSE);
 	starlte_hwdog_core_resume(&starlte_hwdog);
+	starlte_swd_preset(starlte_swd_inform3);
 	(void)ml_set_interrupts_enabled(on);
 }
 
@@ -495,6 +543,7 @@ starlte_hwdog_handover(void)
 {
 	boolean_t on = ml_set_interrupts_enabled(FALSE);
 	starlte_hwdog_core_stop(&starlte_hwdog, HWDOG_HANDED_OVER);
+	starlte_swd_clean_end();                        /* a warm restart is deliberate */
 	(void)ml_set_interrupts_enabled(on);
 }
 
@@ -514,6 +563,40 @@ static void
 starlte_hwdog_debugger(void)
 {
 	starlte_hwdog_core_stop(&starlte_hwdog, HWDOG_DEBUGGER);
+	starlte_swd_clean_end();
+}
+
+/* At boot: the record read (how the previous boot ended) and rewritten for this one; one line to the console and pmsg. */
+static void
+starlte_swd_boot_note(void)
+{
+	struct starlte_swd prev;
+	int pv = 0, pw = 0;
+	uint32_t rst = starlte_pmu_va != NULL ? starlte_pmu_va[0x404 / 4] : 0;
+
+	if (starlte_pmsg_va == NULL) {
+		return;
+	}
+	(void)PE_parse_boot_argn("sweetwdogrec", &starlte_swd_rec_always, sizeof(starlte_swd_rec_always));
+	starlte_swd_rec = (volatile uint32_t *)(uintptr_t)(starlte_pmsg_va + (STARLTE_SWD_PA - STARLTE_PMSG_PA));
+	starlte_swd_inform3 = starlte_swd_boot(starlte_swd_rec, rst, starlte_swd_rec_always != 0, &prev, &pv, &pw);
+	if (pw) {
+		snprintf(starlte_swd_last, sizeof(starlte_swd_last),
+		    "the last boot ended by %s after %u s (rst_stat now 0x%x); %u watchdog ends in a row, %u s; a watchdog reset "
+		    "now goes to %s", (prev.flags & STARLTE_SWD_SWFIRE) ? "sweetwdog (no sign of life)" :
+		    "no clean end (WDT1, or the keys held)", prev.up_s, rst, starlte_swd_rec[4], starlte_swd_rec[5],
+		    starlte_swd_inform3 == STARLTE_INFORM3_RECOV ? "recovery" : "the system");
+	} else {
+		snprintf(starlte_swd_last, sizeof(starlte_swd_last), "%s (rst_stat 0x%x); a watchdog reset goes to %s",
+		    pv ? "the last boot ended cleanly" : "no record (a cold boot, or a UEFI boot cleared it)", rst,
+		    starlte_swd_inform3 == STARLTE_INFORM3_RECOV ? "recovery" : "the system");
+	}
+	printf("STARLTE HWDOG: %s\n", starlte_swd_last);
+	if (pw) {
+		char l[240];
+		snprintf(l, sizeof(l), "STARBITE: watchdog record: %s\n", starlte_swd_last);
+		starlte_pmsg_append(l);
+	}
 }
 
 static void
@@ -534,6 +617,7 @@ starlte_hwdog_setup(void)
 	}
 	sweet_debugger_hook = starlte_hwdog_debugger;
 	starlte_hwdog_want = 1;
+	starlte_swd_boot_note();
 }
 
 static void
@@ -569,6 +653,13 @@ starlte_wdog_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1
 		}
 	}
 	starlte_hwdog_core_tick(&starlte_hwdog);
+	if (starlte_swd_rec != NULL && ++starlte_swd_ticks % 5 == 0) {        /* every 10 s */
+		uint32_t i3 = starlte_swd_alive(starlte_swd_rec, starlte_uptime_s(), starlte_swd_rec_always != 0);
+		if (i3 != starlte_swd_inform3) {
+			starlte_swd_inform3 = i3;
+			starlte_swd_preset(i3);
+		}
+	}
 	timer_call_enter(&starlte_wdog_tc, now + starlte_wdog_step, TIMER_CALL_SYS_CRITICAL);
 }
 
@@ -582,6 +673,7 @@ starlte_wdog_thread(__unused void *arg, __unused wait_result_t wr)
 		/* armed right before the tick that feeds it starts: no boot phase runs under WDT1 without the tick */
 		boolean_t on = ml_set_interrupts_enabled(FALSE);
 		starlte_hwdog_core_run(&starlte_hwdog);
+		starlte_swd_preset(starlte_swd_inform3);
 		(void)ml_set_interrupts_enabled(on);
 		printf("STARLTE HWDOG: WDT1 armed for %u s (count %u), fed every 2 s by sweetwdog's tick\n",
 		    STARLTE_HWDOG_SECS, STARLTE_HWDOG_COUNT);
