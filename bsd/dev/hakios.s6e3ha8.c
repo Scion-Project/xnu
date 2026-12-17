@@ -89,6 +89,9 @@
  *   panel_gamma=0       the AOR alone, nothing read: the driver as it was
  *   panel_sleep=1       the screen's off and on from iOS sleep and wake the panel (hakios_s6e3ha8_power(), below;
  *                       off by default: the screen is then dark by its brightness alone, as before)
+ *   panel_color=N       the panel's colour block (hakios.s6e3ha8_color.h): 1 d65, the default (its own gamut, about
+ *                       Display P3's, white at D65), 2 native (white untrimmed), 3 bypass, 0 nothing written. DF, DE and
+ *                       DD are read and logged at start in every mode; kern.hakios.panel_color changes it at run time
  *   panel_gamma_log=1   all 74 rows in the log, as Android's kernel prints them at start ("gamma[nits] : ...")
  *                       to set beside Android's log of the same phone
  *
@@ -115,6 +118,7 @@
 #include <sys/hakios.exynos_soc.h>
 #include <sys/hakios.s6e3ha8.h>
 #include "hakios.s6e3ha8_gamma.h"
+#include "hakios.s6e3ha8_color.h"
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
@@ -168,6 +172,7 @@ SYSCTL_DECL(_kern_hakios);
 #define RX_WORDS        64              /* Samsung's DSIM_RX_FIFO_MAX_DEPTH */
 
 #define DCS_SHORT       0x05
+#define DCS_SHORT_PARAM 0x15
 #define DCS_READ        0x06
 #define MAX_RETURN      0x37            /* set maximum return packet size */
 #define DCS_LONG        0x39
@@ -365,6 +370,23 @@ panel_read(uint8_t reg, uint8_t *buf, uint32_t len)
 {
 	for (int attempt = 0; attempt < 3; attempt++) {
 		if (dsim_read(reg, buf, len)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* a read from an offset: B0 <offset> before every try (data type 0x15, Samsung's global parameter: it holds for the
+ * next read alone, so a retry without it reads from 0; phone 2, F3: the first try answered an error report, the
+ * retry the register's first bytes) */
+static bool
+panel_read_at(uint8_t reg, uint8_t offset, uint8_t *buf, uint32_t len)
+{
+	if (offset == 0) {
+		return panel_read(reg, buf, len);
+	}
+	for (int attempt = 0; attempt < 3; attempt++) {
+		if (dsim_packet(DCS_SHORT_PARAM | 0xB0u << 8 | (uint32_t)offset << 16, NULL, 0) && dsim_read(reg, buf, len)) {
 			return true;
 		}
 	}
@@ -791,6 +813,168 @@ hakios_s6e3ha8_power(bool on)
 	return first && second ? 0 : EIO;
 }
 
+/*
+ * The colour block (hakios.s6e3ha8_color.h): DF as read at start (all 55 bytes: 40, then 15 from offset 40), the mode
+ * asked, and the DF sent for it (read back after). Under the panel's lock, the three keys open.
+ */
+static uint8_t color_df_start[HA8_DF_LEN], color_df_sent[HA8_DF_LEN];
+static bool color_have_start;
+static uint32_t color_mode = HA8_COLOR_D65;
+static int color_sent = -1;                     /* the mode last sent, -1 none */
+
+static bool
+color_read_df(uint8_t df[HA8_DF_LEN])
+{
+	return panel_read_at(HA8_DF, 0, df, 40) && panel_read_at(HA8_DF, 40, df + 40, HA8_DF_LEN - 40);
+}
+
+/* mode's DF sent and read back (the lock held, the keys open): 0 sent and read back the same, EIO not sent,
+ * EAGAIN sent but read back otherwise (or not read) */
+static int
+color_send(uint32_t mode)
+{
+	uint8_t packet[1 + HA8_DF_LEN] = { HA8_DF }, back[HA8_DF_LEN];
+	const uint8_t *df = color_df_start;
+
+	if (mode == HA8_COLOR_ASIS) {
+		/* back to the boot loader's (only after another mode was sent) */
+		if (color_sent < 0) {
+			return 0;
+		}
+	} else if (!ha8_color_df(mode, color_df_start, packet + 1)) {
+		return EINVAL;
+	} else {
+		df = packet + 1;
+	}
+	if (df == color_df_start) {
+		memcpy(packet + 1, color_df_start, HA8_DF_LEN);
+	}
+	if (!dsim_send(packet, sizeof(packet))) {
+		return EIO;
+	}
+	memcpy(color_df_sent, packet + 1, HA8_DF_LEN);
+	color_sent = (int)mode;
+	return color_read_df(back) && memcmp(back, color_df_sent, HA8_DF_LEN) == 0 ? 0 : EAGAIN;
+}
+
+static void
+color_say(const char *what, const uint8_t df[HA8_DF_LEN])
+{
+	say_bytes(what, df, 40);
+	say_bytes("  (DF 40-54)", df + 40, HA8_DF_LEN - 40);
+}
+
+static void
+panel_color_init(void)
+{
+	uint8_t de[40], dd[HA8_DD_LEN];
+	bool keys, have_de = false, have_dd = false;
+	int rc = EINVAL;
+
+	(void)PE_parse_boot_argn("panel_color", &color_mode, sizeof(color_mode));
+	lck_mtx_lock(panel_lock);
+	keys = panel_keys(true);
+	if (keys) {
+		color_have_start = color_read_df(color_df_start);
+		have_de = panel_read(HA8_DE, de, sizeof(de));
+		have_dd = panel_read(HA8_DD, dd, sizeof(dd));
+		if (color_have_start && color_mode != HA8_COLOR_ASIS) {
+			rc = color_send(color_mode);
+		}
+	}
+	keys = panel_keys(false) && keys;
+	lck_mtx_unlock(panel_lock);
+	if (color_have_start) {
+		color_say("colour block as found (DF)", color_df_start);
+		say("s6e3ha8: colour block as found: DF byte 0 %02X (%s), the SCR %s\n", color_df_start[0],
+		    color_df_start[0] == 0 ? "off: the panel's own colour" : "on", ha8_scr_identity(color_df_start, false) ?
+		    "the identity" : ha8_scr_identity(color_df_start, true) ? "the identity but white" : "a mapping");
+	} else {
+		say("s6e3ha8: colour block: DF NOT READ (keys %s)\n", keys ? "opened" : "NOT ALL SENT");
+	}
+	if (have_de) {
+		say_bytes("colour block as found (DE 0-39)", de, sizeof(de));
+	}
+	if (have_dd) {
+		say_bytes("colour block as found (DD)", dd, sizeof(dd));
+	}
+	if (color_mode == HA8_COLOR_ASIS) {
+		say("s6e3ha8: panel_color=0: the colour block left as found\n");
+	} else if (!color_have_start) {
+		say("s6e3ha8: panel_color=%u (%s): not sent (DF not read)\n", color_mode, ha8_color_name(color_mode));
+	} else {
+		say("s6e3ha8: panel_color=%u (%s): DF %s\n", color_mode, ha8_color_name(color_mode), rc == 0 ?
+		    "sent and read back the same" : rc == EAGAIN ? "sent, READ BACK OTHERWISE" : rc == EIO ? "NOT SENT" :
+		    "not sent (no such mode)");
+		if (rc == 0 || rc == EAGAIN) {
+			color_say("DF sent", color_df_sent);
+		}
+	}
+}
+
+/* DF read back and compared with what was sent (sweetfb_fadeoff=3's evidence after the display on): 1 the same, 0
+ * otherwise (logged), -1 not read or nothing sent */
+int
+hakios_s6e3ha8_color_check(void)
+{
+	uint8_t back[HA8_DF_LEN];
+	bool keys, read = false;
+
+	if (dsim == 0 || panel_lock == NULL || color_sent < 0) {
+		return -1;
+	}
+	lck_mtx_lock(panel_lock);
+	keys = panel_keys(true);
+	if (keys) {
+		read = color_read_df(back);
+	}
+	(void)panel_keys(false);
+	lck_mtx_unlock(panel_lock);
+	if (!read) {
+		return -1;
+	}
+	if (memcmp(back, color_df_sent, HA8_DF_LEN) != 0) {
+		color_say("colour block after the display on, NOT AS SENT (DF)", back);
+		return 0;
+	}
+	return 1;
+}
+
+/* kern.hakios.panel_color: the mode (read), written: that mode sent now (0: the DF found at start sent back) */
+static int
+panel_sysctl_color(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int mode = (int)color_mode, error, rc = EIO;
+	bool keys;
+
+	error = sysctl_handle_int(oidp, &mode, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (mode < HA8_COLOR_ASIS || mode > HA8_COLOR_BYPASS) {
+		return EINVAL;
+	}
+	if (dsim == 0 || panel_lock == NULL || !color_have_start) {
+		return ENODEV;
+	}
+	lck_mtx_lock(panel_lock);
+	keys = panel_keys(true);
+	if (keys) {
+		rc = color_send((uint32_t)mode);
+	}
+	(void)panel_keys(false);
+	lck_mtx_unlock(panel_lock);
+	if (rc == 0 || rc == EAGAIN) {
+		color_mode = (uint32_t)mode;
+	}
+	say("s6e3ha8: kern.hakios.panel_color=%d (%s): DF %s\n", mode, ha8_color_name((uint32_t)mode), rc == 0 ?
+	    "sent and read back the same" : rc == EAGAIN ? "sent, READ BACK OTHERWISE" : "NOT SENT");
+	return rc == EAGAIN ? 0 : rc;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, panel_color, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    panel_sysctl_color, "I", "the S9 panel's colour block: 1 d65 (default), 2 native, 3 bypass, 0 as found (panel=1)");
+
 void
 hakios_s6e3ha8_init(void)
 {
@@ -815,6 +999,7 @@ hakios_s6e3ha8_init(void)
 	if (mode >= 1) {
 		panel_gamma_init(mode);
 	}
+	panel_color_init();
 	(void)hakios_panel_register("s6e3ha8", panel_set);
 	(void)PE_parse_boot_argn("panel_sleep", &panel_sleep, sizeof(panel_sleep));
 	if (panel_sleep) {

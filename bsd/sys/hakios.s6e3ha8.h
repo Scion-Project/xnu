@@ -27,6 +27,10 @@ int hakios_s6e3ha8_display(bool on);
 /* DCS 0A read back (bit 2: the display on), -1 if the read failed; for a phone test's evidence. */
 int hakios_s6e3ha8_power_mode(void);
 
+/* The colour block's DF read back and compared with what panel_color sent: 1 the same, 0 otherwise (logged), -1 not
+ * read or nothing sent; for a phone test's evidence. Thread context. */
+int hakios_s6e3ha8_color_check(void);
+
 /* kern.hakios.brightness's writes handed to `hook' (SweetFramebuffer.cpp's ramp) instead of the panel; NULL: back */
 void hakios_panel_want_hook(void (*hook)(int level));
 
