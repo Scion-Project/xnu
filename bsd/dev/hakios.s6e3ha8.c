@@ -124,6 +124,7 @@
 #include "hakios.s6e3ha8_gamma.h"
 #include "hakios.s6e3ha8_color.h"
 #include "hakios.s6e3ha8_rx.h"
+#include "hakios.s6e3ha8_state.h"
 #include <sys/hakios.log.h>
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
@@ -1023,6 +1024,55 @@ panel_sysctl_readback(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, panel_readback, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     panel_sysctl_readback, "I", "a brightness 0-255 set, then CA and B1 read back and compared (logged; panel=1)");
+
+/*
+ * kern.hakios.panel_state (read only; hakios.s6e3ha8_state.h): what the panel holds now -- 0A, CA, B1, DF, DE (0-39), DD --
+ * read back with the keys open, nothing else sent, against what was last sent (the gamma row and AOR of the level last
+ * set, the colour block last sent). One line, also logged. Screenshots cannot see these: the regression gate compares
+ * this line after its lock cycles with the one at start.
+ */
+static int
+panel_sysctl_state(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	struct ha8_state st;
+	char line[200];
+	bool keys;
+
+	if (dsim == 0 || panel_lock == NULL) {
+		return ENODEV;
+	}
+	bzero(&st, sizeof(st));
+	lck_mtx_lock(panel_lock);
+	keys = panel_keys(true);
+	if (keys) {
+		st.have_pm = panel_read(0x0A, &st.pm, 1);
+		st.have_ca = panel_read(REG_GAMMA, st.ca, HA8_STATE_CA);
+		st.have_b1 = panel_read(REG_AOR, st.b1, sizeof(st.b1));
+		st.have_df = color_read_df(st.df);
+		st.have_de = panel_read(HA8_DE, st.de, HA8_STATE_DE);
+		st.have_dd = panel_read(HA8_DD, st.dd, HA8_STATE_DD);
+	}
+	(void)panel_keys(false);
+	st.level = panel_level;
+	if (st.level >= 0) {
+		st.aor_sent = (uint16_t)panel_aor(st.level);
+		st.ca_known = gamma_ready;
+		if (gamma_ready) {
+			memcpy(st.ca_sent, gamma_rows[ha8_row_of_level(st.level)], HA8_STATE_CA);
+		}
+	}
+	st.df_known = color_sent >= 0;
+	if (st.df_known) {
+		memcpy(st.df_sent, color_df_sent, HA8_STATE_DF);
+	}
+	lck_mtx_unlock(panel_lock);
+	(void)ha8_state_line(&st, line, sizeof(line));
+	say("s6e3ha8: panel state: %s\n", line);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, panel_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    panel_sysctl_state, "A", "the panel's 0A/CA/B1/DF/DE/DD read back now (nothing sent) vs what was last sent (panel=1)");
 
 void
 hakios_s6e3ha8_init(void)
