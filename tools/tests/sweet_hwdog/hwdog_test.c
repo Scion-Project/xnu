@@ -125,6 +125,12 @@ main(void)
 	    reset_at_ms - t0 > 79000 && reset_at_ms - t0 < 81000);
 
 	d = fresh(); starlte_hwdog_core_run(&d); cnt = wdt[STARLTE_WTCNT];
+	run_for(&d, 20, 1); d.test = 2; t0 = now_ms;
+	run_for(&d, 200, 1);
+	check("kern.sweethwdog_test=2 (the wedge; should a tick still run): no feed -> reset in 80 s", was_reset &&
+	    reset_at_ms - t0 > 79000 && reset_at_ms - t0 < 81000);
+
+	d = fresh(); starlte_hwdog_core_run(&d); cnt = wdt[STARLTE_WTCNT];
 	run_for(&d, 60, 1);
 	check("before the suspend a sleep would be unsafe (caught)", starlte_hwdog_core_sleep_unsafe(&d) == 1);
 	starlte_hwdog_core_stop(&d, HWDOG_SUSPENDED);

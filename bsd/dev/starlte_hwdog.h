@@ -77,7 +77,7 @@ starlte_hwdog_core_feed(struct starlte_hwdog *d)
 static inline void
 starlte_hwdog_core_tick(struct starlte_hwdog *d)
 {
-	if (d->wdt != NULL && d->state == HWDOG_RUNNING && d->test != 1) {
+	if (d->wdt != NULL && d->state == HWDOG_RUNNING && d->test == 0) {
 		starlte_hwdog_core_feed(d);
 	}
 }

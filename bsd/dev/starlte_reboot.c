@@ -444,6 +444,8 @@ SYSCTL_QUAD(_kern, OID_AUTO, sweetwdog_user_age_ms, CTLFLAG_RD | CTLFLAG_LOCKED 
  *     reset: fed once and left running, the backstop of that path should it hang.
  * kern.sweethwdog reads 0 off, 1 running, 2 suspended, 3 handed over, 4 stopped for the debugger.
  * kern.sweethwdog_test=1 stops the feeding (the test of the hardware path: the phone resets within 80 s with no line).
+ * kern.sweethwdog_test=2 wedges: the next tick spins forever in its timer interrupt (interrupts off on that CPU, so the
+ * tick, the software watchdog and that CPU are all stuck: the hang sweetwdog cannot see). Only WDT1 gets the phone out.
  */
 #include "starlte_hwdog.h"
 static struct starlte_hwdog starlte_hwdog;
@@ -488,7 +490,7 @@ SYSCTL_PROC(_kern, OID_AUTO, sweethwdog, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCK
     starlte_hwdog_state_sysctl, "I",
     "SoC watchdog (WDT1): 0 off, 1 running, 2 suspended for a sleep, 3 handed to the warm restart, 4 stopped for the debugger");
 SYSCTL_UINT(_kern, OID_AUTO, sweethwdog_test, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &starlte_hwdog.test, 0,
-    "SoC watchdog test: 1 = sweetwdog's tick stops feeding WDT1 (the phone resets within 80 s)");
+    "SoC watchdog test: 1 = sweetwdog's tick stops feeding WDT1, 2 = the tick wedges with interrupts off (resets within 80 s)");
 
 void
 starlte_hwdog_suspend(void)
@@ -626,6 +628,13 @@ starlte_wdog_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1
 {
 	uint64_t now = mach_absolute_time(), kage = 0, uage = 0;
 
+	if (starlte_hwdog.test == 2 && starlte_hwdog.state == HWDOG_RUNNING) {
+		/* the deliberate wedge (kern.sweethwdog_test=2): stuck here, in the timer interrupt, for good */
+		printf("STARLTE HWDOG: test wedge: tick stuck with interrupts off, WDT1 must reset within %u s\n", STARLTE_HWDOG_SECS);
+		for (;;) {
+			__asm__ volatile ("yield" ::: "memory");
+		}
+	}
 	if (sweet_wdog_mark != 0) {
 		if (starlte_wdog_test != 1) {
 			starlte_wdog_ubeat = now;
