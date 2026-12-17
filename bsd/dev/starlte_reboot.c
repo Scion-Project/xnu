@@ -426,37 +426,6 @@ SYSCTL_QUAD(_kern, OID_AUTO, sweetwdog_kernel_age_ms, CTLFLAG_RD | CTLFLAG_LOCKE
 SYSCTL_QUAD(_kern, OID_AUTO, sweetwdog_user_age_ms, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &starlte_wdog_uage_ms,
     "hang watchdog: ms since user space's last system call, at the last look");
 
-/* From the timer interrupt: the reason and the console's tail into the pmsg ring, then the reset. No lock, no allocation. */
-static void
-starlte_wdog_fire(void)
-{
-	static const char mid[] = "--- console before the hang:\n";
-	volatile uint32_t *h = (volatile uint32_t *)(void *)starlte_pmsg_va;
-	const char *ring;
-	uint32_t rsize, o = 0;
-	uint64_t total;
-
-	if (h != NULL) {
-		volatile uint8_t *d = starlte_pmsg_va + 12;
-		starlte_pmsg_put(d, &o, starlte_wdog_why, (uint32_t)strlen(starlte_wdog_why));
-		starlte_pmsg_put(d, &o, mid, sizeof(mid) - 1);
-		a5xelte_log_snapshot(&ring, &rsize, &total);
-		uint64_t n = MIN(total, MIN((uint64_t)rsize, (uint64_t)(STARLTE_PMSG_DATA - o)));
-		for (uint64_t k = total - n; k < total; k++) {
-			starlte_pmsg_put(d, &o, &ring[k % rsize], 1);
-		}
-		h[0] = 0x43474244U;                     /* "DBGC" */
-		h[1] = o % STARLTE_PMSG_DATA;
-		h[2] = o;
-		__asm__ volatile ("dsb sy" ::: "memory");
-	}
-	starlte_hwdog_last_feed();
-	if (starlte_swd_rec != NULL) {
-		starlte_swd_end(starlte_swd_rec, STARLTE_SWD_SWFIRE, starlte_uptime_s());
-		starlte_reset_inform(starlte_swd_alive(starlte_swd_rec, starlte_uptime_s(), starlte_swd_rec_always != 0));
-	}
-	starlte_reset_to_recovery();                    /* (no record: as before) */
-}
 
 /*
  * The SoC's own watchdog behind sweetwdog: WDT1 (registers, clock and PMU bits in starlte_hwdog.h, which the host test
@@ -618,6 +587,38 @@ starlte_hwdog_setup(void)
 	sweet_debugger_hook = starlte_hwdog_debugger;
 	starlte_hwdog_want = 1;
 	starlte_swd_boot_note();
+}
+
+/* From the timer interrupt: the reason and the console's tail into the pmsg ring, then the reset. No lock, no allocation. */
+static void
+starlte_wdog_fire(void)
+{
+	static const char mid[] = "--- console before the hang:\n";
+	volatile uint32_t *h = (volatile uint32_t *)(void *)starlte_pmsg_va;
+	const char *ring;
+	uint32_t rsize, o = 0;
+	uint64_t total;
+
+	if (h != NULL) {
+		volatile uint8_t *d = starlte_pmsg_va + 12;
+		starlte_pmsg_put(d, &o, starlte_wdog_why, (uint32_t)strlen(starlte_wdog_why));
+		starlte_pmsg_put(d, &o, mid, sizeof(mid) - 1);
+		a5xelte_log_snapshot(&ring, &rsize, &total);
+		uint64_t n = MIN(total, MIN((uint64_t)rsize, (uint64_t)(STARLTE_PMSG_DATA - o)));
+		for (uint64_t k = total - n; k < total; k++) {
+			starlte_pmsg_put(d, &o, &ring[k % rsize], 1);
+		}
+		h[0] = 0x43474244U;                     /* "DBGC" */
+		h[1] = o % STARLTE_PMSG_DATA;
+		h[2] = o;
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+	starlte_hwdog_last_feed();
+	if (starlte_swd_rec != NULL) {
+		starlte_swd_end(starlte_swd_rec, STARLTE_SWD_SWFIRE, starlte_uptime_s());
+		starlte_reset_inform(starlte_swd_alive(starlte_swd_rec, starlte_uptime_s(), starlte_swd_rec_always != 0));
+	}
+	starlte_reset_to_recovery();                    /* (no record: as before) */
 }
 
 static void
