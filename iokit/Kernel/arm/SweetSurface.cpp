@@ -61,7 +61,7 @@ enum {
 	kSweetSurfaceCreatePort         = 35,
 	kSweetSurfaceWrapClientImage    = 6,    /* iPadOS 18: struct in {addr, w, h, fmt, bpe, bpr, size} */
 	kSweetSurfaceWrapClientMemory   = 7,    /* iPadOS 18: scalars [addr, size] */
-	kSweetSurfaceSetAttachments     = 27,   /* iOS 27: struct in 0x88 {attachments[0x70], size, mask, id} */
+	kSweetSurfaceSetAttachments     = 27,   /* iOS 27: struct in 0xa0 {attachments[0x84], size @0x88, mask @0x90, id @0x98} */
 };
 
 enum {
@@ -1153,7 +1153,7 @@ sweet_surface_attach_enabled(void)
 static volatile SInt32 sweet_surface_attach_logged;
 
 /*
- * Selector 27 (IOSurfaceSetBulkAttachments2): store the fields the mask names into the surface's state page at +0x30,
+ * Selector 27 (IOSurfaceSetBulkAttachments2): store the fields the mask names into the surface's state page at +0x34,
  * where every process that has the surface reads them (IOSurfaceGetBulkAttachments makes no call). The caller must
  * have the surface (created or looked up). Before this the stand-in dropped them, every reader saw zeros, and the
  * render server drew straight-alpha surfaces (the lock screen's depth-effect poster) as premultiplied.
