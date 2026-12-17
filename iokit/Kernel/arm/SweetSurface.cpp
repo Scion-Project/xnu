@@ -22,6 +22,9 @@
  * into each task that creates or looks it up; mappings are counted per
  * client and dropped on release or close.
  *
+ * A surface's attachments (colour, HDR and alpha tags; sel 27) are stored
+ * in its state page at +0x30, where IOSurface.framework reads them
+ * (sweetsurfattach=N; scion-kernel drivers/display/sweetsurf/hakios.sweetsurf_attach.h).
  * Values, notifications, accelerators and shared events are accepted and
  * ignored (logged once per selector). Wrapping client memory (sel 6/7)
  * wires the caller's pages (IOMemoryDescriptor::withAddressRange).
@@ -33,6 +36,7 @@
 
 #if defined(SWEET)
 #include "hakios.sweetsurf_format.h"
+#include "hakios.sweetsurf_attach.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
@@ -57,6 +61,7 @@ enum {
 	kSweetSurfaceCreatePort         = 35,
 	kSweetSurfaceWrapClientImage    = 6,    /* iPadOS 18: struct in {addr, w, h, fmt, bpe, bpr, size} */
 	kSweetSurfaceWrapClientMemory   = 7,    /* iPadOS 18: scalars [addr, size] */
+	kSweetSurfaceSetAttachments     = 27,   /* iOS 27: struct in 0x88 {attachments[0x70], size, mask, id} */
 };
 
 enum {
@@ -669,6 +674,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
 	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
 	IOReturn create(IOExternalMethodArguments *args);
+	IOReturn setAttachments(IOExternalMethodArguments *args);
 
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
@@ -1131,6 +1137,69 @@ sweet_surface_comp_mode(void)
 	return (uint32_t)mode;
 }
 
+/* sweetsurfattach=0: selector 27 stores nothing, the old behaviour (hakios.sweetsurf_attach.h); read once */
+static bool
+sweet_surface_attach_enabled(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		uint32_t v = 0;
+		boolean_t found = PE_parse_boot_argn("sweetsurfattach", &v, sizeof(v));
+		on = ssa_enabled(found ? 1 : 0, v);
+	}
+	return on != 0;
+}
+
+static volatile SInt32 sweet_surface_attach_logged;
+
+/*
+ * Selector 27 (IOSurfaceSetBulkAttachments2): store the fields the mask names into the surface's state page at +0x30,
+ * where every process that has the surface reads them (IOSurfaceGetBulkAttachments makes no call). The caller must
+ * have the surface (created or looked up). Before this the stand-in dropped them, every reader saw zeros, and the
+ * render server drew straight-alpha surfaces (the lock screen's depth-effect poster) as premultiplied.
+ */
+IOReturn
+IOSurfaceRootUserClient::setAttachments(IOExternalMethodArguments *args)
+{
+	uint8_t in[SSA_IN_BYTES];
+	struct ssa_request req;
+	uint64_t stored = 0;
+	uint8_t alpha = 0;
+
+	if (args->structureInputDescriptor != NULL) {
+		if (args->structureInputDescriptor->getLength() != SSA_IN_BYTES ||
+		    args->structureInputDescriptor->readBytes(0, in, SSA_IN_BYTES) != SSA_IN_BYTES) {
+			return kIOReturnBadArgument;
+		}
+	} else if (args->structureInput != NULL && args->structureInputSize == SSA_IN_BYTES) {
+		memcpy(in, args->structureInput, SSA_IN_BYTES);
+	} else {
+		return kIOReturnBadArgument;
+	}
+	if (!ssa_parse(in, SSA_IN_BYTES, &req)) {
+		return kIOReturnBadArgument;
+	}
+	if (!sweet_surface_attach_enabled()) {
+		return kIOReturnSuccess;
+	}
+	IOLockLock(fLock);
+	SweetSurfaceRef *ref = findRef(req.id, NULL);
+	if (ref != NULL) {
+		uint8_t *page = (uint8_t *)ref->surface->state->getBytesNoCopy() + SSA_STATE_OFFSET;
+		stored = ssa_apply(page, &req);
+		alpha = page[SSA_PREMULTIPLIED_ALPHA];
+	}
+	IOLockUnlock(fLock);
+	if (ref == NULL) {
+		return kIOReturnNotFound;
+	}
+	if (OSIncrementAtomic(&sweet_surface_attach_logged) < 48) {     /* the first 48 */
+		IOLog("SWEET SURF: %s attachments of surface %u: mask %#llx size %llu stored %#llx alpha tag %u\n", fName,
+		    req.id, req.mask, req.size, stored, alpha);
+	}
+	return kIOReturnSuccess;
+}
+
 IOReturn
 IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 {
@@ -1439,6 +1508,9 @@ IOSurfaceRootUserClient::externalMethodInner(uint32_t selector, IOExternalMethod
 		 */
 		sweet_surf_log_once("sel", selector);
 		return wrap(selector, args);
+	case kSweetSurfaceSetAttachments:
+		sweet_surf_log_once("sel", selector);
+		return setAttachments(args);
 	default:
 		/* Values, notifications, ownership, timestamps...: accept and ignore. */
 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
