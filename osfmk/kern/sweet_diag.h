@@ -45,6 +45,7 @@ void sweet_msg_dump(const char *dir, mach_vm_address_t uaddr, mach_msg_size_t si
 void sweet_memstat_summary(char *buf, size_t len);      /* memorystatus's half of the "SWEET VM:" line (sweet_vmlog=) */
 
 extern void (*sweet_panic_hook)(void);                  /* set by the board (STARLTE: sweetreboot): save the log, reset */
+extern void (*sweet_debugger_hook)(void);               /* set by the board (STARLTE: its SoC watchdog): KDP is about to wait */
 
 __END_DECLS
 
