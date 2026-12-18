@@ -1109,6 +1109,31 @@ sweet_fb_hold_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     sweet_fb_hold_sysctl, "I", "a swap waits up to US microseconds for the tick to take the frame before it (0: replaces it)");
 
+/*
+ * kern.hakios.sweetfb_lock=US (boot-arg sweetfb_lock): while VGF0 shows the frames, the vsync tick US microseconds after the
+ * moment the DECON takes a flip, on the panel's own period; 0: the tick on a free 60 Hz grid, whose place in the panel's
+ * refresh drifts (iokit/Kernel/arm/SweetFramebuffer.cpp, scion-kernel drivers/display/sweetfb/hakios.sweetfb_phaselock.h).
+ */
+uint32_t sweet_fb_lock_us = 1500;
+static int
+sweet_fb_lock_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)__atomic_load_n(&sweet_fb_lock_us, __ATOMIC_RELAXED), error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < 0 || value > 16000) {
+		return EINVAL;
+	}
+	printf("A5XELTE FB lock: kern.hakios.sweetfb_lock=%d (was %u)\n", value, sweet_fb_lock_us);
+	__atomic_store_n(&sweet_fb_lock_us, (uint32_t)value, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_lock, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sweet_fb_lock_sysctl, "I", "the vsync tick US microseconds after the DECON takes a flip, on the panel's period (0: free grid)");
+
 /* kern.hakios.sweetfb_trace_go=S: the framebuffer's event ring (sweetfb_trace) started now and printed S seconds later */
 static void sgu_pc_go(void);
 static int

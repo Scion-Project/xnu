@@ -44,6 +44,7 @@
 #include <sys/hakios.starlte_display_power.h>     /* bsd/dev/starlte_display_power.c: the screen as iOS asked */
 #include "hakios.sweetfb_lockblank.h"   /* sweetfb_lockblank's rule (scion-kernel drivers/display/sweetfb, fork_copy) */
 #include "hakios.sweetfb_fadeoff.h"     /* sweetfb_fadeoff's off and on (scion-kernel drivers/display/sweetfb, fork_copy) */
+#include "hakios.sweetfb_phaselock.h"   /* sweetfb_lock: the tick on the panel's refresh (scion-kernel drivers/display/sweetfb) */
 #include <sys/errno.h>
 #include <sys/hakios.sweet_hid.h>       /* hid/SweetHID.cpp: the last Power key down (sweet_hid_power_down_at) */
 #include "hakios.sweetbl_policy.h"      /* when iOS's display off is honoured (scion-kernel drivers/display/sweetfb) */
@@ -68,6 +69,7 @@ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
 #include <pexpert/arm64/board_config.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <sys/proc.h>
 #include <sys/hakios.herolte_gpu.h>
 #include <sys/hakios.starlte_gpu.h>
@@ -378,6 +380,148 @@ static struct {
 	/* the swap surfaces (layer 0): which ids came in the window, and how often a swap named the one before's again */
 	uint32_t sf_ids[4], sf_count, sf_more, sf_same, sf_prev;
 } sweet_fb_dp;                                  /* (front, pending -1 and quiet SWEET_FB_DPP_QUIET from start()) */
+#endif
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#define SWEET_FB_DPP_WAIT_MS    20      /* a flip waits at most this long for the one before to be taken */
+/*
+ * sweetfb_lock (kern.hakios.sweetfb_lock, microseconds; boot-arg sweetfb_lock; 1500 by default, 0: the free 60 Hz grid):
+ * while VGF0 shows the frames, the tick is kept that long after the moment the DECON takes a flip, on the panel's own
+ * period (scion-kernel drivers/display/sweetfb/hakios.sweetfb_phaselock.h says why and how). Two thread calls read the
+ * DECON: the edge probe (the frame counter around its expected change, about once a second) and, until the latch
+ * offset is known, the latch probe (the shadow request of a flip just asked for, until it clears).
+ */
+static struct spl_state sweet_fb_pl;
+static IOSimpleLock *sweet_fb_pl_lock;
+static thread_call_t sweet_fb_pl_edge_call, sweet_fb_pl_latch_call;
+static uint32_t sweet_fb_pl_edge_on, sweet_fb_pl_latch_on;     /* a probe armed or running */
+static uint64_t sweet_fb_pl_start_ns, sweet_fb_pl_spin_ns;     /* the edge probe's planned window */
+static uint32_t sweet_fb_pl_late;                                /* probes that woke after their window */
+
+static uint64_t
+sweet_fb_pl_ns(uint64_t abs)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(abs, &ns);
+	return ns;
+}
+
+static uint64_t
+sweet_fb_pl_abs(uint64_t ns)
+{
+	uint64_t abs;
+	nanoseconds_to_absolutetime(ns, &abs);
+	return abs;
+}
+
+static bool
+sweet_fb_pl_wanted(void)
+{
+	return __atomic_load_n(&sweet_fb_lock_us, __ATOMIC_RELAXED) != 0 && sweet_fb_dp.attached && sweet_fb_pl_lock != NULL;
+}
+
+/* plan the edge probe's next window (sweet_fb_pl_lock held) and arm it */
+static void
+sweet_fb_pl_arm(uint64_t now_ns, int pace)
+{
+	spl_plan(&sweet_fb_pl, now_ns, pace, &sweet_fb_pl_start_ns, &sweet_fb_pl_spin_ns);
+	thread_call_enter_delayed_with_leeway(sweet_fb_pl_edge_call, NULL, sweet_fb_pl_abs(sweet_fb_pl_start_ns), 0,
+	    THREAD_CALL_DELAY_LEEWAY);
+}
+
+static void
+sweet_fb_pl_edge(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	if (!sweet_fb_pl_wanted()) {
+		IOSimpleLockLock(sweet_fb_pl_lock);
+		spl_init(&sweet_fb_pl);         /* (the DECON may be restarted before the next one: from scratch) */
+		IOSimpleLockUnlock(sweet_fb_pl_lock);
+		__atomic_store_n(&sweet_fb_pl_edge_on, 0, __ATOMIC_RELEASE);
+		return;
+	}
+	uint64_t start = sweet_fb_pl_start_ns, end = start + sweet_fb_pl_spin_ns;
+	uint64_t prev = mach_absolute_time(), prev_ns = sweet_fb_pl_ns(prev), edge_ns = 0;
+	uint32_t c0 = hakios_scanout_refreshes(), count = c0;
+	bool late = sweet_fb_pl.locked && prev_ns > start + sweet_fb_pl_spin_ns / 2;
+	while (!late && prev_ns < end) {
+		uint64_t t = mach_absolute_time();
+		count = hakios_scanout_refreshes();
+		uint64_t t_ns = sweet_fb_pl_ns(t);
+		if (count != c0) {
+			edge_ns = (prev_ns + t_ns) / 2;
+			break;
+		}
+		prev_ns = t_ns;
+	}
+	IOSimpleLockLock(sweet_fb_pl_lock);
+	if (late) {
+		sweet_fb_pl_late++;
+	} else if (edge_ns != 0) {
+		spl_edge(&sweet_fb_pl, edge_ns, count);
+	} else {
+		spl_miss(&sweet_fb_pl);
+	}
+	sweet_fb_pl_arm(sweet_fb_pl_ns(mach_absolute_time()), !late);
+	IOSimpleLockUnlock(sweet_fb_pl_lock);
+}
+
+static void
+sweet_fb_pl_latch(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	uint64_t t0 = mach_absolute_time(), prev = t0, lim = sweet_fb_pl_abs(SWEET_FB_DPP_WAIT_MS * 1000000ULL);
+	if (!hakios_scanout_latched()) {
+		for (;;) {
+			uint64_t t = mach_absolute_time();
+			if (hakios_scanout_latched()) {
+				IOSimpleLockLock(sweet_fb_pl_lock);
+				if (sweet_fb_pl.locked) {
+					spl_latch(&sweet_fb_pl, sweet_fb_pl_ns((prev + t) / 2), sweet_fb_pl.edge_ns);
+				}
+				IOSimpleLockUnlock(sweet_fb_pl_lock);
+				break;
+			}
+			if (t - t0 > lim) {
+				break;
+			}
+			prev = t;
+		}
+	}
+	/* (taken before it was looked at: no sample; the next flip is looked at) */
+	__atomic_store_n(&sweet_fb_pl_latch_on, 0, __ATOMIC_RELEASE);
+}
+
+/* the tick's next deadline (absolute time) and interval, moved onto the panel's refresh while sweetfb_lock is on */
+static uint64_t
+sweet_fb_pl_next(uint64_t next, uint64_t *interval)
+{
+	if (!sweet_fb_pl_wanted()) {
+		*interval = sweet_fb_pl_abs(SPL_NOMINAL_NS);
+		return next;
+	}
+	if (__atomic_exchange_n(&sweet_fb_pl_edge_on, 1, __ATOMIC_ACQ_REL) == 0) {
+		IOSimpleLockLock(sweet_fb_pl_lock);
+		sweet_fb_pl_arm(sweet_fb_pl_ns(mach_absolute_time()), 1);
+		IOSimpleLockUnlock(sweet_fb_pl_lock);
+	}
+	int64_t target = (int64_t)__atomic_load_n(&sweet_fb_lock_us, __ATOMIC_RELAXED) * 1000;
+	uint64_t period;
+	IOSimpleLockLock(sweet_fb_pl_lock);
+	uint64_t n = spl_tick(&sweet_fb_pl, sweet_fb_pl_ns(next), target, SPL_STEP_NS, &period);
+	IOSimpleLockUnlock(sweet_fb_pl_lock);
+	*interval = sweet_fb_pl_abs(period);
+	return sweet_fb_pl_abs(n);
+}
+
+/* a flip was just asked for: while the latch offset is not known, the latch probe looks at when it is taken */
+static void
+sweet_fb_pl_flipped(void)
+{
+	if (!sweet_fb_pl_wanted() || sweet_fb_pl.latch_known || !sweet_fb_pl.locked) {
+		return;
+	}
+	if (__atomic_exchange_n(&sweet_fb_pl_latch_on, 1, __ATOMIC_ACQ_REL) == 0) {
+		thread_call_enter(sweet_fb_pl_latch_call);
+	}
+}
 #endif
 
 enum {
@@ -862,6 +1006,19 @@ AppleCLCD::start(IOService *provider)
 		sweet_fb_dp.front = sweet_fb_dp.pending = -1;
 		sweet_fb_dp.quiet = SWEET_FB_DPP_QUIET;
 	}
+	{
+		uint32_t lock_us = sweet_fb_lock_us;
+		if (PE_parse_boot_argn("sweetfb_lock", &lock_us, sizeof(lock_us)) && lock_us > 16000) {
+			lock_us = sweet_fb_lock_us;
+		}
+		sweet_fb_lock_us = lock_us;
+		spl_init(&sweet_fb_pl);
+		sweet_fb_pl_lock = IOSimpleLockAlloc();
+		sweet_fb_pl_edge_call = thread_call_allocate_with_priority(sweet_fb_pl_edge, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
+		sweet_fb_pl_latch_call = thread_call_allocate_with_priority(sweet_fb_pl_latch, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
+		IOLog("A5XELTE FB lock: sweetfb_lock=%u: %s\n", lock_us, lock_us != 0 ? "the tick that many microseconds after the "
+		    "DECON takes a flip, on the panel's period, while VGF0 shows the frames" : "off, the tick on a free 60 Hz grid");
+	}
 #endif
 	if (sweet_fb_relbuf) {
 		setProperty("SupportRelbufInfoCb", 1ULL, 32);
@@ -1274,6 +1431,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 				sweet_fb_dp.by_dpp = sweet_fb_dp.by_gpu = sweet_fb_dp.by_cpu = sweet_fb_dp.flips = sweet_fb_dp.waited = 0;
 				sweet_fb_dp.left = sweet_fb_dp.attaches = 0;
 				sweet_fb_dp.wait_abs = sweet_fb_dp.wait_max = 0;
+				if (sweet_fb_lock_us != 0 && sweet_fb_pl_lock != NULL) {
+					IOSimpleLockLock(sweet_fb_pl_lock);
+					struct spl_state pl = sweet_fb_pl;
+					sweet_fb_pl.probes = sweet_fb_pl.relocks = sweet_fb_pl.steps = 0;
+					uint32_t late = sweet_fb_pl_late;
+					sweet_fb_pl_late = 0;
+					IOSimpleLockUnlock(sweet_fb_pl_lock);
+					IOLog("A5XELTE FB lock: %s; period %llu ns, a flip taken %lld us from the counter's change%s; tick %u us "
+					    "after it; probes %u (%u woke late), relocks %u, ticks moved %u\n",
+					    pl.locked ? "locked" : "not locked", pl.period_ns, pl.latch_ns / 1000,
+					    pl.latch_known ? "" : " (not measured yet)", sweet_fb_lock_us, pl.probes, late, pl.relocks, pl.steps);
+				}
 				sweet_fb_dp.sw_calls = sweet_fb_dp.sw_last = sweet_fb_dp.sw_before = sweet_fb_dp.sw_other = 0;
 			}
 #endif
@@ -1320,6 +1489,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		} else {
 			next += interval;
 		}
+		next = sweet_fb_pl_next(next, &interval);       /* sweetfb_lock: on the panel's refresh */
 		/* If a long present or GPU wait pushed us past the deadline, advance on the
 		 * 60 Hz grid instead of resetting to t + interval/8 (which broke phase and
 		 * fired a premature tick 2 ms later). Zero leeway avoids timer coalescing. */
@@ -2590,6 +2760,20 @@ AppleCLCD::dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint3
 		IOLog("A5XELTE FB dpp: VGF0 scales %ux%u to the panel from buffer %d on\n", w, h, t);
 		return true;
 	}
+	if (sweet_fb_dp.pending >= 0 && !hakios_scanout_latched()) {
+		/* the flip before not taken yet: a flip now would replace it, its frame never shown; it is taken at the coming
+		 * refresh (at most SWEET_FB_DPP_WAIT_MS: then flipped over as before) */
+		uint64_t w0 = mach_absolute_time(), lim = sweet_fb_pl_abs(SWEET_FB_DPP_WAIT_MS * 1000000ULL);
+		while (!hakios_scanout_latched() && mach_absolute_time() - w0 < lim) {
+			IODelay(20);
+		}
+		uint64_t w = mach_absolute_time() - w0;
+		sweet_fb_dp.waited++;
+		sweet_fb_dp.wait_abs += w;
+		if (w > sweet_fb_dp.wait_max) {
+			sweet_fb_dp.wait_max = w;
+		}
+	}
 	if (sweet_fb_dp.pending >= 0 && hakios_scanout_latched()) {
 		sweet_fb_dp.front = sweet_fb_dp.pending;
 		sweet_fb_dp.pending = -1;
@@ -2601,6 +2785,7 @@ AppleCLCD::dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint3
 	}
 	sweet_fb_dp.pending = t;
 	sweet_fb_dp.flips++;
+	sweet_fb_pl_flipped();
 	return true;
 }
 
