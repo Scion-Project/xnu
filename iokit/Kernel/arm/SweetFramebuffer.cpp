@@ -308,8 +308,11 @@ uint64_t sweet_fb_first_present;
 #endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 /*
- * boot-arg sweetfb_dpp=1 (off by default; kern.hakios.sweetfb_dpp=0/1 while the system runs, the USB console's "sysctl"):
- * the present by the DPU's scaler. NOT run on a phone. docs/ios27/PRESENT.md (scion-kernel) has the design.
+ * boot-arg sweetfb_dpp (ON by default on the S9 since 18 Dec 2026; sweetfb_dpp=0 is the way back, and
+ * kern.hakios.sweetfb_dpp=0/1 while the system runs, the USB console's "sysctl"): the present by the DPU's scaler.
+ * docs/ios27/PRESENT.md (scion-kernel) has the design. First run on a phone 18 Dec 2026 (phone 2, main-951c8da, by sysctl):
+ * every frame flipped, no flip waited for, none left, no DPU error, and the home-screen tearing of today's present gone
+ * (seen by the owner); the scaled copy costs 1.0 ms a frame instead of 2.0.
  *
  * Today (sweetfb_scale=1 sweetfb_gpu=1) a frame ends with a GPU job that scales the 828 x 1702 swap surface to the
  * panel's 1440 x 2960 in the boot framebuffer at 0xCC000000, which the DECON reads at every refresh (and which the job
@@ -845,11 +848,15 @@ AppleCLCD::start(IOService *provider)
 		    "later tick\n");
 	}
 	{
-		uint32_t dpp = 0;
-		if (PE_parse_boot_argn("sweetfb_dpp", &dpp, sizeof(dpp)) && dpp == 1) {
+		uint32_t dpp = 1;  /* on by default on the S9 (18 Dec 2026); sweetfb_dpp=0: today's present, the scaled copy */
+		PE_parse_boot_argn("sweetfb_dpp", &dpp, sizeof(dpp));
+		if (dpp == 1) {
 			sweet_fb_dpp_want = 1;
-			IOLog("A5XELTE FB dpp: sweetfb_dpp=1: frames of %ux%u to be scaled by the DPU's VGF0 (set up at the first "
-			    "frame the GPU presents; kern.hakios.sweetfb_dpp=0 goes back)\n", fLogicalW, fLogicalH);
+			IOLog("A5XELTE FB dpp: sweetfb_dpp=1 (the default): frames of %ux%u to be scaled by the DPU's VGF0 (set up at "
+			    "the first frame the GPU presents; sweetfb_dpp=0 or kern.hakios.sweetfb_dpp=0 goes back)\n", fLogicalW,
+			    fLogicalH);
+		} else {
+			IOLog("A5XELTE FB dpp: sweetfb_dpp=%u: off, today's present (the scaled copy into the boot framebuffer)\n", dpp);
 		}
 		sweet_fb_dp.rearm_seen = sweet_fb_dpp_rearm;
 		sweet_fb_dp.front = sweet_fb_dp.pending = -1;
