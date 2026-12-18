@@ -29,6 +29,16 @@
  *   haptics_boost_hold=1  the motor's boost (gpg1-7) held high from start, as the 16.5 driver did; without it the boost is
  *                       high only while the motor runs (a reset or a panic leaves it low)
  *
+ * kern.hakios.haptics, the mode while the system runs (test phones: scion-kernel gate/lib/common.sh quiet_motor writes 0
+ * at every attach and after every boot it waits for; docs/ios27/HAPTICS.md "Test phones stay silent"):
+ *   read                the mode now: 0 off, 1 the motor, 2 the dry run
+ *   =0                  off: the motor stilled at once (by the motor's thread, which owns it; the write waits for it, at
+ *                       most 200 ms) and what iOS writes from then on taken and dropped, not counted
+ *   =2                  the dry run: counted, the motor stilled (EPERM on a boot without haptics=: nothing was made)
+ *   =1                  the motor again: only on a boot that made it (haptics=1 and the motor set up); EPERM otherwise,
+ *                       since a dry-run boot mapped nothing
+ * Each change is one "STARLTE HAPTIC: kern.hakios.haptics=..." line.
+ *
  * The reset to recovery (starlte_reboot_recovery) calls starlte_haptic_quiesce(): the PWM stopped, the boost low.
  */
 #include <stdbool.h>
@@ -39,6 +49,8 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/uio.h>
+#include <sys/sysctl.h>
+#include <kern/locks.h>
 #include <miscfs/devfs/devfs.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -55,6 +67,7 @@
 #include "hakios.dev_strict.h"
 #include "hakios.exynos_gpio.h"
 #include "hakios.max77705_haptic.h"
+#include "hakios.starlte_haptic_mode.h"
 
 #define PWM_TCFG0               0x00
 #define PWM_TCFG1               0x04
@@ -74,7 +87,12 @@
 #define TOUT1_PIN               1
 #define TICK_US                 2000u           /* the thread's step while the motor may run */
 
-static int mode;                                /* 0 off, 1 the motor, 2 a dry run */
+static volatile int mode;                       /* 0 off, 1 the motor, 2 a dry run: now (kern.hakios.haptics) */
+static int boot_mode;                           /* the same, as the boot asked (haptics=) */
+static bool started;                            /* /dev/hakios-haptic made and the motor's thread running */
+static volatile uint32_t mode_gen, mode_done;   /* one more for every change; the thread's copy once it has acted on it */
+static LCK_GRP_DECLARE(haptic_lck_grp, "starlte_haptic");
+static LCK_MTX_DECLARE(haptic_mode_lock, &haptic_lck_grp);    /* one sysctl write at a time */
 static bool boost_hold;
 static vm_offset_t pwm, peric0_cmu;
 static bool boost_ready;                        /* the boost's pin set up through the SoC's pin helper */
@@ -224,22 +242,32 @@ haptic_thread(__unused void *arg, __unused wait_result_t result)
 	uint32_t runs_said = 0, cuts_said = 0, writes_said = 0;
 
 	for (;;) {
+		/* the change asked for first, then the mode: a change after this is seen at the wait below */
+		uint32_t gen = __atomic_load_n(&mode_gen, __ATOMIC_ACQUIRE);
+		int m = __atomic_load_n(&mode, __ATOMIC_ACQUIRE);
 		uint64_t heard = heard_us, now = now_us();      /* in this order: a write after it is seen at the wait below */
 		uint32_t strength = 0;
 		int a = max77705_haptic_step(&st, now, heard, heard_peak, &strength);
 		bool busy;
 
-		if (mode == 1) {
-			if (a == MAX77705_HAPTIC_GO && motor_ready && !motor_broken) {
-				motor_go(strength);
-			} else {
-				motor_still();
-			}
+		/*
+		 * The motor (motor_on, the PWM's TCON, the boost, MCONFIG) is this thread's alone: kern.hakios.haptics only
+		 * changes `mode` and waits here for mode_done, so a change never races motor_go() on the same registers.
+		 */
+		if (m == 1 && a == MAX77705_HAPTIC_GO && motor_ready && !motor_broken) {
+			motor_go(strength);
+		} else {
+			motor_still();          /* nothing when the motor is not on (a dry run never turns it on) */
+		}
+		if (gen != __atomic_load_n(&mode_done, __ATOMIC_RELAXED)) {
+			__atomic_store_n(&mode_done, gen, __ATOMIC_RELEASE);
+			thread_wakeup((event_t)&mode_done);
 		}
 		if (now >= minute_at) {
 			if (st.runs != runs_said || st.cuts != cuts_said || writes != writes_said) {
 				printf("STARLTE HAPTIC: a minute: %u writes from iOS, %u runs %s, %u cut at %u ms\n",
-				    writes - writes_said, st.runs - runs_said, mode == 1 ? "buzzed" : "would buzz (haptics=2)",
+				    writes - writes_said, st.runs - runs_said, m == 1 ? "buzzed" : m == 2 ?
+				    "would buzz (haptics=2)" : "dropped (kern.hakios.haptics=0)",
 				    st.cuts - cuts_said, max77705_haptic_run_ms(st.run_ms));
 				runs_said = st.runs;
 				cuts_said = st.cuts;
@@ -253,8 +281,14 @@ haptic_thread(__unused void *arg, __unused wait_result_t result)
 			delay_for_interval(TICK_US, NSEC_PER_USEC);
 			continue;
 		}
-		assert_wait_timeout((event_t)&wake_event, THREAD_UNINT, 60, NSEC_PER_SEC);
-		if (heard_us != heard) {
+		/*
+		 * Asleep until iOS plays, a mode change, or the minute's line is due. The wait ends at minute_at, not 60 s from
+		 * now: with a fixed 60 s a play's line came 60-120 s after it (the minute's mark passed while the thread slept,
+		 * so it was printed only at the wake after), not within the minute HAPTICS.md promises.
+		 */
+		assert_wait_timeout((event_t)&wake_event, THREAD_UNINT,
+		    (uint32_t)(minute_at > now ? MIN(minute_at - now, 60000000ull) : 1000), NSEC_PER_USEC);
+		if (heard_us != heard || __atomic_load_n(&mode_gen, __ATOMIC_ACQUIRE) != gen) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
 			(void)thread_block(THREAD_CONTINUE_NULL);
@@ -271,6 +305,10 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	int16_t samples[256];
 	int error = 0;
 
+	if (__atomic_load_n(&mode, __ATOMIC_ACQUIRE) == 0) {
+		uio_update(uio, uio_resid(uio));        /* kern.hakios.haptics=0: taken (the plug-in sees no error), dropped */
+		return 0;
+	}
 	while (uio_resid(uio) >= 2) {
 		user_ssize_t bytes = uio_resid(uio);
 		uint32_t peak;
@@ -313,6 +351,65 @@ static const struct cdevsw haptic_cdevsw = {
 	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
+
+/* ---- kern.hakios.haptics ---------------------------------------------------------------------------------------- */
+
+static const char *
+mode_name(int m)
+{
+	return m == 1 ? "the motor" : m == 2 ? "a dry run, counted" : "off, the motor still and iOS's writes dropped";
+}
+
+SYSCTL_DECL(_kern_hakios);
+static int
+haptic_mode_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = __atomic_load_n(&mode, __ATOMIC_ACQUIRE), was, error;
+	uint32_t gen;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	lck_mtx_lock(&haptic_mode_lock);
+	was = __atomic_load_n(&mode, __ATOMIC_ACQUIRE);
+	error = starlte_haptic_mode_check(boot_mode, motor_ready && !motor_broken, started, value);
+	if (error != 0) {
+		lck_mtx_unlock(&haptic_mode_lock);
+		printf("STARLTE HAPTIC: kern.hakios.haptics=%d refused (%s): stays %d (boot haptics=%d, %s)\n", value,
+		    error == EINVAL ? "0, 1 or 2" : value == 1 ?
+		    "this boot made no motor" : "this boot made no /dev/hakios-haptic", was, boot_mode,
+		    motor_ready ? "the motor set up" : "no motor set up");
+		return error;
+	}
+	__atomic_store_n(&mode, value, __ATOMIC_RELEASE);
+	if (started) {
+		/* the thread acts on it (the motor stilled when it is not 1) and answers; at most 200 ms */
+		gen = __atomic_add_fetch(&mode_gen, 1, __ATOMIC_ACQ_REL);
+		thread_wakeup((event_t)&wake_event);
+		while (__atomic_load_n(&mode_done, __ATOMIC_ACQUIRE) != gen) {
+			wait_result_t wr;
+
+			assert_wait_timeout((event_t)&mode_done, THREAD_UNINT, 200, NSEC_PER_MSEC);
+			if (__atomic_load_n(&mode_done, __ATOMIC_ACQUIRE) == gen) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				break;
+			}
+			wr = thread_block(THREAD_CONTINUE_NULL);
+			if (wr == THREAD_TIMED_OUT && __atomic_load_n(&mode_done, __ATOMIC_ACQUIRE) != gen) {
+				printf("STARLTE HAPTIC: kern.hakios.haptics=%d: the motor's thread has not answered in 200 ms (it "
+				    "acts on it at its next step)\n", value);
+				break;
+			}
+		}
+	}
+	lck_mtx_unlock(&haptic_mode_lock);
+	printf("STARLTE HAPTIC: kern.hakios.haptics=%d (was %d): %s\n", value, was, mode_name(value));
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, haptics, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    haptic_mode_sysctl, "I", "the vibration motor now: 0 off (the motor still, iOS's writes dropped), 2 a dry run, 1 the "
+    "motor (only on a haptics=1 boot that set it up)");
 
 /* ---- start --------------------------------------------------------------------------------------------------- */
 
@@ -375,7 +472,7 @@ starlte_haptic_init(void)
 	if (!PE_parse_boot_argn("haptics", &v, sizeof(v)) || (v != 1 && v != 2)) {
 		return;
 	}
-	mode = (int)v;
+	mode = boot_mode = (int)v;
 	v = 0;
 	(void)PE_parse_boot_argn("haptics_max", &v, sizeof(v));
 	st.cap = max77705_haptic_cap(v);
@@ -404,6 +501,7 @@ starlte_haptic_init(void)
 		return;
 	}
 	thread_deallocate(thread);
+	started = true;
 	printf("STARLTE HAPTIC: /dev/hakios-haptic made (%s)\n", mode == 1 ? (motor_ready ? "the motor" : "no motor") : "dry run");
 }
 
