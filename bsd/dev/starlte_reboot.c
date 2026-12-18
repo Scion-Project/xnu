@@ -489,7 +489,29 @@ starlte_hwdog_state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1
 SYSCTL_PROC(_kern, OID_AUTO, sweethwdog, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     starlte_hwdog_state_sysctl, "I",
     "SoC watchdog (WDT1): 0 off, 1 running, 2 suspended for a sleep, 3 handed to the warm restart, 4 stopped for the debugger");
-SYSCTL_UINT(_kern, OID_AUTO, sweethwdog_test, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &starlte_hwdog.test, 0,
+/* The wedge is announced here, as the value is written: the tick itself runs in the timer interrupt with interrupts off,
+ * where a console line panics the kernel ("Console I/O from interrupt-disabled context", phone 1, 18 Dec), and a panic
+ * would take the phone down the panic path instead of leaving it for WDT1. */
+static int
+starlte_hwdog_test_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t v = starlte_hwdog.test;
+	int e = sysctl_handle_int(oidp, &v, 0, req);
+
+	if (e != 0 || req->newptr == USER_ADDR_NULL) {
+		return e;
+	}
+	if (v == 2) {
+		printf("STARLTE HWDOG: test wedge: the next tick sticks with interrupts off, WDT1 must reset within %u s\n",
+		    STARLTE_HWDOG_SECS);
+	} else if (v == 1) {
+		printf("STARLTE HWDOG: test: feeding stopped, WDT1 must reset within %u s\n", STARLTE_HWDOG_SECS);
+	}
+	starlte_hwdog.test = v;
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweethwdog_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    starlte_hwdog_test_sysctl, "I",
     "SoC watchdog test: 1 = sweetwdog's tick stops feeding WDT1, 2 = the tick wedges with interrupts off (resets within 80 s)");
 
 void
@@ -629,8 +651,8 @@ starlte_wdog_tick(__unused timer_call_param_t p0, __unused timer_call_param_t p1
 	uint64_t now = mach_absolute_time(), kage = 0, uage = 0;
 
 	if (starlte_hwdog.test == 2 && starlte_hwdog.state == HWDOG_RUNNING) {
-		/* the deliberate wedge (kern.sweethwdog_test=2): stuck here, in the timer interrupt, for good */
-		printf("STARLTE HWDOG: test wedge: tick stuck with interrupts off, WDT1 must reset within %u s\n", STARLTE_HWDOG_SECS);
+		/* the deliberate wedge (kern.sweethwdog_test=2): stuck here, in the timer interrupt, for good; silent (no console
+		 * I/O with interrupts off: that panics), announced by the sysctl that set it */
 		for (;;) {
 			__asm__ volatile ("yield" ::: "memory");
 		}
