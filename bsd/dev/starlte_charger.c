@@ -24,6 +24,9 @@
  *   sweetchg_drain=MIN  (a test, with sweetchg=2; off by default) for the first MIN minutes (30 at most) the input held at
  *               100 mA and charging off, so the phone runs from its battery and charging can then be seen from below
  *               full on a computer's port; given up at 50 % or 40 C. Lower limits only.
+ *   sweetchg_tstop=DC  (a test; also kern.hakios.chg_tstop at run time) the hot stop LOWERED to DC tenths of a degree
+ *               (200-409; resume 2.0 C below it, as Samsung's band), to show the stop fires and charging comes back.
+ *               Anything else: Samsung's 41.0 C. It can only make the guard stop sooner.
  * Never written: the float voltage, the timers, CNFG_01/03/04/05/07/08/10-12, the gauge, the PMIC, anything non-volatile.
  * The console: sysctl kern.hakios.chg_* (below).
  */
@@ -35,6 +38,7 @@
 #include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/hakios.charger.h>
@@ -151,6 +155,7 @@ thermistor(unsigned ch, int32_t *dc, int *raw_out)
 static int chg_mode;                    /* sweetchg= */
 static int chg_afc;                     /* sweetafc= */
 static int chg_drain_min;               /* sweetchg_drain= (a test): minutes on the battery first */
+static int chg_tstop_dc;                /* sweetchg_tstop= / kern.hakios.chg_tstop (a test): the hot stop lowered, tenths */
 static uint32_t drain_until_s;
 static int k_type = -1, k_why = -1, k_temp_dc = -2730, k_chg_temp_dc = -2730, k_input_ma = -1, k_charge_ma = -1;
 static int k_enable = -1, k_vbadc = -1, k_afc_asked, k_afc_good, k_afc_drops, k_writes, k_readback_bad, k_kicks;
@@ -159,6 +164,28 @@ static int k_bc = -1, k_dtls01 = -1, k_float_mv = -1, k_soc = -1, k_vcell = -1, 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, chg_mode, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &chg_mode, 0, "sweetchg=: 0 off, 1 read only, 2 the guard");
 SYSCTL_INT(_kern_hakios, OID_AUTO, chg_afc, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &chg_afc, 0, "sweetafc=: the 9 V path allowed");
+
+/* the hot stop's test knob: 0 (Samsung's 41.0 C) or 200-409 tenths of a degree, LOWER only; anything else refused */
+static int
+sysctl_chg_tstop SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int v = chg_tstop_dc, error;
+
+	error = sysctl_handle_int(oidp, &v, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (v != 0 && (v < 200 || v >= T_STOP_HIGH_DC)) {
+		return EINVAL;
+	}
+	__atomic_store_n(&chg_tstop_dc, v, __ATOMIC_RELAXED);
+	printf("STARLTE CHG: hot stop %s%d.%d C (kern.hakios.chg_tstop, a test; Samsung's 41.0 C when 0)\n", v ? "lowered to " : "back to ",
+	    (v ? v : T_STOP_HIGH_DC) / 10, (v ? v : T_STOP_HIGH_DC) % 10);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, chg_tstop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sysctl_chg_tstop, "I", "sweetchg_tstop=: the hot stop lowered (tenths of a degree, 200-409; 0 = Samsung's 41.0 C)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, chg_type, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &k_type, 0,
     "the charger: 0 none, 1 SDP, 2 CDP, 3 DCP at 5 V, 4 AFC at 9 V, 5 unknown");
 SYSCTL_INT(_kern_hakios, OID_AUTO, chg_why, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &k_why, 0,
@@ -369,6 +396,7 @@ chg_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	in.vcell_mv = (uint32_t)((uint64_t)vcell * 78125u / 1000000u);
 	in.now_s = now_s();
 	in.afc_wanted = chg_afc != 0 && guard;
+	in.stop_high_dc = __atomic_load_n(&chg_tstop_dc, __ATOMIC_RELAXED);
 	if (ticks == 0) {
 		regs_say(bus, "at start");
 		printf("STARLTE CHG: sweetchg=%d sweetafc=%d: %s; battery %d.%d C (ADC %d), charger %d.%d C (ADC %d)\n", chg_mode,
@@ -559,6 +587,10 @@ starlte_chg_init(void)
 		chg_mode = 2;
 	}
 	(void)PE_parse_boot_argn("sweetchg_drain", &chg_drain_min, sizeof(chg_drain_min));
+	if (PE_parse_boot_argn("sweetchg_tstop", &chg_tstop_dc, sizeof(chg_tstop_dc)) &&
+	    (chg_tstop_dc < 200 || chg_tstop_dc >= T_STOP_HIGH_DC)) {
+		chg_tstop_dc = 0;       /* lower only, 20.0-40.9 C */
+	}
 	if (chg_mode == 2 && chg_drain_min > 0) {
 		drain_until_s = now_s() + 60u * (uint32_t)(chg_drain_min > 30 ? 30 : chg_drain_min);
 	}
