@@ -734,6 +734,7 @@ warm_go(struct warm_plan *w)
 		warm_reset("the storage did not come to rest");
 	}
 	printf("STARLTE WARM: step 2: the storage held, its cache synced\n");
+	starlte_hwdog_handover();       /* sweetwdog's tick stops feeding WDT1: from here it is this path's (60 s) */
 	warm_wdt_arm();
 	printf("STARLTE WARM: step 3: the watchdog armed (WTCNT %u)\n", warm_wdt[2]);
 	if (others != 0) {
