@@ -91,6 +91,7 @@ static volatile int mode;                       /* 0 off, 1 the motor, 2 a dry r
 static int boot_mode;                           /* the same, as the boot asked (haptics=) */
 static bool started;                            /* /dev/hakios-haptic made and the motor's thread running */
 static volatile uint32_t mode_gen, mode_done;   /* one more for every change; the thread's copy once it has acted on it */
+static int mode_event;                          /* the sysctl's wait for mode_done */
 static LCK_GRP_DECLARE(haptic_lck_grp, "starlte_haptic");
 static LCK_MTX_DECLARE(haptic_mode_lock, &haptic_lck_grp);    /* one sysctl write at a time */
 static bool boost_hold;
@@ -261,7 +262,7 @@ haptic_thread(__unused void *arg, __unused wait_result_t result)
 		}
 		if (gen != __atomic_load_n(&mode_done, __ATOMIC_RELAXED)) {
 			__atomic_store_n(&mode_done, gen, __ATOMIC_RELEASE);
-			thread_wakeup((event_t)&mode_done);
+			thread_wakeup((event_t)&mode_event);
 		}
 		if (now >= minute_at) {
 			if (st.runs != runs_said || st.cuts != cuts_said || writes != writes_said) {
@@ -390,7 +391,7 @@ haptic_mode_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unus
 		while (__atomic_load_n(&mode_done, __ATOMIC_ACQUIRE) != gen) {
 			wait_result_t wr;
 
-			assert_wait_timeout((event_t)&mode_done, THREAD_UNINT, 200, NSEC_PER_MSEC);
+			assert_wait_timeout((event_t)&mode_event, THREAD_UNINT, 200, NSEC_PER_MSEC);
 			if (__atomic_load_n(&mode_done, __ATOMIC_ACQUIRE) == gen) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 				break;
