@@ -1380,6 +1380,11 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
 /* sweet: set by the board (STARLTE: boot-arg sweetreboot) to save the panic
  * log and reset instead of spinning; called once. */
 void (*sweet_panic_hook)(void) = NULL;
+/* sweet: set by the board (STARLTE: its SoC watchdog, sweethwdog) to stop a hardware watchdog before KDP waits. */
+void (*sweet_debugger_hook)(void) = NULL;
+#define SWEET_DEBUGGER_ENTER() do { if (sweet_debugger_hook != NULL) { sweet_debugger_hook(); } } while (0)
+#else
+#define SWEET_DEBUGGER_ENTER() do { } while (0)
 #endif
 
 /* We rely on this symbol being visible in the debugger for triage automation */
@@ -1471,6 +1476,7 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
 	 * we'll just spin in kdp_raise_exception.
 	 */
 	if (debugger_current_op == DBOP_DEBUGGER && halt_in_debugger) {
+		SWEET_DEBUGGER_ENTER();
 		kdp_raise_exception(exception, code, subcode, state);
 		if (debugger_safe_to_return && !debugger_is_panic) {
 			return;
@@ -1678,6 +1684,7 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
 #else
 	if (current_debugger != NO_CUR_DB) {
 #endif
+		SWEET_DEBUGGER_ENTER();
 		kdp_raise_exception(exception, code, subcode, state);
 		/*
 		 * Only return if we entered via Debugger and it's safe to return
@@ -1822,6 +1829,7 @@ handle_debugger_trap(unsigned int exception, unsigned int code, unsigned int sub
 #endif
 
 	if (debugger_current_op == DBOP_BREAKPOINT) {
+		SWEET_DEBUGGER_ENTER();
 		kdp_raise_exception(exception, code, subcode, state);
 	} else if (debugger_current_op == DBOP_STACKSHOT) {
 		CPUDEBUGGERRET = do_stackshot(NULL);
