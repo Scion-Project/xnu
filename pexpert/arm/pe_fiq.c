@@ -494,6 +494,66 @@ a5xelte_gic_quiesce(void)
 	a5_gic_write32(a5_gicc_base, 0x000, a5_gic_read32(a5_gicc_base, 0x000) & ~1U);   /* GICC_CTLR: off */
 	__builtin_arm_dsb(DSB_SY);
 }
+
+/*
+ * osfmk/arm64/sweet_suspend.c (sweetsleep= Stage B s2idle): save enabled SPIs (words 1..N; word 0 is banked
+ * SGIs/PPIs and stays untouched), disable non-wake SPIs while asleep, test whether an enabled wake SPI is pending,
+ * and restore the exact saved enable mask on wake.
+ */
+static uint32_t starlte_gic_saved_en[32];
+static unsigned int starlte_gic_saved_words;
+
+void
+starlte_gic_sleep_save(const uint32_t *wake_mask, unsigned int nwords)
+{
+	if (!a5_gicd_base) {
+		starlte_gic_saved_words = 0;
+		return;
+	}
+	unsigned int words = (a5_gic_read32(a5_gicd_base, 0x004) & 0x1fU) + 1;
+	if (words > 32) {
+		words = 32;
+	}
+	starlte_gic_saved_words = words;
+	starlte_gic_saved_en[0] = 0;
+	for (unsigned int n = 1; n < words; n++) {
+		uint32_t en = a5_gic_read32(a5_gicd_base, 0x100 + 4 * n);
+		uint32_t keep = (wake_mask != NULL && n < nwords) ? wake_mask[n] : 0U;
+		starlte_gic_saved_en[n] = en;
+		if ((en & ~keep) != 0U) {
+			a5_gic_write32(a5_gicd_base, 0x180 + 4 * n, en & ~keep);        /* GICD_ICENABLER */
+		}
+	}
+	__builtin_arm_dsb(DSB_SY);
+}
+
+void
+starlte_gic_sleep_restore(void)
+{
+	if (!a5_gicd_base) {
+		return;
+	}
+	for (unsigned int n = 1; n < starlte_gic_saved_words; n++) {
+		if (starlte_gic_saved_en[n] != 0U) {
+			a5_gic_write32(a5_gicd_base, 0x100 + 4 * n, starlte_gic_saved_en[n]);   /* GICD_ISENABLER */
+		}
+	}
+	__builtin_arm_dsb(DSB_SY);
+}
+
+bool
+starlte_gic_spi_is_pending(uint32_t intid)
+{
+	unsigned int word = intid / 32U;
+	if (!a5_gicd_base || intid < 32U || word >= starlte_gic_saved_words) {
+		return false;
+	}
+	uint32_t bit = 1U << (intid % 32U);
+	if ((starlte_gic_saved_en[word] & bit) == 0U) {
+		return false;
+	}
+	return (a5_gic_read32(a5_gicd_base, 0x200 + 4 * word) & bit) != 0U;             /* GICD_ISPENDR */
+}
 #endif
 #else
 void

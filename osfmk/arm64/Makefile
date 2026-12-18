@@ -61,6 +61,9 @@ EXPORT_MD_LIST = \
 	sweet_prof.h \
 	sweet_speed.h \
 	sweet_cntfrq.h \
+	sweet_suspend.h \
+	hakios.sweet_suspend_hw.h \
+	hakios.sweet_suspend.h \
 	asm.h \
 	speculation.h \
 	static_if.h \

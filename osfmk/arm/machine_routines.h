@@ -757,6 +757,7 @@ extern void     ml_cpu_down_update_counts(int cpu_id);
 extern void     ml_arm_sleep(void);
 
 extern uint64_t ml_get_wake_timebase(void);
+extern void     ml_set_wake_timebase(uint64_t abstime);
 extern uint64_t ml_get_conttime_wake_time(void);
 
 /* Time since the system was reset (as part of boot/wake) */

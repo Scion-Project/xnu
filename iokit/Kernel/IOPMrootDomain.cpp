@@ -78,6 +78,7 @@
 #endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 #include "arm/hakios.sweetbl_policy.h"  /* sbl_sleep_disabled (scion-kernel drivers/display/sweetfb, profiles/ios-27.copy) */
+#include <arm64/hakios.sweet_suspend.h> /* sws_system_sleep_allowed (scion-kernel drivers/power/exynos, profiles/ios-27.copy) */
 #endif
 #include <AssertMacros.h>
 
@@ -8518,13 +8519,16 @@ IOPMrootDomain::dispatchPowerEvent(
 				}
 			}
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
-			/* the S9 cannot suspend a CPU (SweetCPU.cpp panics), so no system sleep unless sweetsleep=1 */
+			/* system sleep stays disabled unless sweetsleep= sets Stage B s2idle (bit 0); Stage A-only values keep it off */
 			{
 				uint32_t sweetsleep = 0;
 				(void)PE_parse_boot_argn("sweetsleep", &sweetsleep, sizeof(sweetsleep));
-				if (sbl_sleep_disabled(sweetsleep)) {
+				if (sbl_sleep_disabled(sweetsleep) || !sws_system_sleep_allowed(sweetsleep)) {
 					gSleepDisabledFlag = 1;
-					IOLog("STARLTE PM: system sleep disabled (this kernel cannot suspend a CPU; sweetsleep=1 to try)\n");
+					IOLog("STARLTE PM: system sleep disabled (sweetsleep=0x%x; set bit 0 e.g. sweetsleep=1 for Stage B s2idle)\n",
+					    sweetsleep);
+				} else {
+					IOLog("STARLTE PM: system sleep enabled (sweetsleep=0x%x)\n", sweetsleep);
 				}
 			}
 #endif
