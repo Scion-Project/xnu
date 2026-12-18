@@ -846,7 +846,8 @@ starlte_gpu_present_draw(int s, uint32_t off, uint32_t stride, uint32_t w, uint3
 }
 
 /*
- * sweetfb_dpp (iokit/Kernel/arm/SweetFramebuffer.cpp; off by default, NOT run on a phone): the present without the
+ * sweetfb_dpp (iokit/Kernel/arm/SweetFramebuffer.cpp; ON by default on the S9 since 18 Dec 2026, sweetfb_dpp=0 the
+ * way back): the present without the
  * scaling. The frame is copied one pixel for one into a buffer of the display's carve-out (bsd/dev/hakios.exynos_dpu.c,
  * hakios_scanout_memory()) and the DPU's VGF0 scales that buffer to the panel. The copy is the present blob of
  * starlte_gpu_tri.h retargeted: the same tiler and fragment jobs, the same shader (one bilinear texel fetch at the
