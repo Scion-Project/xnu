@@ -204,7 +204,16 @@ struct chg_in {
 	uint32_t vcell_mv;
 	uint32_t now_s;         /* seconds, any monotonic origin */
 	bool afc_wanted;        /* sweetafc=1 */
+	int32_t stop_high_dc;   /* sweetchg_tstop= / kern.hakios.chg_tstop (a test): the hot stop LOWERED to this (tenths of a
+	                         * degree, 200-409); 0 or anything else: Samsung's 41.0 C. Never raised. */
 };
+
+/* the hot stop in force and its resume point (Samsung's 2.0 C of hysteresis): sweetchg_tstop= only lowers it */
+static inline int32_t
+chg_stop_high_dc(const struct chg_in *in)
+{
+	return in->stop_high_dc >= 200 && in->stop_high_dc < T_STOP_HIGH_DC ? in->stop_high_dc : T_STOP_HIGH_DC;
+}
 
 /* what the guard keeps from one time to the next */
 struct chg_state {
@@ -360,9 +369,9 @@ chg_step(struct chg_state *s, const struct chg_in *in)
 	}
 
 	/* the bands, with Samsung's hysteresis */
-	if (in->temp_dc >= T_STOP_HIGH_DC) {
+	if (in->temp_dc >= chg_stop_high_dc(in)) {
 		s->stopped_hot = true;
-	} else if (in->temp_dc <= T_RESUME_HIGH_DC) {
+	} else if (in->temp_dc <= chg_stop_high_dc(in) - (T_STOP_HIGH_DC - T_RESUME_HIGH_DC)) {
 		s->stopped_hot = false;
 	}
 	if (in->temp_dc <= T_STOP_LOW_DC) {
