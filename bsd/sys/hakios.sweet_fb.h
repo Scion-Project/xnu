@@ -33,11 +33,12 @@ bool sweet_fb_last_surface(uint64_t *pages, unsigned max_pages, unsigned *npages
 /* The memory the panel shows now, for a screenshot (the USB console's "shot", scion-kernel drivers/usb/hakios.dwc3.c). */
 int hakios_fb_scanned(uintptr_t *base, uint32_t *width, uint32_t *height, uint32_t *rowbytes, unsigned *index);
 
-/* kern.hakios.sweetfb_dpp and kern.hakios.sweetfb_hold (STARLTE; defined beside their sysctls in bsd/dev/starlte_gpu.c) */
+/* kern.hakios.sweetfb_dpp, sweetfb_hold and sweetfb_lock (STARLTE; defined beside their sysctls in bsd/dev/starlte_gpu.c) */
 extern uint32_t sweet_fb_dpp_want;              /* 1: the present by the DPP asked for */
 extern uint32_t sweet_fb_dpp_rearm;             /* one more for every write of 1 */
 extern uint32_t sweet_fb_hold_us;               /* a swap waits at most this long for the tick to take the frame before it */
 extern uint64_t sweet_fb_hold_n, sweet_fb_hold_timeouts, sweet_fb_hold_ns, sweet_fb_hold_max_ns;
+extern uint32_t sweet_fb_lock_us;               /* the tick this long after the DECON takes a flip (0: a free 60 Hz grid) */
 
 __END_DECLS
 
