@@ -27,7 +27,12 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_STARLTE) && CONFIG_SCHED_EDGE
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#include <kern/sched.h>
+#if !CONFIG_SCHED_EDGE
+#error "STARLTE is built for the Edge scheduler (board_config.h: __ARM_AMP__)"
+#endif
+#include <os/atomic_private.h>
 #include <kern/kern_types.h>
 #include <kern/locks.h>
 #include <kern/processor.h>
@@ -191,4 +196,4 @@ starlte_amp_home_pset(uint32_t bucket, uint8_t fallback)
 	return amp_pset[amp_home(starlte_amp_mode(), bucket)];
 }
 
-#endif /* ARM64_BOARD_CONFIG_STARLTE && CONFIG_SCHED_EDGE */
+#endif /* ARM64_BOARD_CONFIG_STARLTE */

@@ -786,7 +786,7 @@ void
 ml_cpu_init_completed(void)
 {
 	sched_cpu_init_completed();
-#if defined(ARM64_BOARD_CONFIG_STARLTE) && CONFIG_SCHED_EDGE
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
 	starlte_amp_init();     /* which QoS prefers which cluster (osfmk/arm64/starlte_amp.c) */
 #endif
 }
