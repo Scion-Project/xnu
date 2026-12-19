@@ -348,6 +348,19 @@ starlte_gic_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context,
 	return KERN_SUCCESS;
 }
 
+/* Enabled again and routed to the boot CPU, as starlte_gic_spi_attach() left it (the handler stays attached). */
+void
+starlte_gic_spi_rearm(uint32_t intid)
+{
+	if (!a5_gicd_base || intid < 32 || intid >= 1020 || a5_gic_cpu_masks[0] == 0) {
+		return;
+	}
+	uint32_t bit = 1U << (intid % 32);
+	*(volatile uint8_t *)(a5_gicd_base + 0x800 + intid) = a5_gic_cpu_masks[0];
+	a5_gic_write32(a5_gicd_base, 0x100 + 4 * (intid / 32), bit);
+	__builtin_arm_dsb(DSB_SY);
+}
+
 /* Disabled, nothing pending, and no handler of it running when this returns. */
 void
 starlte_gic_spi_detach(uint32_t intid)
