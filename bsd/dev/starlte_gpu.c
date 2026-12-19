@@ -1131,6 +1131,95 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_dpp, CTLTYPE_INT | CTLFLAG_RW | CTLF
     sweet_fb_dpp_sysctl, "I", "the present by the DPU's scaler (1) or the GPU's scaled copy as before (0) (sweetfb_dpp=)");
 
 /*
+ * kern.hakios.sweetfb_frameinfo=N (1 by default on STARLTE; also boot-arg sweetfb_frameinfo, SweetFramebuffer.cpp):
+ * the frame-info keys offered (1 Presentation_time, 2 Last_Fence_or_Event_Time). The window server asks for the list once,
+ * at its launch, so a change reaches it when it is restarted; 0 stops the notifications at once.
+ * kern.hakios.sweetfb_fi_when: Presentation_time is 0 when the present finished, 1 the due time of the tick that took the
+ * swap (default 1). CoreAnimation aligns its render timer's phase with these times (vsync-1212, render-late-1218).
+ */
+uint32_t sweet_fb_fi = 1, sweet_fb_fi_when = 1;
+static int
+sweet_fb_fi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)__atomic_load_n(&sweet_fb_fi, __ATOMIC_RELAXED), error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < 0 || value > 3) {
+		return EINVAL;
+	}
+	printf("SWEET FB: kern.hakios.sweetfb_frameinfo=%d (was %u): frame info %s (the window server reads the key list at "
+	    "its launch)\n", value, sweet_fb_fi, value ? "offered" : "off, nothing sent");
+	__atomic_store_n(&sweet_fb_fi, (uint32_t)value, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_frameinfo, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sweet_fb_fi_sysctl, "I", "frame-info keys offered to the window server (bits: 1 Presentation_time, 2 fence time)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, sweetfb_fi_when, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_fb_fi_when, 0,
+    "Presentation_time: 0 the present's end, 1 the due time of the tick that took the swap");
+
+/*
+ * kern.hakios.sweetfb_fi_shift=US (0 by default, -15000..15000): with sweetfb_fi_when=1, each Presentation_time is moved by US
+ * microseconds. CoreAnimation starts each render at the presentation grid it was given, so -N makes its swaps come back N us
+ * earlier against our ticks. Later than now is refused by the window server, so positive values only make sense small.
+ */
+int32_t sweet_fb_fi_shift_us;
+static int
+sweet_fb_fi_shift_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)__atomic_load_n(&sweet_fb_fi_shift_us, __ATOMIC_RELAXED), error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < -15000 || value > 15000) {
+		return EINVAL;
+	}
+	printf("SWEET FB: kern.hakios.sweetfb_fi_shift=%d us (was %d)\n", value, sweet_fb_fi_shift_us);
+	__atomic_store_n(&sweet_fb_fi_shift_us, (int32_t)value, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_fi_shift, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sweet_fb_fi_shift_sysctl, "I", "Presentation_time moved by this many microseconds (with sweetfb_fi_when=1)");
+
+/*
+ * kern.hakios.sweetfb_phase=1: count every swap by where in the tick interval it came back (16 bins of 1/16 of a refresh,
+ * from the due time of the last tick), plus swaps that replaced a frame no tick had taken, frame infos sent and ticks.
+ * Any write prints the counts since the write before and starts again; 0 stops counting.
+ */
+uint32_t sweet_fb_phase_on;
+uint64_t sweet_fb_phase_bins[16], sweet_fb_phase_replaced, sweet_fb_phase_fi, sweet_fb_phase_ticks;
+static int
+sweet_fb_phase_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)__atomic_load_n(&sweet_fb_phase_on, __ATOMIC_RELAXED), error;
+	uint64_t b[16], n = 0;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	for (int i = 0; i < 16; i++) {
+		b[i] = __atomic_exchange_n(&sweet_fb_phase_bins[i], 0, __ATOMIC_RELAXED);
+		n += b[i];
+	}
+	uint64_t rp = __atomic_exchange_n(&sweet_fb_phase_replaced, 0, __ATOMIC_RELAXED);
+	uint64_t fi = __atomic_exchange_n(&sweet_fb_phase_fi, 0, __ATOMIC_RELAXED);
+	uint64_t tk = __atomic_exchange_n(&sweet_fb_phase_ticks, 0, __ATOMIC_RELAXED);
+	printf("A5XELTE FB phase: %llu swaps, by 1/16 refresh after the tick: %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu "
+	    "%llu %llu %llu %llu %llu %llu; replaced %llu; frame infos %llu; ticks %llu (fi %u when %u shift %d hold %u)\n", n,
+	    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15], rp, fi, tk,
+	    sweet_fb_fi, sweet_fb_fi_when, sweet_fb_fi_shift_us, sweet_fb_hold_us);
+	__atomic_store_n(&sweet_fb_phase_on, value != 0, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetfb_phase, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sweet_fb_phase_sysctl, "I", "count swaps by their phase against the refresh tick; a write prints the counts");
+
+/*
  * Stage 6: the GPU for apps (iokit/Kernel/arm/StarbiteMali.cpp, the
  * Panfrost-style user client Mesa will talk to). Apps share address space 1
  * (the kernel's own jobs and the present keep AS0); its Mali-LPAE tables
