@@ -178,6 +178,7 @@
  *                            and cpufreq_gov_big_max=2314000 to go above 1794000
  *   m3off_auto=0             with m3off=2: the policy off; only kern.hakios.m3off_test (1-4, 1N, 2N) moves cores
  * At run time (sysctl):
+ *   kern.hakios.m3off_hold=1 with m3off=2: cpus 7 and 6 held offline while safe (the policy's conditions, the 75 C stop); 0 back
  *   kern.hakios.ui_cpu0=<n>  cpu0 for unbound threads (hakios.ui_cores.h): 0 offered (the default), 1 not while the interface
  *                            is in use, 2 never
  *
@@ -1764,6 +1765,7 @@ static uint32_t m3off_fit, m3off_over;
 static int m3off_event;
 static bool m3off_started;
 static uint32_t m3off_auto = 1;         /* m3off_auto=0: the policy off, only kern.hakios.m3off_test moves cores */
+static uint32_t m3off_hold;             /* kern.hakios.m3off_hold=1: cpus 7 and 6 held offline (the stops still apply) */
 static uint32_t m3off_n_off, m3off_n_on, m3off_secs_two;
 static uint64_t m3off_two_since;
 
@@ -1800,9 +1802,19 @@ m3off_decide(struct cluster *c, uint64_t now)
 	if (mode == 0 || !m3off_started || __atomic_load_n(&m3off_test, __ATOMIC_ACQUIRE) != 0) {
 		return;
 	}
-	if (m3off_auto == 0) {
-		if (fresh && mc >= CEIL_M3OFF_STOP_MC && !m3off_stopped && off != 0) {
+	if (m3off_auto == 0 || __atomic_load_n(&m3off_hold, __ATOMIC_ACQUIRE) != 0) {
+		/* no policy: kern.hakios.m3off_hold holds two cores offline while it is safe (as the policy's own conditions) */
+		uint32_t to;
+
+		if (fresh && mc >= CEIL_M3OFF_STOP_MC && !m3off_stopped && (off != 0 || want != 0)) {
 			m3off_stop("the big zone at 75 C");
+		}
+		to = __atomic_load_n(&m3off_hold, __ATOMIC_ACQUIRE) != 0 && !m3off_stopped && fresh && mc < CEIL_M3OFF_STOP_MC - 5000 &&
+		    c->thermal == 0 && tg_caps.big_khz == 0 && ocpg_mode >= 1 && ocpg.pmic_on ? 2 : 0;
+		if (to != want && now - m3off_changed >= m3off_ms_abs(500)) {
+			__atomic_store_n(&m3off_want, to, __ATOMIC_RELEASE);
+			m3off_changed = now;
+			(void)thread_wakeup_prim((event_t)&m3off_event, FALSE, THREAD_AWAKENED);
 		}
 		return;
 	}
@@ -2095,6 +2107,32 @@ m3off_test_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, m3off_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     m3off_test_sysctl, "I", "m3off=2: 1 cpu 7 offline 5 s; 2 cpus 7 and 6; 3 those at 1924 MHz; 4 at 2314 MHz; 1N, 2N: N times");
+
+/*
+ * kern.hakios.m3off_hold (m3off=2 only): 1 holds cpus 7 and 6 offline, so the two M3s left may run up to 2314 MHz (the
+ * ceiling's rule, hakios.exynos_cpufreq_ceiling.h), for as long as it is safe by the policy's own conditions (fresh big-zone
+ * temperature under 70 C, no thermal step or cap, the PMIC's warning read on); the 75 C stop ends it for the boot. 0 gives
+ * the cores back (or to the policy with m3off_auto on). For an A/B of two M3s against four without a reboot.
+ */
+static int
+m3off_hold_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)m3off_hold, error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < 0 || value > 1 || (value == 1 && (sweet_m3off_mode < 2 || !m3off_started || m3off_stopped))) {
+		say("cpufreq_gov: m3off: hold %d refused (m3off=%u%s)\n", value, sweet_m3off_mode, m3off_stopped ? ", stopped" : "");
+		return EINVAL;
+	}
+	__atomic_store_n(&m3off_hold, (uint32_t)value, __ATOMIC_RELEASE);
+	say("cpufreq_gov: m3off: hold %d: %s\n", value, value ? "cpus 7 and 6 held offline while safe" : "the cores given back");
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, m3off_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    m3off_hold_sysctl, "I", "m3off=2: 1 holds cpus 7 and 6 offline while safe (two M3s, up to 2314 MHz); 0 gives them back");
 
 static int
 m3off_stats_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
