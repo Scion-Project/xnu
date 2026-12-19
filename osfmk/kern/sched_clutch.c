@@ -57,6 +57,9 @@
 
 #if CONFIG_SCHED_EDGE
 #include <kern/sched_amp_common.h>
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#include <arm64/starlte_amp.h>
+#endif
 #endif /* CONFIG_SCHED_EDGE */
 
 #if CONFIG_SCHED_CLUTCH
@@ -1401,7 +1404,12 @@ sched_clutch_bucket_group_init(
 
 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
+#if defined(ARM64_BOARD_CONFIG_STARLTE) && CONFIG_SCHED_EDGE
+	/* the Galaxy S9 has no performance controller: its QoS policy places new thread groups (osfmk/arm64/starlte_amp.c) */
+	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, starlte_amp_home_pset(bucket, sched_boot_pset->pset_id), relaxed);
+#else
 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
+#endif
 	/*
 	 * All thread groups should be initialized to be interactive; this allows the newly launched
 	 * thread groups to fairly compete with already running thread groups.

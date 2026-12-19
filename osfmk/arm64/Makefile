@@ -58,6 +58,7 @@ EXPORT_MD_LIST = \
 	sweet_a64e.h \
 	sweet_c2.h \
 	sweet_m3off.h \
+	starlte_amp.h \
 	sweet_prof.h \
 	sweet_speed.h \
 	sweet_cntfrq.h \

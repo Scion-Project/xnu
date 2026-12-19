@@ -28,6 +28,7 @@
 #include <arm64/sweet_a64e.h>
 #include <sys/sysctl.h>
 #include <arm64/sweet_prof.h>
+#include <arm64/starlte_amp.h>
 #include <os/atomic_private.h>
 
 /* Project Starbite: the console's banner (ASCII only). */
@@ -426,11 +427,12 @@ st_cpu_survey(__unused void *arg, __unused wait_result_t wr)
 	thread_bind(PROCESSOR_NULL);
 	thread_block(THREAD_CONTINUE_NULL);
 	/*
-	 * sweetspeed&65536: the scheduler here is symmetric (no __AMP__), so half of the UI's work lands on
-	 * the A55s (half the M3's speed). Recommend only cpu0 (an A55, the boot CPU) and the four M3s: threads go to
-	 * the M3s; threads bound to an A55 (FP16 pins, sleh.c) still run there.
+	 * sweetspeed&65536, in the symmetric mode of kern.hakios.amp (osfmk/arm64/starlte_amp.c): every QoS prefers the
+	 * M3s but spills freely to the A55s (half the M3's speed). Recommend only cpu0 (an A55, the boot CPU) and the four
+	 * M3s: threads go to the M3s; threads bound to an A55 (FP16 pins, sleh.c) still run there. The QoS modes place work
+	 * on the A55s on purpose and offer them all.
 	 */
-	if ((sweet_speed_flags() & SWEET_SPEED_CORES_0XF1) != 0 && ml_get_max_cpu_number() >= 7) {
+	if ((sweet_speed_flags() & SWEET_SPEED_CORES_0XF1) != 0 && ml_get_max_cpu_number() >= 7 && starlte_amp_mode() == 0) {
 		sched_perfcontrol_update_recommended_cores(0xF1);
 		printf("STARLTE CPU: recommended cores 0xf1 (cpu0 + the M3s; sweetspeed&65536)\n");
 	}
