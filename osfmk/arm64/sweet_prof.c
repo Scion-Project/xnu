@@ -10,7 +10,8 @@
  *   "SWEET PROF pcs: u56:1a2753e60:123 k56:fffffff007abc120:44 ..."
  * Plus the time spent inside the arm64e/LSE emulator (sweet_a64e.c), by class:
  *   "SWEET PROF emu: lse N x A ns, a64e N x A ns, pins P"
- * Enabled by boot-arg sweetspeed&16384 (sweet_prof_init from st_top's thread); off, none of it runs (the hooks in
+ * Enabled by boot-arg sweetspeed&16384 (sweet_prof_init from st_top's thread), or at any time by sysctl
+ * kern.hakios.sweetprof (the period in us, 0 off; bsd/dev/starlte_smp.c); off, none of it runs (the hooks in
  * processor.c and sched_prim.c test one flag). docs/ios27/OPTIMISE.md.
  */
 #include <pexpert/arm64/board_config.h>
@@ -143,19 +144,42 @@ sweet_prof_running_setup(processor_t processor, uint64_t now)
 	}
 }
 
+/*
+ * The sampler on with a period of PERIOD_US (at least 100 us), or off with 0. A CPU's running timer is armed at its
+ * next dispatch (sweet_prof_running_setup) and stops re-arming itself once the flag is clear (sweet_prof_expire).
+ */
+void
+sweet_prof_set(uint32_t period_us)
+{
+	if (period_us == 0) {
+		if (os_atomic_xchg(&sweet_prof_on, 0, release)) {
+			printf("SWEET PROF: off\n");
+		}
+		return;
+	}
+	sweet_prof_period_us = period_us < 100 ? 100 : period_us;
+	uint64_t abs;
+	nanoseconds_to_absolutetime((uint64_t)sweet_prof_period_us * NSEC_PER_USEC, &abs);
+	os_atomic_store(&sweet_prof_period_abs, abs, relaxed);
+	os_atomic_store(&sweet_prof_on, 1, release);
+	printf("SWEET PROF: on, period %u us per CPU while not idle\n", sweet_prof_period_us);
+}
+
+uint32_t
+sweet_prof_period(void)
+{
+	return sweet_prof_period_us;
+}
+
 void
 sweet_prof_init(void)
 {
 	if ((sweet_speed_flags() & SWEET_SPEED_PROF) == 0) {
 		return;
 	}
-	(void)PE_parse_boot_argn("sweetprof_us", &sweet_prof_period_us, sizeof(sweet_prof_period_us));
-	if (sweet_prof_period_us < 100) {
-		sweet_prof_period_us = 100;
-	}
-	nanoseconds_to_absolutetime((uint64_t)sweet_prof_period_us * NSEC_PER_USEC, &sweet_prof_period_abs);
-	os_atomic_store(&sweet_prof_on, 1, release);
-	printf("SWEET PROF: on, period %u us per CPU while not idle\n", sweet_prof_period_us);
+	uint32_t us = sweet_prof_period_us;
+	(void)PE_parse_boot_argn("sweetprof_us", &us, sizeof(us));
+	sweet_prof_set(us);
 }
 
 static int

@@ -1,5 +1,6 @@
 /*
- * The 1 ms per-CPU sampling profiler, osfmk/arm64/sweet_prof.c (on with sweetspeed&16384; the SWEET PROF lines). The
+ * The 1 ms per-CPU sampling profiler, osfmk/arm64/sweet_prof.c (on with sweetspeed&16384 or sysctl kern.hakios.sweetprof;
+ * the SWEET PROF lines). The
  * scheduler's running timer calls in (osfmk/kern/processor.c, sched_prim.c), the STARLTE TOP thread starts it and
  * prints its window (bsd/dev/starlte_smp.c), and the emulator (sweet_a64e.c) times itself while it is on. Other boards
  * get empty hooks.
@@ -18,6 +19,8 @@ extern uint32_t sweet_prof_on;                          /* the sampler runs */
 extern uint64_t sweet_emu_n[2], sweet_emu_abs[2];       /* emulations and their time: [0] LSE/LRCPC, [1] the rest */
 
 void sweet_prof_init(void);
+void sweet_prof_set(uint32_t period_us);              /* on with that period (us, at least 100), or off with 0 */
+uint32_t sweet_prof_period(void);                       /* the period, us */
 void sweet_prof_report(uint64_t window_ns, void (*namefn)(int pid, char *buf, int size), void (*regionfn)(int pid, uint64_t pc));
 
 #ifdef MACH_KERNEL_PRIVATE

@@ -28,6 +28,7 @@
 #include <arm64/sweet_a64e.h>
 #include <sys/sysctl.h>
 #include <arm64/sweet_prof.h>
+#include <os/atomic_private.h>
 
 /* Project Starbite: the console's banner (ASCII only). */
 void
@@ -110,7 +111,8 @@ static void st_top_mem(void);
  * missing daemon at 300-460% of the CPUs): every 10 s, each process's CPU time (task, user +
  * system) against the last snapshot, the eight busiest as a percentage of one core:
  * "STARLTE TOP (10 s, all 812%): backboardd[60] 95% ...". Off by default: boot-arg startop=1 (or
- * sweetspeed&16384, whose profiler reports with it) turns it on.
+ * sweetspeed&16384, whose profiler reports with it) turns it on, and so does the profiler turned on later by
+ * sysctl kern.hakios.sweetprof (below; the report stops again when it is turned off).
  */
 #define ST_TOP_PROCS 640
 static struct st_top_entry {
@@ -186,12 +188,14 @@ st_top(void)
 	/* a diagnostic: off unless asked for (startop=1), or the profiler it reports for is on (sweetspeed&16384) */
 	uint32_t on = (sweet_speed_flags() & SWEET_SPEED_PROF) != 0;
 	PE_parse_boot_argn("startop", &on, sizeof(on));
-	if (!on) {
-		return;
-	}
 	uint64_t last_time = 0;
 	sweet_prof_init();
 	for (;;) {
+		/* neither asked for at boot nor the profiler on: parked, one flag read a second, until kern.hakios.sweetprof */
+		while (!on && !os_atomic_load(&sweet_prof_on, acquire)) {
+			last_time = 0;
+			delay(1000 * 1000);
+		}
 		st_top_n = 0;
 		uint64_t now = mach_absolute_time();
 		proc_iterate(PROC_ALLPROCLIST, st_top_one, NULL, NULL, NULL);
@@ -498,3 +502,26 @@ SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_dc_civac, CTLFLAG_RD | CTLFLAG_LOCKED 
 SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_faults, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_faults, "");
 
 #endif /* ARM64_BOARD_CONFIG_STARLTE */
+
+/*
+ * kern.hakios.sweetprof: the sampling profiler (osfmk/arm64/sweet_prof.c) at run time, no boot-arg: write the period
+ * in us (1000 = what sweetspeed&16384 gives; at least 100) to turn it on, 0 to turn it off; read gives the period while
+ * it is on, else 0. Its SWEET PROF and STARLTE TOP lines come every 10 s while it is on (the console log).
+ */
+SYSCTL_DECL(_kern_hakios);
+static int
+st_prof_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = os_atomic_load(&sweet_prof_on, relaxed) ? (int)sweet_prof_period() : 0, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value < 0) {
+		return EINVAL;
+	}
+	sweet_prof_set((uint32_t)value);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetprof, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    st_prof_sysctl, "I", "the sampling profiler: its period in us while on (write 1000 to turn it on), 0 off");
