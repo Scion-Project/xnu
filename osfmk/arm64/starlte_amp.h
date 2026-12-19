@@ -19,10 +19,11 @@ void starlte_amp_init(void);
 uint32_t starlte_amp_mode(void);
 /* kern.hakios.amp: another mode at run time; false for a mode that does not exist */
 bool starlte_amp_set(uint32_t mode);
-/* the tuning (hakios.amp_policy.h struct amp_tune): kern.hakios.amp_e_from, amp_ui_e_from, amp_spill */
+/* the tuning (hakios.amp_policy.h struct amp_tune): kern.hakios.amp_e_from, amp_ui_e_from, amp_spill, amp_down */
 #define STARLTE_AMP_TUNE_E_FROM         0u
 #define STARLTE_AMP_TUNE_UI_E_FROM      1u
 #define STARLTE_AMP_TUNE_SPILL          2u
+#define STARLTE_AMP_TUNE_DOWN           3u
 #define STARLTE_AMP_TUNE_MODE           0xFFFFFFFFu     /* the field left to the mode (hakios.amp_policy.h AMP_TUNE_MODE) */
 uint32_t starlte_amp_tune_get(uint32_t field);
 /* false for a value the field does not take; the mode in force given again */

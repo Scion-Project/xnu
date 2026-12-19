@@ -25,7 +25,7 @@
  * as it does any bound thread), the M3s' offline path (sweet_m3off.c) and the governor's parking, which the Edge
  * scheduler sees as cores leaving its P processor set.
  *
- * The tuning (boot-args and sysctls amp_e_from, amp_ui_e_from, amp_spill; struct amp_tune in hakios.amp_policy.h) moves
+ * The tuning (boot-args and sysctls amp_e_from, amp_ui_e_from, amp_spill, amp_down; struct amp_tune in hakios.amp_policy.h) moves
  * where the QoS modes draw the line between the clusters without a new kernel; a change gives the mode in force again.
  *
  * A thread group made while the mode changes may keep the old mode's preferences until the next change.
@@ -67,7 +67,7 @@ static bool amp_ready;                          /* both clusters found and the p
 static pset_id_t amp_pset[2] = { PSET_ID_INVALID, PSET_ID_INVALID };    /* [AMP_E], [AMP_P] */
 static uint32_t amp_tgs;                        /* thread groups given the mode in force */
 static uint32_t amp_ui_tgs;                     /* of which placed as the interface's (mode 3) */
-static struct amp_tune amp_tune = AMP_TUNE_DEFAULT;     /* kern.hakios.amp_e_from, amp_ui_e_from, amp_spill */
+static struct amp_tune amp_tune = AMP_TUNE_DEFAULT;     /* kern.hakios.amp_e_from, amp_ui_e_from, amp_spill, amp_down */
 
 static uint32_t
 amp_type_of(pset_id_t pset_id)
@@ -185,11 +185,11 @@ amp_give(uint32_t mode)
 	amp_find_ui_daemons();
 	thread_group_foreach(amp_give_tg, &mode);
 	printf("STARLTE AMP: mode %u (%s): E pset %u (cpus %#llx), P pset %u (cpus %#llx), %u thread groups (%u interface); "
-	    "on the A55s from bucket %u, the interface's from %u, spill %u\n", mode, mode == AMP_MODE_QOS ? "by QoS" : mode == AMP_MODE_QOS_DEFAULT_E ? "by QoS, default on E" :
+	    "on the A55s from bucket %u, the interface's from %u, spill %u, down %u\n", mode, mode == AMP_MODE_QOS ? "by QoS" : mode == AMP_MODE_QOS_DEFAULT_E ? "by QoS, default on E" :
 	    mode == AMP_MODE_QOS_UI_P ? "by QoS, interface on P" : "symmetric",
 	    amp_pset[AMP_E], (unsigned long long)pset_for_id(amp_pset[AMP_E])->cpu_bitmask,
 	    amp_pset[AMP_P], (unsigned long long)pset_for_id(amp_pset[AMP_P])->cpu_bitmask, amp_tgs, amp_ui_tgs,
-	    amp_e_from(mode, false, &amp_tune), amp_e_from(mode, true, &amp_tune), amp_spill(&amp_tune));
+	    amp_e_from(mode, false, &amp_tune), amp_e_from(mode, true, &amp_tune), amp_spill(&amp_tune), amp_down(&amp_tune));
 }
 
 void
@@ -218,6 +218,9 @@ starlte_amp_init(void)
 	}
 	if (PE_parse_boot_argn("amp_spill", &v, sizeof(v)) && amp_tune_spill_valid(v)) {
 		amp_tune.spill = v;
+	}
+	if (PE_parse_boot_argn("amp_down", &v, sizeof(v)) && amp_tune_down_valid(v)) {
+		amp_tune.down = v;
 	}
 	lck_mtx_lock(&starlte_amp_lock);
 	os_atomic_store(&amp_ready, true, release);
@@ -252,15 +255,16 @@ uint32_t
 starlte_amp_tune_get(uint32_t field)
 {
 	return field == STARLTE_AMP_TUNE_E_FROM ? amp_tune.e_from : field == STARLTE_AMP_TUNE_UI_E_FROM ? amp_tune.ui_e_from :
-	       amp_tune.spill;
+	       field == STARLTE_AMP_TUNE_SPILL ? amp_tune.spill : amp_tune.down;
 }
 
 bool
 starlte_amp_tune_set(uint32_t field, uint32_t value)
 {
-	bool spill = field == STARLTE_AMP_TUNE_SPILL;
+	bool ok = field == STARLTE_AMP_TUNE_SPILL ? amp_tune_spill_valid(value) : field == STARLTE_AMP_TUNE_DOWN ?
+	    amp_tune_down_valid(value) : amp_tune_from_valid(value);
 
-	if (field > STARLTE_AMP_TUNE_SPILL || (spill ? !amp_tune_spill_valid(value) : !amp_tune_from_valid(value))) {
+	if (field > STARLTE_AMP_TUNE_DOWN || !ok) {
 		return false;
 	}
 	lck_mtx_lock(&starlte_amp_lock);
@@ -268,8 +272,10 @@ starlte_amp_tune_set(uint32_t field, uint32_t value)
 		amp_tune.e_from = value;
 	} else if (field == STARLTE_AMP_TUNE_UI_E_FROM) {
 		amp_tune.ui_e_from = value;
-	} else {
+	} else if (field == STARLTE_AMP_TUNE_SPILL) {
 		amp_tune.spill = value;
+	} else {
+		amp_tune.down = value;
 	}
 	if (os_atomic_load(&amp_ready, acquire) && amp_mode != AMP_MODE_SYMMETRIC) {
 		amp_give(amp_mode);     /* the mode in force again, with the new tuning */
