@@ -20,6 +20,7 @@ void a5xelte_irq_eoi(uint32_t iar);             /* GICC_EOIR */
 /* S9 device interrupts. attach: thread context; KERN_FAILURE when the enable bit does not read back (a Group 0 line,
  * the secure world's). handle: from the vector; true if a driver took the interrupt. */
 kern_return_t starlte_gic_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+void starlte_gic_spi_rearm(uint32_t intid);
 void starlte_gic_spi_detach(uint32_t intid);
 uint64_t starlte_gic_spi_count(uint32_t intid);
 bool starlte_gic_spi_handle(uint32_t intid);

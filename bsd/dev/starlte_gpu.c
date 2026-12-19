@@ -33,6 +33,7 @@
 #include <sys/hakios.xnu.h>
 #include <arm64/sweet_speed.h>
 #include <pexpert/arm64/sweet_gic.h>
+#include "hakios.starlte_gpu_irq.h"
 
 static void sg_clock_up(void);
 static uint32_t sg_boot_khz;            /* the rate sg_clock_up() got from the APM; 0: the clock was never raised */
@@ -2137,7 +2138,7 @@ static uint32_t sgu_irq_us = 1000;
 static volatile bool sgu_irq_live;
 static int sgu_irq_event;
 static uint64_t sgu_irq_at, sgu_irq_n;                  /* the last interrupt's mach time; how many */
-static unsigned sgu_irq_missed_run;
+static struct sgu_irq_state sgu_irq_st;
 /* How the worker saw a chain end (the ten-second "irq" line): by a look while it spun, after a nap, woken by the interrupt,
  * already when it set the masks, after a timed-out sleep (the interrupt late or lost). */
 enum { SGU_SEEN_LOOK, SGU_SEEN_NAP, SGU_SEEN_IRQ, SGU_SEEN_ARMED, SGU_SEEN_LATE, SGU_SEEN_KINDS };
@@ -2224,6 +2225,7 @@ sgu_irq_wait(unsigned js)
 {
 	uint32_t job = (1u << js) | (1u << (js + 16));
 	uint64_t armed = mach_absolute_time(), deadline;
+	uint64_t irq_before = __atomic_load_n(&sgu_irq_n, __ATOMIC_ACQUIRE);
 	clock_interval_to_deadline(sgu_irq_us, NSEC_PER_USEC, &deadline);
 	/* (the wait is in place before the masks are set: an interrupt at once still wakes it) */
 	assert_wait_deadline((event_t)&sgu_irq_event, THREAD_UNINT, deadline);
@@ -2231,12 +2233,15 @@ sgu_irq_wait(unsigned js)
 	if (sgu_irq_pending(job)) {
 		sgu_irq_arm(0);
 		clear_wait(current_thread(), THREAD_AWAKENED);
+		sgu_irq_record_armed(&sgu_irq_st);
 		return SGU_SEEN_ARMED;
 	}
 	wait_result_t woke = thread_block(THREAD_CONTINUE_NULL);
-	sgu_irq_arm(0);
 	if (woke == THREAD_AWAKENED) {
+		sgu_irq_arm(0);
 		uint64_t at = __atomic_load_n(&sgu_irq_at, __ATOMIC_RELAXED), now = mach_absolute_time();
+		uint64_t now_ns = 0;
+		absolutetime_to_nanoseconds(now, &now_ns);
 		if (at >= armed && now >= at) {
 			sgu_iw_lat += now - at;
 			if (now - at > sgu_iw_lat_max) {
@@ -2244,17 +2249,38 @@ sgu_irq_wait(unsigned js)
 			}
 			sgu_iw_wakes++;
 		}
-		sgu_irq_missed_run = 0;
+		(void)sgu_irq_on_wait(&sgu_irq_st, 1, 1, 1, now_ns);
 		return SGU_SEEN_IRQ;
 	}
-	if (!sgu_irq_pending(job)) {
+	/* The sleep timed out: read the chain's state before the masks go, then count interrupts again (one that came
+	 * as the sleep ran out is a race, not a lost interrupt). */
+	bool pending = sgu_irq_pending(job);
+	sgu_irq_arm(0);
+	(void)sg_rd(sg_gpu, JOB_IRQ_STATUS);
+	uint64_t irq_after = __atomic_load_n(&sgu_irq_n, __ATOMIC_ACQUIRE);
+	uint64_t now = mach_absolute_time(), now_ns = 0;
+	absolutetime_to_nanoseconds(now, &now_ns);
+	int out = sgu_irq_on_wait(&sgu_irq_st, 0, irq_after != irq_before, pending ? 1 : 0, now_ns);
+	if (out == SGU_WAIT_IRQ) {
+		uint64_t at = __atomic_load_n(&sgu_irq_at, __ATOMIC_RELAXED);
+		if (at >= armed && now >= at) {
+			sgu_iw_lat += now - at;
+			if (now - at > sgu_iw_lat_max) {
+				sgu_iw_lat_max = now - at;
+			}
+			sgu_iw_wakes++;
+		}
+		return SGU_SEEN_IRQ;
+	}
+	if (out == SGU_WAIT_NAP) {
 		sgu_iw_running++;                       /* (a long chain: asleep again after a look) */
 		return SGU_SEEN_NAP;
 	}
-	if (++sgu_irq_missed_run >= 16) {
+	if (out == SGU_WAIT_LOST) {
 		sgu_irq_live = false;
-		printf("STARLTE GPU QUEUE: the job interrupt did not come for 16 chains running (%llu taken in all): naps and looks "
-		    "from now on, as without sgu_irq\n", __atomic_load_n(&sgu_irq_n, __ATOMIC_RELAXED));
+		printf("STARLTE GPU QUEUE: the job interrupt did not come for %u chains running (%llu taken in all): %s\n",
+		    SGU_IRQ_MISS_LIMIT, irq_after,
+		    sgu_irq_st.given_up ? "naps and looks from now on (recovery limit)" : "naps and looks with backoff recovery");
 	}
 	return SGU_SEEN_LATE;
 }
@@ -2272,6 +2298,7 @@ sgu_irq_attach(void)
 		gpu = starlte_gic_spi_attach(SGU_INTID_GPU, false, sgu_irq_handler, NULL);
 		sgu_irq_live = true;
 	}
+	sgu_irq_state_init(&sgu_irq_st, job == KERN_SUCCESS ? 1 : 0);
 	printf("STARLTE GPU QUEUE: the job interrupt (INTID %u) %s (%d), MMU's (%u) %d, GPU's (%u) %d; a sleep lasts %u us at most\n",
 	    SGU_INTID_JOB, job == KERN_SUCCESS ? "attached" : "NOT attached: naps and looks as before", job, SGU_INTID_MMU, mmu,
 	    SGU_INTID_GPU, gpu, sgu_irq_us);
@@ -2539,6 +2566,18 @@ sgu_q_worker(__unused void *parameter, __unused wait_result_t result)
 				}
 				continue;
 			}
+			if (!sgu_irq_live && sgu_irq_st.attached && !sgu_irq_st.given_up) {
+				uint64_t now_ns = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+				if (sgu_irq_should_recover(&sgu_irq_st, now_ns)) {
+					starlte_gic_spi_rearm(SGU_INTID_JOB);
+					starlte_gic_spi_rearm(SGU_INTID_MMU);
+					starlte_gic_spi_rearm(SGU_INTID_GPU);
+					sgu_irq_live = true;
+					printf("STARLTE GPU QUEUE: re-trying job interrupt after polling (recovery %u, backoff %llu ms)\n",
+					    sgu_irq_st.recovers, sgu_irq_st.backoff_ns / 1000000ULL);
+				}
+			}
 			if (sgu_irq_live) {
 				seen = sgu_irq_wait(busy_js);
 				continue;
@@ -2711,13 +2750,14 @@ sgu_q_worker(__unused void *parameter, __unused wait_result_t result)
 				absolutetime_to_nanoseconds(sgu_both_abs, &both);
 				printf("STARLTE GPU QUEUE irq: %s; chains seen done by a look %llu, after a nap %llu, by the interrupt %llu, "
 				    "on arming %llu, after a timed-out sleep %llu; interrupt to wake avg %llu us max %llu (%llu), sleeps timed "
-				    "out with the chain running %llu, interrupts %llu; slots: %u, beside another %llu, both busy %llu us "
-				    "(%llu%%), refused without the client's word %llu\n",
+				    "out with the chain running %llu, interrupts %llu, raced %u, recoveries %u; slots: %u, beside another %llu, "
+				    "both busy %llu us (%llu%%), refused without the client's word %llu\n",
 				    !sgu_irq_want ? "off" : sgu_irq_live ? "on" : "LOST, polling", sgu_seen[SGU_SEEN_LOOK],
 				    sgu_seen[SGU_SEEN_NAP], sgu_seen[SGU_SEEN_IRQ], sgu_seen[SGU_SEEN_ARMED], sgu_seen[SGU_SEEN_LATE],
 				    sgu_iw_wakes ? lat / sgu_iw_wakes / 1000 : 0, lat_max / 1000, sgu_iw_wakes, sgu_iw_running,
-				    __atomic_load_n(&sgu_irq_n, __ATOMIC_RELAXED), sgu_slots == 2 || sgu_pipe ? 2u : 1u, sgu_pipe_n,
-				    both / 1000, window ? both * 100 / window : 0, sgu_beside_refused);
+				    __atomic_load_n(&sgu_irq_n, __ATOMIC_RELAXED), sgu_irq_st.raced_total, sgu_irq_st.recovers,
+				    sgu_slots == 2 || sgu_pipe ? 2u : 1u, sgu_pipe_n, both / 1000,
+				    window ? both * 100 / window : 0, sgu_beside_refused);
 			}
 			if (sgu_tm) {
 				char kinds[2][300];
