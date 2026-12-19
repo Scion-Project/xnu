@@ -89,6 +89,8 @@ starlte_gpu_user_wait_seq_for(uint64_t seq, uint64_t timeout_ns, uint64_t *done)
 	return 0;
 }
 uint64_t starlte_gpu_user_seq(void) { return 0; }
+uint64_t starlte_gpu_va_soon, starlte_gpu_va_soonest_us = UINT64_MAX, starlte_gpu_kept, starlte_gpu_leaked;
+uint32_t starlte_gpu_va_soon_ms = 100;
 
 /* the S9's PMIC over ACPM (starlte_usbcon.c): refused. No PMIC access on this board, read or write. */
 bool starlte_pmic_read(uint32_t type, uint32_t reg, uint8_t *val);

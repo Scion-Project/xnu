@@ -33,6 +33,10 @@
  *
  * SPDX-License-Identifier: MIT-0
  */
+#include <stdint.h>
+#include <stdbool.h>
+#include <kern/locks.h>
+#include "hakios.mfc_session.h"
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 #include <kern/clock.h>
 #include <kern/kalloc.h>
