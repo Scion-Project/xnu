@@ -52,6 +52,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/arm64/apple_arm64_cpu.h>
+#include <arm64/starlte_amp.h>
 
 #include <mach/machine.h>
 #include <mach/machine/sdt.h>
@@ -634,6 +635,9 @@ machine_thread_group_deinit(struct thread_group *tg)
 void
 machine_thread_group_flags_update(struct thread_group *tg, uint32_t flags)
 {
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	starlte_amp_tg_flags(tg, flags);
+#endif
 	if (sched_perfcontrol_thread_group_flags_update == sched_perfcontrol_thread_group_default) {
 		return;
 	}

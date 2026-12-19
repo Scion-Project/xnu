@@ -181,6 +181,11 @@
  *   kern.hakios.m3off_hold=1 with m3off=2: cpus 7 and 6 held offline while safe (the policy's conditions, the 75 C stop); 0 back
  *   kern.hakios.ui_cpu0=<n>  cpu0 for unbound threads (hakios.ui_cores.h): 0 offered, 1 not while the interface is in use
  *                            (the default; boot-arg ui_cpu0=), 2 never
+ *   kern.hakios.amp=<n>      which cluster each QoS prefers (osfmk/arm64/starlte_amp.c, hakios.amp_policy.h; boot-arg amp=):
+ *                            0 symmetric (the default), 1 by QoS, 2 by QoS with default QoS on the A55s. In 1 and 2 every
+ *                            A55 is offered and ui_cpu0 stands down; kern.hakios.amp_tgs the thread groups given it;
+ *                            3 by QoS with the interface's thread groups on the M3s
+ *   kern.hakios.amp_e_from, amp_ui_e_from, amp_spill, amp_down   the QoS modes' line between the clusters (starlte_amp.c, -1 the mode's)
  *
  * Sources (Samsung's kernel for the S9, Scion-Project/android_kernel_samsung_exynos9810, lineage-24.0 at e5906667068e,
  * and Silicium's Resources/DTBs/starlte.dts, the phone's own tree): arch/arm64/boot/dts/exynos/
@@ -224,6 +229,7 @@
  * two cannot carry the load, at 75 C (a stop for the rest of the boot), or on any failure (the same).
  */
 #include <arm64/sweet_m3off.h>
+#include <arm64/starlte_amp.h>
 #include <pexpert/arm64/sweet_gic.h>
 static bool m3off_returning;            /* cores are coming back: the M3s at 1794000 at most until they have */
 static uint32_t m3off_returning_gen, m3off_seen_gen;    /* the governor's acknowledgement of it (a window decided since) */
@@ -1583,15 +1589,16 @@ static bool interactive(uint64_t now);
 static void
 rec_give(uint64_t now)
 {
-	uint32_t mode = __atomic_load_n(&ui_cpu0, __ATOMIC_ACQUIRE), base = rec_parked, mask;
+	/* the QoS modes of kern.hakios.amp offer every A55 and stand ui_cpu0 down (osfmk/arm64/starlte_amp.c) */
+	uint32_t mode = starlte_amp_ui_cpu0(__atomic_load_n(&ui_cpu0, __ATOMIC_ACQUIRE)), mask;
+	/* the symmetric mode's own: cpu0 and the M3s with sweetspeed&65536 (bsd/dev/starlte_smp.c offers it at boot) */
+	uint32_t boot = (sweet_speed_flags() & SWEET_SPEED_CORES_0XF1) != 0 ? 0xF1 : ~0u;
+	uint32_t base = starlte_amp_offer(rec_parked, boot);
 	uint64_t ns;
 
-	if (base == ~0u && (sweet_speed_flags() & SWEET_SPEED_CORES_0XF1) != 0) {
-		base = 0xF1;            /* what bsd/dev/starlte_smp.c offered at boot (cpu0 and the M3s) */
-	}
 	absolutetime_to_nanoseconds(now, &ns);
 	mask = uicores_mask(mode, base, interactive(now), ns / NSEC_PER_MSEC, &ui_cores);
-	if (mode == UICORES_OFFERED && ui_cpu0_seen == UICORES_OFFERED && rec_given == 0 && rec_parked == ~0u) {
+	if (rec_given == 0 && mask == boot && starlte_amp_mode() == 0) {
 		return;                 /* nothing asked of this file yet: the boot's recommendation stands untouched */
 	}
 	ui_cpu0_seen = mode;
@@ -1626,6 +1633,67 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, ui_cpu0, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
     ui_cpu0_sysctl, "I", "cpu0 for unbound threads: 0 offered, 1 not while the interface is in use, 2 never");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, ui_cpu0_drops, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &ui_cpu0_drops, 0,
     "times cpu0 was taken from the scheduler by ui_cpu0");
+
+static int
+amp_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)starlte_amp_mode(), error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < 0 || !starlte_amp_set((uint32_t)value)) {
+		return EINVAL;
+	}
+	say("cpufreq_gov: amp=%d: %s\n", value, value == 0 ? "symmetric" : value == 1 ? "by QoS" : value == 2 ? "by QoS, default QoS on the A55s" :
+	    "by QoS, the interface's thread groups on the M3s");
+	(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);       /* the cores offered, now */
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, amp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    amp_sysctl, "I", "which cluster each QoS prefers: 0 symmetric, 1 by QoS, 2 by QoS with default QoS on the A55s, 3 by QoS with the interface on the M3s");
+
+static int
+amp_tgs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)starlte_amp_thread_groups();
+
+	return sysctl_io_number(req, value, sizeof(value), NULL, NULL);
+}
+/* kern.hakios.amp_e_from, amp_ui_e_from, amp_spill, amp_down: -1 the mode's own (osfmk/arm64/starlte_amp.c's tuning) */
+static int
+amp_tune_sysctl(__unused struct sysctl_oid *oidp, void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t field = (uint32_t)(uintptr_t)arg1, now = starlte_amp_tune_get(field);
+	int value = now == STARLTE_AMP_TUNE_MODE ? -1 : (int)now, error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < -1 || !starlte_amp_tune_set(field, value == -1 ? STARLTE_AMP_TUNE_MODE : (uint32_t)value)) {
+		return EINVAL;
+	}
+	say("cpufreq_gov: amp %s=%d\n", field == STARLTE_AMP_TUNE_E_FROM ? "e_from" : field == STARLTE_AMP_TUNE_UI_E_FROM ?
+	    "ui_e_from" : field == STARLTE_AMP_TUNE_SPILL ? "spill" : "down", value);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, amp_e_from, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    (void *)(uintptr_t)STARLTE_AMP_TUNE_E_FROM, 0, amp_tune_sysctl, "I",
+    "the QoS modes: first bucket on the A55s for groups not the interface's (3 default, 4 utility, 5 background, 6 none, -1 the mode's)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, amp_ui_e_from, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    (void *)(uintptr_t)STARLTE_AMP_TUNE_UI_E_FROM, 0, amp_tune_sysctl, "I",
+    "mode 3: first bucket on the A55s for the interface's groups (3-6; -1 the mode's: none)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, amp_spill, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    (void *)(uintptr_t)STARLTE_AMP_TUNE_SPILL, 0, amp_tune_sysctl, "I",
+    "the QoS modes: weight of a spill between the clusters (0-1024; -1 the mode's: 64)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, amp_down, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    (void *)(uintptr_t)STARLTE_AMP_TUNE_DOWN, 0, amp_tune_sysctl, "I",
+    "the QoS modes: 1 threads that prefer the M3s may spill to the A55s, 0 never (they wait for an M3); -1 the mode's: 1");
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, amp_tgs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    amp_tgs_sysctl, "I", "thread groups given the kern.hakios.amp mode in force");
 
 /*
  * This many M3s for the scheduler. To fewer: the rate is raised only afterwards. To more: the rate first, down to what that many
