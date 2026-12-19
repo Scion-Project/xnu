@@ -150,6 +150,9 @@ cluster_type_t  thread_group_recommendation(struct thread_group *tg);
 
 typedef         void (*thread_group_iterate_fn_t)(void*, int, struct thread_group *);
 kern_return_t   thread_group_iterate_stackshot(thread_group_iterate_fn_t callout, void *arg);
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+void            thread_group_foreach(thread_group_iterate_fn_t callout, void *arg);
+#endif
 void            thread_group_update_recommendation(struct thread_group *tg, cluster_type_t new_recommendation);
 uint64_t        thread_group_id(struct thread_group *tg);
 

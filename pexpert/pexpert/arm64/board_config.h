@@ -321,7 +321,13 @@
 
 #define MAX_L2_CLINE                   6
 #define MAX_CPUS                       8
+#ifdef ARM64_BOARD_CONFIG_STARLTE
+/* the Galaxy S9: the A55s and the M3s, two clusters for the Edge scheduler (osfmk/arm64/starlte_amp.c) */
+#define MAX_CPU_CLUSTERS               2
+#define __ARM_AMP__                    1
+#else
 #define MAX_CPU_CLUSTERS               1
+#endif
 
 #define CORE_NCTRS                     8
 #endif  /* ARM64_BOARD_CONFIG_A5XELTE */

@@ -57,6 +57,9 @@
 
 #if CONFIG_SCHED_EDGE
 #include <kern/sched_amp_common.h>
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#include <arm64/starlte_amp.h>
+#endif
 #endif /* CONFIG_SCHED_EDGE */
 
 #if CONFIG_SCHED_CLUTCH
@@ -1401,7 +1404,12 @@ sched_clutch_bucket_group_init(
 
 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
+#if defined(ARM64_BOARD_CONFIG_STARLTE) && CONFIG_SCHED_EDGE
+	/* the Galaxy S9 has no performance controller: its QoS policy places new thread groups (osfmk/arm64/starlte_amp.c) */
+	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, starlte_amp_home_pset(bucket, sched_boot_pset->pset_id), relaxed);
+#else
 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
+#endif
 	/*
 	 * All thread groups should be initialized to be interactive; this allows the newly launched
 	 * thread groups to fairly compete with already running thread groups.
@@ -5038,8 +5046,27 @@ __enum_decl(sched_edge_stp_state_t, uint8_t, {
 static_assert(SCHED_EDGE_STP_MAX <= bits_mask(SESTP_BITS_PER_CORE),
     "Per-core stir-the-pot request state must fit in per-core bits");
 
+/*
+ * The registry update bodies scan other CPUs' state and are too long to
+ * sit between a load-exclusive and its store-exclusive, and there is no
+ * 128-bit ldrex/strex builtin. Without LSE (armv8.0, STARLTE), update the
+ * registry with a compare-exchange retry loop instead; the body then runs
+ * outside the exclusive monitor, as it does on CAS hardware.
+ */
 #if OS_ATOMIC_USE_LLSC
-#error "Expecting CAS implementation of os_atomic_rmw_loop()"
+#define sestp_rmw_loop(p, ov, nv, m, ...)  ({ \
+	int _sestp_result = 0; \
+	ov = *os_cast_to_nonatomic_pointer(p); \
+	do { \
+	        __VA_ARGS__; \
+	        _sestp_result = os_atomic_cmpxchgv(p, ov, nv, &ov, m); \
+	} while (__builtin_expect(!_sestp_result, 0)); \
+	_sestp_result; \
+})
+#define sestp_rmw_loop_give_up(...) ({ __VA_ARGS__; break; })
+#else /* OS_ATOMIC_USE_LLSC */
+#define sestp_rmw_loop(p, ov, nv, m, ...) os_atomic_rmw_loop(p, ov, nv, m, __VA_ARGS__)
+#define sestp_rmw_loop_give_up(...) os_atomic_rmw_loop_give_up(__VA_ARGS__)
 #endif /* OS_ATOMIC_USE_LLSC */
 
 static cpumap_t sched_edge_p_core_map = 0ULL;
@@ -5108,7 +5135,7 @@ sched_edge_stir_the_pot_try_trigger_swap(thread_t thread)
 	sched_edge_stp_registry_t old_registry, new_registry, intermediate_registry;
 	sched_edge_stp_state_t self_state;
 	/* BEGIN IGNORE CODESTYLE */
-	os_atomic_rmw_loop(&sched_edge_stir_the_pot_global_registry,
+	sestp_rmw_loop(&sched_edge_stir_the_pot_global_registry,
 	    old_registry, new_registry, relaxed, {
 		swap_cpu = -1;
 		self_state = SESTP_EXTRACT_STATE(old_registry, self_cpu);
@@ -5226,12 +5253,12 @@ sched_edge_stir_the_pot_clear_registry_entry(void)
 	int self_cpu = current_processor()->cpu_id;
 	sched_edge_stp_state_t self_state;
 	sched_edge_stp_registry_t old_registry, new_registry;
-	os_atomic_rmw_loop(&sched_edge_stir_the_pot_global_registry,
+	sestp_rmw_loop(&sched_edge_stir_the_pot_global_registry,
 	    old_registry, new_registry, relaxed, {
 		self_state = SESTP_EXTRACT_STATE(old_registry, self_cpu);
 		if (self_state == SCHED_EDGE_STP_NOT_WANT) {
 		        /* State already cleared, nothing to be done */
-		        os_atomic_rmw_loop_give_up(break);
+		        sestp_rmw_loop_give_up(break);
 		}
 		new_registry = SESTP_SET_STATE(old_registry, self_cpu, SCHED_EDGE_STP_NOT_WANT);
 	});
@@ -5255,16 +5282,16 @@ sched_edge_stir_the_pot_set_registry_entry(bool override_pending_state)
 	int self_cpu = current_processor()->cpu_id;
 	sched_edge_stp_state_t self_state;
 	sched_edge_stp_registry_t old_registry, new_registry;
-	bool newly_requested = os_atomic_rmw_loop(&sched_edge_stir_the_pot_global_registry,
+	bool newly_requested = sestp_rmw_loop(&sched_edge_stir_the_pot_global_registry,
 	    old_registry, new_registry, relaxed, {
 		self_state = SESTP_EXTRACT_STATE(old_registry, self_cpu);
 		if (self_state == SCHED_EDGE_STP_REQUESTED) {
 		        /* Core already registered, nothing to be done */
-		        os_atomic_rmw_loop_give_up(break);
+		        sestp_rmw_loop_give_up(break);
 		} else if (!override_pending_state &&
 		(self_state == SCHED_EDGE_STP_PENDING_SELF || self_state == SCHED_EDGE_STP_PENDING_EXTERNAL)) {
 		        /* Core is already pending a swap for the running thread */
-		        os_atomic_rmw_loop_give_up(break);
+		        sestp_rmw_loop_give_up(break);
 		}
 		new_registry = SESTP_SET_STATE(old_registry, self_cpu, SCHED_EDGE_STP_REQUESTED);
 	});

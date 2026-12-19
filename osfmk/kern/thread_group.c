@@ -1232,6 +1232,22 @@ thread_group_iterate_stackshot(thread_group_iterate_fn_t callout, void *arg)
 	return KERN_SUCCESS;
 }
 
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+/* every thread group alive, tg_lock held (osfmk/arm64/starlte_amp.c gives each its QoS placement) */
+void
+thread_group_foreach(thread_group_iterate_fn_t callout, void *arg)
+{
+	struct thread_group *tg;
+	int i = 0;
+
+	lck_mtx_lock(&tg_lock);
+	qe_foreach_element(tg, &tg_queue, tg_queue_chain) {
+		callout(arg, i++, tg);
+	}
+	lck_mtx_unlock(&tg_lock);
+}
+#endif /* ARM64_BOARD_CONFIG_STARLTE */
+
 void
 thread_group_join_io_storage(void)
 {
