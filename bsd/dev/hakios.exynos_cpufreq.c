@@ -177,6 +177,9 @@
  *                            BIG-CORES.md): 1 decisions logged only, 2 run; off by default. Needs ocp_guard=1 (the PMIC warning read)
  *                            and cpufreq_gov_big_max=2314000 to go above 1794000
  *   m3off_auto=0             with m3off=2: the policy off; only kern.hakios.m3off_test (1-4, 1N, 2N) moves cores
+ * At run time (sysctl):
+ *   kern.hakios.ui_cpu0=<n>  cpu0 for unbound threads (hakios.ui_cores.h): 0 offered (the default), 1 not while the interface
+ *                            is in use, 2 never
  *
  * Sources (Samsung's kernel for the S9, Scion-Project/android_kernel_samsung_exynos9810, lineage-24.0 at e5906667068e,
  * and Silicium's Resources/DTBs/starlte.dts, the phone's own tree): arch/arm64/boot/dts/exynos/
@@ -202,6 +205,7 @@
 #include "hakios.exynos_cpufreq_ceiling.h"
 #include "hakios.screen_off.h"          /* scion-kernel drivers/power/exynos, profiles/ios-27.copy */
 #include "hakios.idle_big.h"            /* the same */
+#include "hakios.ui_cores.h"            /* the same */
 #include "hakios.quiet_diag.h"          /* the same */
 #include <sys/hakios.starlte_display_power.h>
 #include "hakios.anim_floor.h"
@@ -1563,6 +1567,66 @@ measure(uint64_t span)
 }
 
 /*
+ * The cores offered to the scheduler: cores_set()'s mask (all, less the M3s it parked), less cpu0 while kern.hakios.ui_cpu0
+ * says so (hakios.ui_cores.h). Given only when it changed, and only by this file's thread.
+ */
+static uint32_t ui_cpu0;                        /* kern.hakios.ui_cpu0: UICORES_OFFERED (0, today), _OFF_IN_USE, _OFF_ALWAYS */
+static uint32_t rec_parked = ~0u;               /* cores_set()'s mask */
+static uint32_t rec_given;                      /* the mask this file gave last (0: none yet: the boot's own stands) */
+static uint32_t ui_cpu0_seen;                   /* the ui_cpu0 the last look acted on */
+static uint32_t ui_cpu0_drops;                  /* looks that turned cpu0 off */
+static struct uicores_state ui_cores;
+
+static bool interactive(uint64_t now);
+
+static void
+rec_give(uint64_t now)
+{
+	uint32_t mode = __atomic_load_n(&ui_cpu0, __ATOMIC_ACQUIRE), base = rec_parked, mask;
+	uint64_t ns;
+
+	if (base == ~0u && (sweet_speed_flags() & SWEET_SPEED_CORES_0XF1) != 0) {
+		base = 0xF1;            /* what bsd/dev/starlte_smp.c offered at boot (cpu0 and the M3s) */
+	}
+	absolutetime_to_nanoseconds(now, &ns);
+	mask = uicores_mask(mode, base, interactive(now), ns / NSEC_PER_MSEC, &ui_cores);
+	if (mode == UICORES_OFFERED && ui_cpu0_seen == UICORES_OFFERED && rec_given == 0 && rec_parked == ~0u) {
+		return;                 /* nothing asked of this file yet: the boot's recommendation stands untouched */
+	}
+	ui_cpu0_seen = mode;
+	if (mask != rec_given) {
+		if ((rec_given & UICORES_CPU0) != 0 && (mask & UICORES_CPU0) == 0) {
+			ui_cpu0_drops++;
+		}
+		sched_perfcontrol_update_recommended_cores(mask);
+		rec_given = mask;
+	}
+}
+
+static int
+ui_cpu0_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = (int)ui_cpu0, error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < 0 || value > (int)UICORES_MODE_MAX) {
+		return EINVAL;
+	}
+	__atomic_store_n(&ui_cpu0, (uint32_t)value, __ATOMIC_RELEASE);
+	say("cpufreq_gov: ui_cpu0=%d: cpu0 %s\n", value, value == UICORES_OFF_ALWAYS ? "not offered to the scheduler" :
+	    value == UICORES_OFF_IN_USE ? "not offered while the interface is in use" : "offered as before");
+	(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ui_cpu0, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    ui_cpu0_sysctl, "I", "cpu0 for unbound threads: 0 offered, 1 not while the interface is in use, 2 never");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, ui_cpu0_drops, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &ui_cpu0_drops, 0,
+    "times cpu0 was taken from the scheduler by ui_cpu0");
+
+/*
  * This many M3s for the scheduler. To fewer: the rate is raised only afterwards. To more: the rate first, down to what that many
  * may run at, and no core comes back while the APM has not taken it. The last M3s of the topology are the ones parked.
  */
@@ -1588,7 +1652,8 @@ cores_set(uint32_t cores, uint64_t now)
 			mask &= ~(1u << topology->cpus[i].cpu_id);
 		}
 	}
-	sched_perfcontrol_update_recommended_cores(mask);
+	rec_parked = mask;
+	rec_give(now);
 	if (cores < big_cores) {
 		few_since = now;
 	} else {
@@ -2086,6 +2151,9 @@ decide(struct cluster *c, uint64_t now, uint32_t window)
 		c->sat++;
 	}
 	c->boost_floor = boost_floor(c, now);
+	if (c == &clusters[1]) {
+		rec_give(now);
+	}
 	if (c->online == 0 || c->cur == 0) {
 		return;
 	}
