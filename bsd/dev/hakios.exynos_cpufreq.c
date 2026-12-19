@@ -179,8 +179,9 @@
  *   m3off_auto=0             with m3off=2: the policy off; only kern.hakios.m3off_test (1-4, 1N, 2N) moves cores
  * At run time (sysctl):
  *   kern.hakios.m3off_hold=1 with m3off=2: cpus 7 and 6 held offline while safe (the policy's conditions, the 75 C stop); 0 back
- *   kern.hakios.ui_cpu0=<n>  cpu0 for unbound threads (hakios.ui_cores.h): 0 offered, 1 not while the interface is in use
- *                            (the default; boot-arg ui_cpu0=), 2 never
+ *   kern.hakios.ui_cpu0=<n>  cpu0 for unbound threads (hakios.ui_cores.h; boot-arg ui_cpu0=): 0 offered (the default),
+ *                            1 not while the interface is in use, 2 never, 3 not while a finger drives the frames and
+ *                            offered for 3 s after a Power press, while the display is off and after a wake until a touch
  *   kern.hakios.amp=<n>      which cluster each QoS prefers (osfmk/arm64/starlte_amp.c, hakios.amp_policy.h; boot-arg amp=):
  *                            0 symmetric (the default), 1 by QoS, 2 by QoS with default QoS on the A55s. In 1 and 2 every
  *                            A55 is offered and ui_cpu0 stands down; kern.hakios.amp_tgs the thread groups given it;
@@ -214,6 +215,7 @@
 #include "hakios.ui_cores.h"            /* the same */
 #include "hakios.quiet_diag.h"          /* the same */
 #include <sys/hakios.starlte_display_power.h>
+#include <sys/hakios.sweet_hid.h>           /* the last finger event and Power press, for ui_cpu0 (hakios.ui_cores.h) */
 #include "hakios.anim_floor.h"
 #include <sys/hakios.thermal_gov.h>
 #include <sys/hakios.exynos_tmu_driver.h>
@@ -1577,7 +1579,7 @@ measure(uint64_t span)
  * The cores offered to the scheduler: cores_set()'s mask (all, less the M3s it parked), less cpu0 while kern.hakios.ui_cpu0
  * says so (hakios.ui_cores.h). Given only when it changed, and only by this file's thread.
  */
-static uint32_t ui_cpu0 = UICORES_OFF_IN_USE;  /* kern.hakios.ui_cpu0 / ui_cpu0=: UICORES_OFFERED, _OFF_IN_USE, _OFF_ALWAYS */
+static uint32_t ui_cpu0 = UICORES_OFFERED;     /* kern.hakios.ui_cpu0 / ui_cpu0=: UICORES_OFFERED, _OFF_IN_USE, _OFF_ALWAYS, _OFF_DRIVEN */
 static uint32_t rec_parked = ~0u;               /* cores_set()'s mask */
 static uint32_t rec_given;                      /* the mask this file gave last (0: none yet: the boot's own stands) */
 static uint32_t ui_cpu0_seen;                   /* the ui_cpu0 the last look acted on */
@@ -1585,6 +1587,16 @@ static uint32_t ui_cpu0_drops;                  /* looks that turned cpu0 off */
 static struct uicores_state ui_cores;
 
 static bool interactive(uint64_t now);
+
+/* mach_absolute_time to ms, the clock hakios.ui_cores.h is given */
+static uint64_t
+abs_ms(uint64_t abs)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(abs, &ns);
+	return ns / NSEC_PER_MSEC;
+}
 
 static void
 rec_give(uint64_t now)
@@ -1594,9 +1606,17 @@ rec_give(uint64_t now)
 	/* the symmetric mode's own: cpu0 and the M3s with sweetspeed&65536 (bsd/dev/starlte_smp.c offers it at boot) */
 	uint32_t boot = (sweet_speed_flags() & SWEET_SPEED_CORES_0XF1) != 0 ? 0xF1 : ~0u;
 	uint32_t base = starlte_amp_offer(rec_parked, boot);
-	uint64_t ns;
+	uint64_t ns, at;
 
 	absolutetime_to_nanoseconds(now, &ns);
+	/* mode 3's inputs: the last finger event and Power press (SweetHID's), the display's state */
+	at = __atomic_load_n(&sweet_hid_touch_at, __ATOMIC_RELAXED);
+	ui_cores.seen_touch = at != 0;
+	ui_cores.touch_ms = at != 0 ? abs_ms(at) : 0;
+	at = __atomic_load_n(&sweet_hid_power_down_at, __ATOMIC_RELAXED);
+	ui_cores.seen_press = at != 0;
+	ui_cores.press_ms = at != 0 ? abs_ms(at) : 0;
+	ui_cores.display_off = starlte_display_is_off();
 	mask = uicores_mask(mode, base, interactive(now), ns / NSEC_PER_MSEC, &ui_cores);
 	if (rec_given == 0 && mask == boot && starlte_amp_mode() == 0) {
 		return;                 /* nothing asked of this file yet: the boot's recommendation stands untouched */
@@ -1625,12 +1645,15 @@ ui_cpu0_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 	}
 	__atomic_store_n(&ui_cpu0, (uint32_t)value, __ATOMIC_RELEASE);
 	say("cpufreq_gov: ui_cpu0=%d: cpu0 %s\n", value, value == UICORES_OFF_ALWAYS ? "not offered to the scheduler" :
-	    value == UICORES_OFF_IN_USE ? "not offered while the interface is in use" : "offered as before");
+	    value == UICORES_OFF_IN_USE ? "not offered while the interface is in use" :
+	    value == UICORES_OFF_DRIVEN ? "not offered while a finger drives the frames, offered in a lock or a wake" :
+	    "offered as before");
 	(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, ui_cpu0, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
-    ui_cpu0_sysctl, "I", "cpu0 for unbound threads: 0 offered, 1 not while the interface is in use, 2 never");
+    ui_cpu0_sysctl, "I",
+    "cpu0 for unbound threads: 0 offered, 1 not while the interface is in use, 2 never, 3 not while a finger drives frames");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, ui_cpu0_drops, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &ui_cpu0_drops, 0,
     "times cpu0 was taken from the scheduler by ui_cpu0");
 

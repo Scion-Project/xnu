@@ -1144,9 +1144,13 @@ sweet_hid_key(int key, int down)
 	}
 }
 
+/* the last finger event of the touch screen or the console's injected ones, mach_absolute_time; the governor's ui_cpu0 reads it */
+uint64_t sweet_hid_touch_at;
+
 extern "C" void
 sweet_hid_touch(int finger, int down, int x, int y)
 {
+	__atomic_store_n(&sweet_hid_touch_at, mach_absolute_time(), __ATOMIC_RELAXED);
 	if (gSweetTouch) {
 		gSweetTouch->touch(finger, down != 0, x, y);
 	}

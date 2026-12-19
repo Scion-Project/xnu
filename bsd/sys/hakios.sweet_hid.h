@@ -15,6 +15,8 @@ void sweet_hid_touch(int finger, int down, int x, int y);       /* x, y in panel
 
 /* the last press of the Power key (key 0 down), mach_absolute_time; SweetFramebuffer.cpp reads it */
 extern uint64_t sweet_hid_power_down_at;
+/* the last finger event (sweet_hid_touch, the panel's or the console's), mach_absolute_time; the CPU governor reads it */
+extern uint64_t sweet_hid_touch_at;
 
 __END_DECLS
 
