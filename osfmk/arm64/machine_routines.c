@@ -127,6 +127,7 @@ SECURITY_READ_ONLY_LATE(uint64_t) cluster_pio_ro_ctl_mask_glb = 0;
 #include <arm64/hakios_extra_ram.h>
 #endif /* CONFIG_CPU_COUNTERS */
 #include <arm64/sweet_cntfrq.h>
+#include <arm64/starlte_amp.h>
 
 #define MPIDR_CPU_ID(mpidr_el1_val)             (((mpidr_el1_val) & MPIDR_AFF0_MASK) >> MPIDR_AFF0_SHIFT)
 #define MPIDR_CLUSTER_ID(mpidr_el1_val)         (((mpidr_el1_val) & MPIDR_AFF1_MASK) >> MPIDR_AFF1_SHIFT)
@@ -785,6 +786,9 @@ void
 ml_cpu_init_completed(void)
 {
 	sched_cpu_init_completed();
+#if defined(ARM64_BOARD_CONFIG_STARLTE) && CONFIG_SCHED_EDGE
+	starlte_amp_init();     /* which QoS prefers which cluster (osfmk/arm64/starlte_amp.c) */
+#endif
 }
 
 /*
@@ -1279,6 +1283,13 @@ ml_parse_cpu_topology(void)
 		} else if (cluster_type == 'P') {
 			cpu->cluster_type = CLUSTER_TYPE_P;
 		}
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+		/*
+		 * The Galaxy S9: logical 0-3 are the Cortex-A55s, 4-7 the Mongoose M3s (SweetCPU.cpp checks their MPIDRs in
+		 * that order), whatever the device tree says: the A55s the efficiency cluster, the M3s the performance one.
+		 */
+		cpu->cluster_type = cpu->cpu_id < 4 ? CLUSTER_TYPE_E : CLUSTER_TYPE_P;
+#endif
 
 		if (ml_readprop(child, "cluster-power-down", 0)) {
 			topology_info.cluster_power_down = 1;
