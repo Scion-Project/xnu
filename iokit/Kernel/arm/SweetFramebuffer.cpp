@@ -45,6 +45,7 @@
 #include "hakios.sweetfb_lockblank.h"   /* sweetfb_lockblank's rule (scion-kernel drivers/display/sweetfb, fork_copy) */
 #include "hakios.sweetfb_fadeoff.h"     /* sweetfb_fadeoff's off and on (scion-kernel drivers/display/sweetfb, fork_copy) */
 #include "hakios.sweetfb_phaselock.h"   /* sweetfb_lock: the tick on the panel's refresh (scion-kernel drivers/display/sweetfb) */
+#include "hakios.sweetfb_dpp_retry.h"   /* sweetfb_dpp retry and backoff rule (scion-kernel drivers/display/sweetfb) */
 #include <sys/errno.h>
 #include <sys/hakios.sweet_hid.h>       /* hid/SweetHID.cpp: the last Power key down (sweet_hid_power_down_at) */
 #include "hakios.sweetbl_policy.h"      /* when iOS's display off is honoured (scion-kernel drivers/display/sweetfb) */
@@ -352,21 +353,15 @@ extern "C" void hakios_scanout_detach(const char *why);
 extern "C" uint32_t hakios_scanout_refreshes(void);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 #define SWEET_FB_DPP_BUFFERS    3
-#define SWEET_FB_DPP_STUCK_MS   100     /* a flip not taken by then: given up */
-#define SWEET_FB_DPP_QUIET      120     /* frames it can take before it is asked for again after one it could not */
-#define SWEET_FB_DPP_RETRIES    16
-/* how dppLeave() leaves: after a frame it could not take (asked for again after SWEET_FB_DPP_QUIET frames it can, at
- * most SWEET_FB_DPP_RETRIES times a boot), for the display off (again at the next frame), switched off by the sysctl
- * (nothing counted), or given up (until kern.hakios.sweetfb_dpp=1 is written) */
-enum { SWEET_FB_DPP_LEAVE_FRAME, SWEET_FB_DPP_LEAVE_AGAIN, SWEET_FB_DPP_LEAVE_OFF, SWEET_FB_DPP_LEAVE_GIVE_UP };
+#define SWEET_FB_DPP_STUCK_MS   100     /* a flip not taken by then: detach */
+/* how dppLeave() leaves: SFDPP_LEAVE_* from hakios.sweetfb_dpp_retry.h */
 static struct {
 	bool tried, ready;              /* set up once: the DECON probed, the buffers had and mapped for the GPU */
 	bool attached;                  /* VGF0 scales the buffers to the panel */
-	bool given_up;                  /* until kern.hakios.sweetfb_dpp=1 is written */
-	bool again_now;                 /* left for the display off: asked for again at the next frame */
+	struct sfdpp_retry retry;       /* bounded retries with backoff */
+	int fail_kind;                  /* SFDPP_LEAVE_* for the last dppPresent() failure while attached */
 	const char *why;                /* why it was last left or given up */
 	uint32_t rearm_seen;
-	uint32_t quiet, retries;        /* after a frame it could not take: frames it can take since, re-attaches left */
 	uint64_t phys[SWEET_FB_DPP_BUFFERS], step;
 	uint32_t w, h, rowbytes;
 	vm_offset_t kva;                /* the buffers for the CPU (write-combined): the console's shot, the fallback */
@@ -374,7 +369,7 @@ static struct {
 	int path;                       /* the frame just presented: 0 the CPU, 1 the GPU's scaled copy, 2 the DPP */
 	uint32_t last_swap;             /* the swap id of the last SwapEnd */
 	/* the ten-second line's counters */
-	uint32_t by_dpp, by_gpu, by_cpu, flips, waited, left, attaches, refreshes_at;
+	uint32_t by_dpp, by_gpu, by_cpu, flips, waited, left, attaches, err_failures, refreshes_at;
 	uint64_t wait_abs, wait_max;
 	uint32_t sw_calls, sw_last, sw_before, sw_other, sw_logged;
 	/* the swap surfaces (layer 0): which ids came in the window, and how often a swap named the one before's again */
@@ -1017,7 +1012,7 @@ AppleCLCD::start(IOService *provider)
 		}
 		sweet_fb_dp.rearm_seen = sweet_fb_dpp_rearm;
 		sweet_fb_dp.front = sweet_fb_dp.pending = -1;
-		sweet_fb_dp.quiet = SWEET_FB_DPP_QUIET;
+		sfdpp_retry_init(&sweet_fb_dp.retry);
 	}
 	{
 		uint32_t lock_us = sweet_fb_lock_us;
@@ -1199,7 +1194,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 		if (step == 0 && sweet_fb_dp.attached) {
 			/* the fade is drawn into the boot framebuffer: the DECON back on it first, with the picture shown */
-			fb->dppLeave("the display off", true, SWEET_FB_DPP_LEAVE_AGAIN);
+			fb->dppLeave("the display off", true, SFDPP_LEAVE_AGAIN);
 		}
 #endif
 		if (step <= 6) {
@@ -1301,12 +1296,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		uint32_t rearm = __atomic_load_n(&sweet_fb_dpp_rearm, __ATOMIC_ACQUIRE);
 		if (rearm != sweet_fb_dp.rearm_seen) {
 			sweet_fb_dp.rearm_seen = rearm;
-			sweet_fb_dp.given_up = false;
-			sweet_fb_dp.quiet = SWEET_FB_DPP_QUIET;
-			sweet_fb_dp.retries = 0;
+			sfdpp_retry_rearm(&sweet_fb_dp.retry);
 		}
 		if (sweet_fb_dp.attached && __atomic_load_n(&sweet_fb_dpp_want, __ATOMIC_ACQUIRE) == 0) {
-			fb->dppLeave("switched off (kern.hakios.sweetfb_dpp=0)", true, SWEET_FB_DPP_LEAVE_OFF);
+			fb->dppLeave("switched off (kern.hakios.sweetfb_dpp=0)", true, SFDPP_LEAVE_OFF);
 		}
 	}
 	if (rec != NULL) {
@@ -1446,14 +1439,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 				absolutetime_to_nanoseconds(sweet_fb_dp.wait_max, &wait_max_ns);
 				IOLog("A5XELTE FB dpp: %s%s%s; frames by the DPP %u, by the GPU's scaled copy %u, by the CPU %u; flips %u, "
 				    "%u found the flip before not yet taken (waited avg %llu us, max %llu us); DECON refreshes %u; left %u, "
-				    "attached %u; SwapWait %u (for the last swap %u, the one before %u, other %u); swap surfaces %u (%u %u %u %u, "
-				    "%u more), the same as the swap before's %u\n",
-				    sweet_fb_dp.attached ? "on, VGF0 scales" : sweet_fb_dp.given_up ? "given up: " : "off",
-				    !sweet_fb_dp.attached && sweet_fb_dp.why != NULL && !sweet_fb_dp.given_up ? ", last left: " : "",
+				    "attached %u, retries %u (err %u/%u, fail %u, wait %u); SwapWait %u (for the last swap %u, the one before %u, "
+				    "other %u); swap surfaces %u (%u %u %u %u, %u more), the same as the swap before's %u\n",
+				    sweet_fb_dp.attached ? "on, VGF0 scales" : sweet_fb_dp.retry.given_up ? "given up: " : "off",
+				    !sweet_fb_dp.attached && sweet_fb_dp.why != NULL && !sweet_fb_dp.retry.given_up ? ", last left: " : "",
 				    !sweet_fb_dp.attached && sweet_fb_dp.why != NULL ? sweet_fb_dp.why : "",
 				    sweet_fb_dp.by_dpp, sweet_fb_dp.by_gpu, sweet_fb_dp.by_cpu, sweet_fb_dp.flips, sweet_fb_dp.waited,
 				    sweet_fb_dp.waited ? wait_ns / sweet_fb_dp.waited / 1000 : 0, wait_max_ns / 1000,
-				    refreshes - sweet_fb_dp.refreshes_at, sweet_fb_dp.left, sweet_fb_dp.attaches, sweet_fb_dp.sw_calls,
+				    refreshes - sweet_fb_dp.refreshes_at, sweet_fb_dp.left, sweet_fb_dp.attaches,
+				    sweet_fb_dp.retry.retries_total, sweet_fb_dp.retry.err_retries, SFDPP_MAX_ERR_RETRIES,
+				    sweet_fb_dp.err_failures, sweet_fb_dp.retry.quiet_need, sweet_fb_dp.sw_calls,
 				    sweet_fb_dp.sw_last, sweet_fb_dp.sw_before, sweet_fb_dp.sw_other, sweet_fb_dp.sf_count,
 				    sweet_fb_dp.sf_ids[0], sweet_fb_dp.sf_ids[1], sweet_fb_dp.sf_ids[2], sweet_fb_dp.sf_ids[3], sweet_fb_dp.sf_more,
 				    sweet_fb_dp.sf_same);
@@ -1461,7 +1456,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 				bzero(sweet_fb_dp.sf_ids, sizeof(sweet_fb_dp.sf_ids));
 				sweet_fb_dp.sf_count = sweet_fb_dp.sf_more = sweet_fb_dp.sf_same = 0;
 				sweet_fb_dp.by_dpp = sweet_fb_dp.by_gpu = sweet_fb_dp.by_cpu = sweet_fb_dp.flips = sweet_fb_dp.waited = 0;
-				sweet_fb_dp.left = sweet_fb_dp.attaches = 0;
+				sweet_fb_dp.left = sweet_fb_dp.attaches = sweet_fb_dp.err_failures = 0;
 				sweet_fb_dp.wait_abs = sweet_fb_dp.wait_max = 0;
 				if (sweet_fb_lock_us != 0 && sweet_fb_pl_lock != NULL) {
 					IOSimpleLockLock(sweet_fb_pl_lock);
@@ -2282,7 +2277,7 @@ AppleCLCD::present(const uint8_t *rec)
 		/* sweetfb_dpp takes a frame of one layer, layer 0: any other is drawn into the boot framebuffer as before */
 		for (uint32_t layer = 1; layer < SWEET_FB_LAYERS; layer++) {
 			if ((mask & (1u << layer)) && get32(rec, 0x54 + sh + 4 * layer) != 0) {
-				dppLeave("a frame of more than one layer", true, SWEET_FB_DPP_LEAVE_FRAME);
+				dppLeave("a frame of more than one layer", true, SFDPP_LEAVE_FRAME);
 				break;
 			}
 		}
@@ -2504,7 +2499,7 @@ AppleCLCD::present(const uint8_t *rec)
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 		if (sweet_fb_dp.attached && !(src != 0 && bpe == 4 && fGpu && dx == 0 && dy == 0 &&
 		    w == (int32_t)fLogicalW && h == (int32_t)fLogicalH)) {
-			dppLeave("a frame of a part of the display, or of another size or format", true, SWEET_FB_DPP_LEAVE_FRAME);
+			dppLeave("a frame of a part of the display, or of another size or format", true, SFDPP_LEAVE_FRAME);
 		}
 #endif
 #if defined(ARM64_BOARD_CONFIG_HEROLTE)
@@ -2694,7 +2689,7 @@ AppleCLCD::gpuPresent(SweetSurface *s, int32_t sx, int32_t sy, int32_t w, int32_
 		/* the DPP could not take this frame (dppPresent() says why): it is in the boot framebuffer now, shown from the
 		 * next refresh on; if it is not, the shown buffer is drawn there first and the CPU copies the frame over it */
 		dppLeave(sweet_fb_dp.why != NULL ? sweet_fb_dp.why : "the frame could not be taken", !drawn,
-		    sweet_fb_dp.given_up ? SWEET_FB_DPP_LEAVE_GIVE_UP : SWEET_FB_DPP_LEAVE_FRAME);
+		    sweet_fb_dp.fail_kind);
 	}
 	if (drawn) {
 		sweet_fb_dp.path = 1;
@@ -2712,17 +2707,8 @@ AppleCLCD::gpuPresent(SweetSurface *s, int32_t sx, int32_t sy, int32_t w, int32_
 bool
 AppleCLCD::dppWanted(void)
 {
-	if (__atomic_load_n(&sweet_fb_dpp_want, __ATOMIC_ACQUIRE) == 0 || sweet_fb_dp.given_up) {
-		return false;
-	}
-	if (sweet_fb_dp.attached || sweet_fb_dp.again_now) {
-		return true;
-	}
-	if (sweet_fb_dp.quiet < SWEET_FB_DPP_QUIET) {
-		sweet_fb_dp.quiet++;
-		return false;
-	}
-	return true;
+	return sfdpp_retry_tick_wanted(&sweet_fb_dp.retry,
+	    __atomic_load_n(&sweet_fb_dpp_want, __ATOMIC_ACQUIRE) != 0, sweet_fb_dp.attached) != 0;
 }
 
 /*
@@ -2740,7 +2726,6 @@ AppleCLCD::dppSetup(void)
 		return false;
 	}
 	sweet_fb_dp.tried = true;
-	sweet_fb_dp.quiet = SWEET_FB_DPP_QUIET;
 	sweet_fb_dp.w = fLogicalW;
 	sweet_fb_dp.h = fLogicalH;
 	sweet_fb_dp.rowbytes = (fLogicalW * 4 + 63) & ~63u;
@@ -2761,7 +2746,7 @@ AppleCLCD::dppSetup(void)
 		why = "the buffers not mapped for the CPU";
 	}
 	if (why != NULL) {
-		sweet_fb_dp.given_up = true;
+		sweet_fb_dp.retry.given_up = 1;
 		sweet_fb_dp.why = why;
 		IOLog("A5XELTE FB dpp: not set up: %s; frames go as before\n", why);
 		return false;
@@ -2777,14 +2762,17 @@ AppleCLCD::dppSetup(void)
 /*
  * The frame (slot, offset, stride, w x h: the whole swap surface) copied into the buffer that is neither shown nor
  * waiting to be, and flipped to once the flip before has been taken. The first time, the window is handed to VGF0.
- * False: not taken (sweet_fb_dp.why says why; given up when it is the copy, the scaler or a stuck flip), and the
- * caller draws the frame as before.
+ * False: not taken (sweet_fb_dp.why says why; bounded retries with backoff on transient copy/attach/flip errors).
  */
 bool
 AppleCLCD::dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint32_t h)
 {
 	if (w != sweet_fb_dp.w || h != sweet_fb_dp.h) {
 		sweet_fb_dp.why = "a frame of another size";
+		sweet_fb_dp.fail_kind = SFDPP_LEAVE_FRAME;
+		if (!sweet_fb_dp.attached) {
+			(void)sfdpp_retry_on_leave(&sweet_fb_dp.retry, SFDPP_LEAVE_FRAME);
+		}
 		return false;
 	}
 	if (sweet_fb_dp.attached && sweet_fb_dp.pending >= 0 && hakios_scanout_latched()) {
@@ -2796,18 +2784,30 @@ AppleCLCD::dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint3
 		t++;
 	}
 	if (!starlte_gpu_present_copy(slot, off, stride, w, h, sweet_fb_dp.step * (uint64_t)t, sweet_fb_dp.rowbytes)) {
-		sweet_fb_dp.given_up = true;
 		sweet_fb_dp.why = "the copy job failed (STARLTE GPU PRESENT's line)";
+		sweet_fb_dp.fail_kind = SFDPP_LEAVE_ERROR;
+		if (!sweet_fb_dp.attached) {
+			sweet_fb_dp.err_failures++;
+			int gave_up = sfdpp_retry_on_leave(&sweet_fb_dp.retry, SFDPP_LEAVE_ERROR);
+			IOLog("A5XELTE FB dpp: %s; %s\n", sweet_fb_dp.why,
+			    gave_up ? "given up until kern.hakios.sweetfb_dpp=1" : "backing off to retry");
+		}
 		return false;
 	}
 	if (!sweet_fb_dp.attached) {
 		if (hakios_scanout_attach(2, sweet_fb_dp.phys, SWEET_FB_DPP_BUFFERS, w, h, sweet_fb_dp.rowbytes, (unsigned)t) != 0) {
-			sweet_fb_dp.given_up = true;
 			sweet_fb_dp.why = "VGF0's scaler not taken (exynos_dpu's lines)";
+			sweet_fb_dp.fail_kind = SFDPP_LEAVE_ERROR;
+			sweet_fb_dp.err_failures++;
+			int gave_up = sfdpp_retry_on_leave(&sweet_fb_dp.retry, SFDPP_LEAVE_ERROR);
+			IOLog("A5XELTE FB dpp: %s (retry %u/%u, next in %u frames%s)\n", sweet_fb_dp.why,
+			    sweet_fb_dp.retry.err_retries, SFDPP_MAX_ERR_RETRIES, sweet_fb_dp.retry.quiet_need,
+			    gave_up ? "; given up until kern.hakios.sweetfb_dpp=1" : "");
 			return false;
 		}
+		sfdpp_retry_on_attached(&sweet_fb_dp.retry);
+		sfdpp_retry_on_frame(&sweet_fb_dp.retry);
 		sweet_fb_dp.attached = true;
-		sweet_fb_dp.again_now = false;
 		sweet_fb_dp.front = t;
 		sweet_fb_dp.pending = -1;
 		sweet_fb_dp.attaches++;
@@ -2833,10 +2833,11 @@ AppleCLCD::dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint3
 		sweet_fb_dp.pending = -1;
 	}
 	if (hakios_scanout_flip((unsigned)t) != 0) {
-		sweet_fb_dp.given_up = true;
 		sweet_fb_dp.why = "the flip refused";
+		sweet_fb_dp.fail_kind = SFDPP_LEAVE_ERROR;
 		return false;
 	}
+	sfdpp_retry_on_frame(&sweet_fb_dp.retry);
 	sweet_fb_dp.pending = t;
 	sweet_fb_dp.flips++;
 	sweet_fb_pl_flipped();
@@ -2871,7 +2872,7 @@ AppleCLCD::fadeoffApply(unsigned act, int level)
 	if (act & SFO_ACT_OFF) {
 		int rc = hakios_s6e3ha8_display(false);
 		if (sweet_fb_dp.attached) {
-			dppLeave("the display off", true, SWEET_FB_DPP_LEAVE_AGAIN);  /* (the boot framebuffer again, unseen) */
+			dppLeave("the display off", true, SFDPP_LEAVE_AGAIN);  /* (the boot framebuffer again, unseen) */
 		}
 		for (uint32_t y = 0; y < fHeight; y++) {
 			volatile uint32_t *row = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
@@ -2937,20 +2938,15 @@ AppleCLCD::dppLeave(const char *why, bool restore, int how)
 	sweet_fb_dp.front = sweet_fb_dp.pending = -1;
 	sweet_fb_dp.why = why;
 	sweet_fb_dp.left++;
-	if (how == SWEET_FB_DPP_LEAVE_GIVE_UP || sweet_fb_dp.given_up) {
-		sweet_fb_dp.given_up = true;
-	} else if (how == SWEET_FB_DPP_LEAVE_AGAIN) {
-		sweet_fb_dp.again_now = true;
-	} else if (how == SWEET_FB_DPP_LEAVE_FRAME) {
-		/* asked for again after SWEET_FB_DPP_QUIET frames it can take, SWEET_FB_DPP_RETRIES times a boot */
-		sweet_fb_dp.quiet = 0;
-		if (++sweet_fb_dp.retries > SWEET_FB_DPP_RETRIES) {
-			sweet_fb_dp.given_up = true;
-			sweet_fb_dp.why = "left too often for frames it could not take";
-		}
+	if (how == SFDPP_LEAVE_ERROR) {
+		sweet_fb_dp.err_failures++;
+	}
+	int gave_up = sfdpp_retry_on_leave(&sweet_fb_dp.retry, how);
+	if (gave_up && how == SFDPP_LEAVE_ERROR) {
+		sweet_fb_dp.why = "too many transient failures";
 	}
 	IOLog("A5XELTE FB dpp: back to the boot framebuffer (%s)%s\n", why,
-	    sweet_fb_dp.given_up ? "; given up until kern.hakios.sweetfb_dpp=1" : "");
+	    sweet_fb_dp.retry.given_up ? "; given up until kern.hakios.sweetfb_dpp=1" : "");
 }
 #endif
 
