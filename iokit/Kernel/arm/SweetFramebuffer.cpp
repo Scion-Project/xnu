@@ -39,6 +39,7 @@
  */
 #include "SweetSurface.h"
 #include "hakios.sweetfb_frameinfo.h"   /* scion-kernel drivers/display/sweetfb, profiles/ios-27.copy */
+#include "hakios.sweetfb_rec.h"         /* each iOS build's swap record in 27.2's shape (scion-kernel drivers/display/sweetfb) */
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 #include "hakios.sweetfb_present.h"   /* sweetfb_nowait's state machine (scion-kernel drivers/display/sweetfb, fork_copy) */
 #include <sys/hakios.starlte_display_power.h>     /* bsd/dev/starlte_display_power.c: the screen as iOS asked */
@@ -3108,12 +3109,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			ret = kIOReturnBadArgument;
 			break;
 		}
+		/* iOS 27.3 (24C69) moved the record's fields: sfr_normalise() gives swap() 27.2's shape for every build */
 		uint32_t size = (uint32_t)args->structureInputSize;
+		if (sfr_normalise(rec, sizeof(rec), (const uint8_t *)args->structureInput, size) == SFR_REBUILT) {
+			size = SFR_SIZE_24B156;
+		}
 		if (size > sizeof(rec)) {
 			size = sizeof(rec);
 		}
-		bzero(rec, sizeof(rec));
-		memcpy(rec, args->structureInput, size);
 		fFB->swap(rec, size);
 		break;
 	}
