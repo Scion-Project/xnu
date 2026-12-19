@@ -236,7 +236,9 @@ static const char starlte_default_bootargs[] =
      * Not here: bt_module= (the module is read from the chip's OTP when it is not named; one phone names its own to skip
      * that ~9 s wait) and sweetfb_lh= (it must match the device tree's canvas: make-boot-image.sh writes both).
      */
-    "bt_vsc=1 bt_addr_efs=1 sweet_priv_ent=1 wifi_delay=10";
+    "bt_vsc=1 bt_addr_efs=1 sweet_priv_ent=1 wifi_delay=10 "
+    /* TEST KERNEL ONLY (pacing A/B): the two-M3 path armed, nothing moved until kern.hakios.m3off_hold=1 */
+    "m3off=2 processor_exit=1 ocp_guard=1 cpufreq_gov_big_max=2314000 m3off_auto=0";
 
 /* STARLTE_BOOTARGS_ASSEMBLY_BEGIN: from here to ..._END builds on its own too (a host test of the line's assembly). */
 static bool
