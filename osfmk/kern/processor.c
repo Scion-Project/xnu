@@ -171,7 +171,7 @@ TUNABLE(bool, support_bootcpu_shutdown, "support_bootcpu_shutdown", true);
 TUNABLE(bool, support_bootcpu_shutdown, "support_bootcpu_shutdown", false);
 #endif
 
-#if __x86_64__ || XNU_ENABLE_PROCESSOR_EXIT
+#if 1   /* TEST KERNEL ONLY: processor_exit on by default (was __x86_64__ || XNU_ENABLE_PROCESSOR_EXIT) */
 TUNABLE(bool, enable_processor_exit, "processor_exit", true);
 #else
 TUNABLE(bool, enable_processor_exit, "processor_exit", false);

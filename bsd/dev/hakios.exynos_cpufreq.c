@@ -1764,7 +1764,7 @@ static uint64_t m3off_changed, m3off_ui_last;
 static uint32_t m3off_fit, m3off_over;
 static int m3off_event;
 static bool m3off_started;
-static uint32_t m3off_auto = 1;         /* m3off_auto=0: the policy off, only kern.hakios.m3off_test moves cores */
+static uint32_t m3off_auto = 0;         /* m3off_auto=0: the policy off, only kern.hakios.m3off_test moves cores */
 static uint32_t m3off_hold;             /* kern.hakios.m3off_hold=1: cpus 7 and 6 held offline (the stops still apply) */
 static uint32_t m3off_n_off, m3off_n_on, m3off_secs_two;
 static uint64_t m3off_two_since;
