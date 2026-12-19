@@ -183,7 +183,9 @@
  *                            (the default; boot-arg ui_cpu0=), 2 never
  *   kern.hakios.amp=<n>      which cluster each QoS prefers (osfmk/arm64/starlte_amp.c, hakios.amp_policy.h; boot-arg amp=):
  *                            0 symmetric (the default), 1 by QoS, 2 by QoS with default QoS on the A55s. In 1 and 2 every
- *                            A55 is offered and ui_cpu0 stands down; kern.hakios.amp_tgs the thread groups given it
+ *                            A55 is offered and ui_cpu0 stands down; kern.hakios.amp_tgs the thread groups given it;
+ *                            3 by QoS with the interface's thread groups on the M3s
+ *   kern.hakios.amp_e_from, amp_ui_e_from, amp_spill   the QoS modes' line between the clusters (starlte_amp.c, -1 the mode's)
  *
  * Sources (Samsung's kernel for the S9, Scion-Project/android_kernel_samsung_exynos9810, lineage-24.0 at e5906667068e,
  * and Silicium's Resources/DTBs/starlte.dts, the phone's own tree): arch/arm64/boot/dts/exynos/
@@ -1659,6 +1661,34 @@ amp_tgs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 
 	return sysctl_io_number(req, value, sizeof(value), NULL, NULL);
 }
+/* kern.hakios.amp_e_from, amp_ui_e_from, amp_spill: -1 the mode's own (osfmk/arm64/starlte_amp.c's tuning) */
+static int
+amp_tune_sysctl(__unused struct sysctl_oid *oidp, void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t field = (uint32_t)(uintptr_t)arg1, now = starlte_amp_tune_get(field);
+	int value = now == STARLTE_AMP_TUNE_MODE ? -1 : (int)now, error;
+
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value < -1 || !starlte_amp_tune_set(field, value == -1 ? STARLTE_AMP_TUNE_MODE : (uint32_t)value)) {
+		return EINVAL;
+	}
+	say("cpufreq_gov: amp %s=%d\n", field == STARLTE_AMP_TUNE_E_FROM ? "e_from" : field == STARLTE_AMP_TUNE_UI_E_FROM ?
+	    "ui_e_from" : "spill", value);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, amp_e_from, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    (void *)(uintptr_t)STARLTE_AMP_TUNE_E_FROM, 0, amp_tune_sysctl, "I",
+    "the QoS modes: first bucket on the A55s for groups not the interface's (3 default, 4 utility, 5 background, 6 none, -1 the mode's)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, amp_ui_e_from, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    (void *)(uintptr_t)STARLTE_AMP_TUNE_UI_E_FROM, 0, amp_tune_sysctl, "I",
+    "mode 3: first bucket on the A55s for the interface's groups (3-6; -1 the mode's: none)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, amp_spill, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    (void *)(uintptr_t)STARLTE_AMP_TUNE_SPILL, 0, amp_tune_sysctl, "I",
+    "the QoS modes: weight of a spill between the clusters (0-1024; -1 the mode's: 64)");
+
 SYSCTL_PROC(_kern_hakios, OID_AUTO, amp_tgs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     amp_tgs_sysctl, "I", "thread groups given the kern.hakios.amp mode in force");
 
