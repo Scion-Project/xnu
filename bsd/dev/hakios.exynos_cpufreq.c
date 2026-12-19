@@ -179,8 +179,8 @@
  *   m3off_auto=0             with m3off=2: the policy off; only kern.hakios.m3off_test (1-4, 1N, 2N) moves cores
  * At run time (sysctl):
  *   kern.hakios.m3off_hold=1 with m3off=2: cpus 7 and 6 held offline while safe (the policy's conditions, the 75 C stop); 0 back
- *   kern.hakios.ui_cpu0=<n>  cpu0 for unbound threads (hakios.ui_cores.h): 0 offered (the default), 1 not while the interface
- *                            is in use, 2 never
+ *   kern.hakios.ui_cpu0=<n>  cpu0 for unbound threads (hakios.ui_cores.h): 0 offered, 1 not while the interface is in use
+ *                            (the default; boot-arg ui_cpu0=), 2 never
  *
  * Sources (Samsung's kernel for the S9, Scion-Project/android_kernel_samsung_exynos9810, lineage-24.0 at e5906667068e,
  * and Silicium's Resources/DTBs/starlte.dts, the phone's own tree): arch/arm64/boot/dts/exynos/
@@ -1571,7 +1571,7 @@ measure(uint64_t span)
  * The cores offered to the scheduler: cores_set()'s mask (all, less the M3s it parked), less cpu0 while kern.hakios.ui_cpu0
  * says so (hakios.ui_cores.h). Given only when it changed, and only by this file's thread.
  */
-static uint32_t ui_cpu0;                        /* kern.hakios.ui_cpu0: UICORES_OFFERED (0, today), _OFF_IN_USE, _OFF_ALWAYS */
+static uint32_t ui_cpu0 = UICORES_OFF_IN_USE;  /* kern.hakios.ui_cpu0 / ui_cpu0=: UICORES_OFFERED, _OFF_IN_USE, _OFF_ALWAYS */
 static uint32_t rec_parked = ~0u;               /* cores_set()'s mask */
 static uint32_t rec_given;                      /* the mask this file gave last (0: none yet: the boot's own stands) */
 static uint32_t ui_cpu0_seen;                   /* the ui_cpu0 the last look acted on */
@@ -2604,6 +2604,9 @@ hakios_exynos_cpufreq_gov_start(void)
 	}
 	if (PE_parse_boot_argn("gov_policy", &value, sizeof(value)) && value >= 1 && value <= 4) {
 		gov_policy = value;
+	}
+	if (PE_parse_boot_argn("ui_cpu0", &value, sizeof(value)) && value <= UICORES_MODE_MAX) {
+		ui_cpu0 = value;
 	}
 	(void)PE_parse_boot_argn("gov_stat", &gov_stat, sizeof(gov_stat));
 	(void)PE_parse_boot_argn("gov_wake", &gov_wake, sizeof(gov_wake));
