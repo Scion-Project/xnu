@@ -27,6 +27,9 @@ uint32_t starlte_amp_ui_cpu0(uint32_t ui_cpu0);
 #ifdef XNU_KERNEL_PRIVATE
 /* sched_clutch.c, a new thread group's bucket: the processor set it prefers (fallback until the policy is given) */
 uint8_t starlte_amp_home_pset(uint32_t bucket, uint8_t fallback);
+/* machine_thread_group_flags_update(): a thread group's flags changed (the focal app's THREAD_GROUP_FLAGS_UI_APP) */
+struct thread_group;
+void starlte_amp_tg_flags(struct thread_group *tg, uint32_t flags);
 #endif
 __END_DECLS
 

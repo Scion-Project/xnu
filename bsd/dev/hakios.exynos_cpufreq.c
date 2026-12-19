@@ -1644,12 +1644,13 @@ amp_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int a
 	if (value < 0 || !starlte_amp_set((uint32_t)value)) {
 		return EINVAL;
 	}
-	say("cpufreq_gov: amp=%d: %s\n", value, value == 0 ? "symmetric" : value == 1 ? "by QoS" : "by QoS, default QoS on the A55s");
+	say("cpufreq_gov: amp=%d: %s\n", value, value == 0 ? "symmetric" : value == 1 ? "by QoS" : value == 2 ? "by QoS, default QoS on the A55s" :
+	    "by QoS, the interface's thread groups on the M3s");
 	(void)thread_wakeup_prim((event_t)&boost_event, FALSE, THREAD_AWAKENED);       /* the cores offered, now */
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, amp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
-    amp_sysctl, "I", "which cluster each QoS prefers: 0 symmetric, 1 by QoS, 2 by QoS with default QoS on the A55s");
+    amp_sysctl, "I", "which cluster each QoS prefers: 0 symmetric, 1 by QoS, 2 by QoS with default QoS on the A55s, 3 by QoS with the interface on the M3s");
 
 static int
 amp_tgs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)

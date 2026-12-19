@@ -15,7 +15,9 @@
  *   - to every new thread group as it is made (sched_clutch.c, its buckets' first preferred processor set);
  *   - as the edge matrix (spill and steal per bucket, the weight) and the realtime matrix.
  * The modes (boot-arg amp=, kern.hakios.amp): 0 symmetric (the default), 1 by QoS, 2 by QoS with default QoS on the
- * A55s too; hakios.amp_policy.h says what each does. The governor (bsd/dev/hakios.exynos_cpufreq.c) offers the
+ * A55s too, 3 by QoS but the interface's thread groups (the focal app's, flagged THREAD_GROUP_FLAGS_UI_APP while it is
+ * focal, and SpringBoard's and backboardd's, found by process name) wholly on the M3s; hakios.amp_policy.h says what each does. A
+ * group that gains or loses the flag is given its new preferences then (starlte_amp_tg_flags). The governor (bsd/dev/hakios.exynos_cpufreq.c) offers the
  * scheduler its cores through starlte_amp_offer(): in the QoS modes every A55, and kern.hakios.ui_cpu0 stands down.
  *
  * What does not change: the logical CPU numbers (TPIDR_EL0 bits 0-11, which the cache's LSE and FP16 dual-body stubs
@@ -39,10 +41,15 @@
 #include <kern/sched_clutch.h>
 #include <kern/sched_rt.h>
 #include <kern/thread_group.h>
+#include <kern/coalition.h>
+#include <kern/task.h>
+#include <string.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <arm64/starlte_amp.h>
 #include "hakios.amp_policy.h"
+
+extern char *proc_name_address(void *p);
 
 _Static_assert(AMP_BUCKETS == TH_BUCKET_SCHED_MAX, "hakios.amp_policy.h's buckets are XNU's");
 _Static_assert(AMP_BUCKET_FIXPRI == TH_BUCKET_FIXPRI && AMP_BUCKET_FG == TH_BUCKET_SHARE_FG &&
@@ -56,6 +63,7 @@ static uint32_t amp_mode = AMP_MODE_SYMMETRIC;  /* the mode in force */
 static bool amp_ready;                          /* both clusters found and the policy given once */
 static pset_id_t amp_pset[2] = { PSET_ID_INVALID, PSET_ID_INVALID };    /* [AMP_E], [AMP_P] */
 static uint32_t amp_tgs;                        /* thread groups given the mode in force */
+static uint32_t amp_ui_tgs;                     /* of which placed as the interface's (mode 3) */
 
 static uint32_t
 amp_type_of(pset_id_t pset_id)
@@ -95,17 +103,70 @@ amp_give_matrices(uint32_t mode)
 	sched_rt_matrix_set(rt, rt_changed, n);
 }
 
+/*
+ * SpringBoard's and backboardd's thread groups (their jetsam coalitions'), found by process name when a mode is given:
+ * thread groups have no names of their own here. With starlte_amp_lock held.
+ */
+#define AMP_UI_DAEMONS 4
+static uint64_t amp_ui_daemon_tg[AMP_UI_DAEMONS];
+
 static void
-amp_give_tg(void *arg, __unused int index, struct thread_group *tg)
+amp_find_ui_daemons(void)
 {
-	uint32_t mode = *(uint32_t *)arg;
+	task_t task;
+	uint32_t n = 0;
+
+	bzero(amp_ui_daemon_tg, sizeof(amp_ui_daemon_tg));
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, task, task_t, tasks) {
+		void *p = get_bsdtask_info(task);
+		const char *name = p != NULL ? proc_name_address(p) : NULL;
+		if (n < AMP_UI_DAEMONS && name != NULL &&
+		    (strncmp(name, "SpringBoard", 12) == 0 || strncmp(name, "backboardd", 11) == 0)) {
+			amp_ui_daemon_tg[n++] = thread_group_get_id(task_coalition_get_thread_group(task));
+		}
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+}
+
+/* the interface's thread group: the focal app's (XNU flags it while focal), SpringBoard's or backboardd's */
+static bool
+amp_tg_is_ui(struct thread_group *tg, uint32_t flags)
+{
+	uint64_t id = thread_group_get_id(tg);
+
+	if (flags & THREAD_GROUP_FLAGS_UI_APP) {
+		return true;
+	}
+	for (uint32_t i = 0; i < AMP_UI_DAEMONS; i++) {
+		if (amp_ui_daemon_tg[i] != 0 && amp_ui_daemon_tg[i] == id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* with starlte_amp_lock held */
+static void
+amp_give_tg_flags(uint32_t mode, struct thread_group *tg, uint32_t flags)
+{
 	pset_id_t want[TH_BUCKET_SCHED_MAX];
+	bool ui = amp_tg_is_ui(tg, flags);
 
 	for (uint32_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
-		want[bucket] = amp_pset[amp_home(mode, bucket)];
+		want[bucket] = amp_pset[amp_home_tg(mode, ui, bucket)];
 	}
 	sched_edge_tg_preferred_pset_change(tg, want,
 	    SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNING | SCHED_PERFCONTROL_PREFERRED_PSET_MIGRATE_RUNNABLE);
+	if (ui && mode == AMP_MODE_QOS_UI_P) {
+		amp_ui_tgs++;
+	}
+}
+
+static void
+amp_give_tg(void *arg, __unused int index, struct thread_group *tg)
+{
+	amp_give_tg_flags(*(uint32_t *)arg, tg, thread_group_get_flags(tg));
 	amp_tgs++;
 }
 
@@ -116,11 +177,14 @@ amp_give(uint32_t mode)
 	os_atomic_store(&amp_mode, mode, release);
 	amp_give_matrices(mode);
 	amp_tgs = 0;
+	amp_ui_tgs = 0;
+	amp_find_ui_daemons();
 	thread_group_foreach(amp_give_tg, &mode);
-	printf("STARLTE AMP: mode %u (%s): E pset %u (cpus %#llx), P pset %u (cpus %#llx), %u thread groups\n", mode,
-	    mode == AMP_MODE_QOS ? "by QoS" : mode == AMP_MODE_QOS_DEFAULT_E ? "by QoS, default on E" : "symmetric",
+	printf("STARLTE AMP: mode %u (%s): E pset %u (cpus %#llx), P pset %u (cpus %#llx), %u thread groups (%u interface)\n",
+	    mode, mode == AMP_MODE_QOS ? "by QoS" : mode == AMP_MODE_QOS_DEFAULT_E ? "by QoS, default on E" :
+	    mode == AMP_MODE_QOS_UI_P ? "by QoS, interface on P" : "symmetric",
 	    amp_pset[AMP_E], (unsigned long long)pset_for_id(amp_pset[AMP_E])->cpu_bitmask,
-	    amp_pset[AMP_P], (unsigned long long)pset_for_id(amp_pset[AMP_P])->cpu_bitmask, amp_tgs);
+	    amp_pset[AMP_P], (unsigned long long)pset_for_id(amp_pset[AMP_P])->cpu_bitmask, amp_tgs, amp_ui_tgs);
 }
 
 void
@@ -185,6 +249,27 @@ uint32_t
 starlte_amp_ui_cpu0(uint32_t ui_cpu0)
 {
 	return amp_ui_cpu0(starlte_amp_mode(), ui_cpu0);
+}
+
+/*
+ * Called with the thread group flags lock held (thread_group_set_flags_locked), from paths that may hold other locks
+ * (tasks_threads_lock among them, which amp_give takes inside starlte_amp_lock): so only try. When a mode change holds
+ * the lock, its walk gives this group the preferences its new flags call for, unless the walk has passed it already;
+ * then the group keeps the previous ones until its next flag change.
+ */
+void
+starlte_amp_tg_flags(struct thread_group *tg, uint32_t flags)
+{
+	if (!os_atomic_load(&amp_ready, acquire) || starlte_amp_mode() != AMP_MODE_QOS_UI_P) {
+		return;
+	}
+	if (!lck_mtx_try_lock(&starlte_amp_lock)) {
+		return;
+	}
+	if (amp_mode == AMP_MODE_QOS_UI_P) {
+		amp_give_tg_flags(amp_mode, tg, flags);
+	}
+	lck_mtx_unlock(&starlte_amp_lock);
 }
 
 uint8_t
