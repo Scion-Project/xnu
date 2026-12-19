@@ -561,13 +561,21 @@ static uint32_t sweet_fb_nowait;
 #endif
 static uint32_t sweet_fb_relbuf_sent;
 /*
- * boot-arg sweetfb_frameinfo=N (off by default; NOT run on a phone when written, 18 Nov 2026): IOMFB's frame info
- * (docs/ios27/PRESENT.md, "Frame info"; the keys and the message in hakios.sweetfb_frameinfo.h). N's bits offer keys:
- * 1 Presentation_time (when the present of a swap finished), 2 Last_Fence_or_Event_Time (when its GPU chains were seen
- * done, STARLTE only). Selector 74 lists them, 73 takes a client's mask, and each shown swap goes to every client that
- * asked as notification type 3. Without it: no key (selector 74 answers a count of 0, as before) and nothing sent.
+ * boot-arg sweetfb_frameinfo=N (1 by default on STARLTE, 0 elsewhere; see hakios.sweetfb_frameinfo.h): IOMFB's
+ * frame info. N's bits offer keys: 1 Presentation_time, 2 Last_Fence_or_Event_Time (STARLTE only). Selector 74 lists
+ * them, 73 takes a client's mask, and each shown swap goes to every client that asked as notification type 3.
  */
-static uint32_t sweet_fb_fi, sweet_fb_fi_sent;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+extern "C" uint32_t sweet_fb_fi, sweet_fb_fi_when, sweet_fb_phase_on;
+extern "C" int32_t sweet_fb_fi_shift_us;
+extern "C" uint64_t sweet_fb_phase_bins[16], sweet_fb_phase_replaced, sweet_fb_phase_fi, sweet_fb_phase_ticks;
+static uint64_t sweet_fb_last_tick;             /* due time of the last refresh tick (mach_absolute_time) */
+static uint64_t sweet_fb_tick_due;              /* sweetspeed&1024: the due time of the next tick */
+#else
+static uint32_t sweet_fb_fi;
+static const uint32_t sweet_fb_fi_when = 0;
+#endif
+static uint32_t sweet_fb_fi_sent;
 /*
  * sweetfb_cav=1 (default off): CoreAnimation pacing aids for iOS 27.
  * iOS 27 backboardd does not pace on IOMFB vsync (type 5) or FrameInfo (type 3): IOMFBServer
@@ -976,12 +984,17 @@ AppleCLCD::start(IOService *provider)
 		}
 	}
 	PE_parse_boot_argn("sweetfb_relbuf", &sweet_fb_relbuf, sizeof(sweet_fb_relbuf));
-	if (PE_parse_boot_argn("sweetfb_frameinfo", &sweet_fb_fi, sizeof(sweet_fb_fi))) {
+	PE_parse_boot_argn("sweetfb_frameinfo", &sweet_fb_fi, sizeof(sweet_fb_fi));
 #if !defined(ARM64_BOARD_CONFIG_STARLTE)
-		sweet_fb_fi &= ~(1u << SFI_KEY_FENCE);  /* no GPU completion time known here */
+	sweet_fb_fi &= ~(1u << SFI_KEY_FENCE);  /* no GPU completion time known here */
 #endif
-		sweet_fb_fi = sfi_on(sweet_fb_fi);
+	sweet_fb_fi = sfi_on(sweet_fb_fi);
+	if (sweet_fb_fi != 0) {
 		IOLog("SWEET FB: sweetfb_frameinfo=%u: frame info offered, %u key(s)\n", sweet_fb_fi, sfi_count(sweet_fb_fi));
+	} else {
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+		IOLog("SWEET FB: sweetfb_frameinfo=0: frame info off\n");
+#endif
 	}
 	PE_parse_boot_argn("sweetfb_prof", &sweet_fb_prof, sizeof(sweet_fb_prof));
 	PE_parse_boot_argn("sweetfb_trace", &sweet_fb_trace, sizeof(sweet_fb_trace));
@@ -1077,6 +1090,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	AppleCLCD *fb = (AppleCLCD *)owner;
 	uint64_t now = mach_absolute_time();
 	uint64_t count = ++fb->fVsyncCount;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	uint64_t due = sweet_fb_tick_due != 0 && sweet_fb_tick_due <= now ? sweet_fb_tick_due : now;
+	__atomic_store_n(&sweet_fb_last_tick, due, __ATOMIC_RELEASE);
+	if (sweet_fb_phase_on) {
+		(void)__atomic_add_fetch(&sweet_fb_phase_ticks, 1, __ATOMIC_RELAXED);
+	}
+#endif
 	if (sweet_fb_cav && (count % 60) == 0) {
 		uint32_t n = __atomic_exchange_n(&sweet_fb_cav_swaps, 0, __ATOMIC_RELAXED);
 		IOLog("SWEET FB CAV: %u swaps/s, CA power %s\n", n,
@@ -1333,7 +1353,19 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		sweet_fb_trace_event('P', 0);
 #endif
 		if (sweet_fb_fi) {
-			fb->frameInfo(sweet_fb_swap_id(rec), mach_continuous_time(), fi_fence);
+			uint64_t presented = mach_continuous_time();
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+			if (sweet_fb_fi_when == 1) {
+				presented = due + (presented - mach_absolute_time());
+				int32_t shift = __atomic_load_n(&sweet_fb_fi_shift_us, __ATOMIC_RELAXED);
+				if (shift != 0) {
+					uint64_t by;
+					nanoseconds_to_absolutetime((uint64_t)(shift < 0 ? -(int64_t)shift : shift) * 1000ULL, &by);
+					presented = shift < 0 ? presented - by : presented + by;
+				}
+			}
+#endif
+			fb->frameInfo(sweet_fb_swap_id(rec), presented, fi_fence);
 		}
 		if (sweet_fb_relbuf) {
 			fb->relbuf(sweet_fb_swap_id(rec));
@@ -1496,6 +1528,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		while (next <= t + interval / 8) {
 			next += interval;
 		}
+		sweet_fb_tick_due = next;
 		sender->wakeAtTime(kIOTimeOptionsWithLeeway, next, 0);
 		return;
 	}
@@ -1539,6 +1572,11 @@ AppleCLCD::frameInfo(uint32_t swapId, uint64_t presented, uint64_t fence)
 		}
 	}
 	IOLockUnlock(fLock);
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (sent != 0 && sweet_fb_phase_on) {
+		(void)__atomic_add_fetch(&sweet_fb_phase_fi, 1, __ATOMIC_RELAXED);
+	}
+#endif
 	if (sent != 0 && (++sweet_fb_fi_sent <= 3 || (sweet_fb_fi_sent % 1000) == 0)) {
 		IOLog("SWEET FB: frame info for swap %u: mask %#llx, %u values (%u sent)\n", swapId, said, sent - 2,
 		    sweet_fb_fi_sent);
@@ -1749,6 +1787,17 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 #endif
 	sweet_fb_trace_event('R', sweet_fb_swap_id(rec));
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (sweet_fb_phase_on) {
+		static uint64_t refresh;
+		uint64_t lt = __atomic_load_n(&sweet_fb_last_tick, __ATOMIC_ACQUIRE), r = mach_absolute_time();
+		if (refresh == 0) {
+			nanoseconds_to_absolutetime(16666667ULL, &refresh);
+		}
+		if (lt != 0 && r >= lt) {
+			uint64_t bin = (r - lt) * 16 / refresh;
+			(void)__atomic_add_fetch(&sweet_fb_phase_bins[bin > 15 ? 15 : bin], 1, __ATOMIC_RELAXED);
+		}
+	}
 	__atomic_store_n(&sweet_fb_dp.last_swap, sweet_fb_swap_id(rec), __ATOMIC_RELAXED);
 	if (sweet_fb_dpp_want || sweet_fb_dp.tried) {
 		/* (one window server: its swaps do not race each other) */
@@ -1800,6 +1849,11 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 	}
 #endif
 	uint32_t replaced = fDirty ? sweet_fb_swap_id(fPending) : 0;
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	if (replaced != 0 && sweet_fb_phase_on) {
+		(void)__atomic_add_fetch(&sweet_fb_phase_replaced, 1, __ATOMIC_RELAXED);
+	}
+#endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	if (sweet_fb_nowait) {
 		(void)sfp_swap(&fPres, sweet_fb_swap_id(rec), seq);
