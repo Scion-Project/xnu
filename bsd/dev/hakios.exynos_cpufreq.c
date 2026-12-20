@@ -142,8 +142,8 @@
  *   cpufreq_gov_lit_min=<kHz>, cpufreq_gov_big_min=<kHz>   the floors (at least 455000 and 650000)
  *   gov_off_big_min=<kHz>    with the screen off (iOS's request, bsd/dev/starlte_display_power.c) for gov_off_after_s=
  *                            seconds (10), the M3s' floor lowered to this (650000 at least; never raised), and frames
- *                            boost nothing (0, or none: the screen changes nothing; docs/ios27/SLEEP.md stage 1)
- *   gov_off_ms=<ms>          the window while the screen is off and no boost holds (40 to 1000; 0, or none: as on)
+ *                            boost nothing (650000 if not given; 0: the screen changes nothing; docs/ios27/SLEEP.md stage 1)
+ *   gov_off_ms=<ms>          the window while the screen is off and no boost holds (40 to 1000; 200 if not given; 0: as on)
  *   gov_off_after_s=<s>      how long the screen is off before gov_off_big_min= holds (10; at most 3600)
  *   gov_off_log=<s>          with the screen off for 10 s: the summary line this often instead of cpufreq_gov_log= (never
  *                            more often; at most 3600; 0, or none: as with the screen on; hakios.quiet_diag.h)
@@ -356,7 +356,7 @@ static int boost_event;
 static uint32_t gov_policy = 1;
 /* the screen off (docs/ios27/SLEEP.md stage 1; hakios.screen_off.h has the rules): gov_off_big_min=, gov_off_ms=,
  * gov_off_after_s=; 0 or none: nothing changes with the screen */
-static uint32_t off_big_min, off_window_ms, off_after_s = SOFF_AFTER_S_DEFAULT;
+static uint32_t off_big_min = 650000, off_window_ms = 200, off_after_s = SOFF_AFTER_S_DEFAULT;
 static bool off_said;                   /* this file's thread: the screen-off rules said in force */
 /* nobody using the phone (hakios.idle_big.h has the rules): gov_idle_big_min=, gov_idle_after_ms=, gov_off_park=; 0 or
  * none: nothing changes. The rest is this file's thread's. */
