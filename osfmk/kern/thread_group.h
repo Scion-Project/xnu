@@ -166,6 +166,12 @@ void thread_set_preadopt_thread_group(thread_t t, struct thread_group *tg);
 
 void             thread_resolve_and_enforce_thread_group_hierarchy_if_needed(thread_t t);
 
+#if KERNEL
+struct thread_group *native_task_get_isolated_thread_group(task_t task);
+void            native_task_release_isolated_thread_group(task_t task);
+void            native_task_isolate_thread_group(task_t task, const char *name);
+#endif /* KERNEL */
+
 #if XNU_KERNEL_PRIVATE
 void            thread_group_vm_add(void);
 #endif

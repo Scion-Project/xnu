@@ -479,6 +479,32 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
  */
 #define EXECUTABLE_KEY "executable_path="
 
+#if CONFIG_THREAD_GROUPS
+static const char *
+native_connectivity_tg_exec_name(const char *path)
+{
+	if (path == NULL) {
+		return NULL;
+	}
+	const char *base = path;
+	for (const char *p = path; *p != '\0'; p++) {
+		if (*p == '/') {
+			base = p + 1;
+		}
+	}
+	static const char *const kNames[] = {
+		"airportd", "wifid", "bluetoothd", "sharingd",
+		"wifip2pd", "mDNSResponder", "configd", "coreaudiod",
+	};
+	for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
+		if (strcmp(base, kNames[i]) == 0) {
+			return kNames[i];
+		}
+	}
+	return NULL;
+}
+#endif /* CONFIG_THREAD_GROUPS */
+
 /*
  * exec_save_path
  *
@@ -5582,6 +5608,15 @@ bad:
 		    psa->psa_darwin_role, &port_actions);
 	}
 
+#if CONFIG_THREAD_GROUPS
+	if (error == 0 && imgp->ip_new_thread != THREAD_NULL) {
+		const char *conn_tg = native_connectivity_tg_exec_name(p->p_name);
+		if (conn_tg != NULL) {
+			native_task_isolate_thread_group(get_threadtask(imgp->ip_new_thread), conn_tg);
+		}
+	}
+#endif /* CONFIG_THREAD_GROUPS */
+
 	/* Transfer the turnstile watchport boost to new task if in exec */
 	if (error == 0 && !spawn_no_exec) {
 		task_transfer_turnstile_watchports(old_task, new_task, imgp->ip_new_thread);
@@ -6436,6 +6471,15 @@ exit_with_error:
 		if (imgp->ip_new_thread) {
 			task_clear_return_wait(get_threadtask(imgp->ip_new_thread), TCRW_CLEAR_INITIAL_WAIT);
 		}
+
+#if CONFIG_THREAD_GROUPS
+		if (!error && imgp->ip_new_thread != THREAD_NULL) {
+			const char *conn_tg = native_connectivity_tg_exec_name(p->p_name);
+			if (conn_tg != NULL) {
+				native_task_isolate_thread_group(get_threadtask(imgp->ip_new_thread), conn_tg);
+			}
+		}
+#endif /* CONFIG_THREAD_GROUPS */
 
 		/* Transfer the watchport boost to new task */
 		if (!error) {
