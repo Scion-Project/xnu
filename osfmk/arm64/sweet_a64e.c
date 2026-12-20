@@ -1271,8 +1271,16 @@ sweet_a64e_emulate_inner(arm_saved_state_t *ss, uint32_t w)
  * sweetucache (sweet_ucache.h): clear SCTLR_EL1.UCI on this core when it should trap EL0's cache maintenance. Called
  * from cpu_init() (boot and every core start) and arm_init_idle_cpu() (a core back from power-down starts with the
  * default SCTLR). 1 = the M3s (MIDR implementer 0x53), 2 = every core.
+ *
+ * Why it stays off unless asked for (20 December 2026, phone 2, iOS 27.2): SCTLR_EL1.UCI covers DC CVAC and DC CIVAC
+ * with IC IVAU, and the Metal driver cleans every buffer it hands the GPU with DC CIVAC from EL0. With the trap on
+ * every core the compositor's cache sync went from 1.2 ms a frame to 43-49 ms (4258 KiB a frame, about 0.65 us a
+ * trapped line; 296,000 traps a second, 86 million in four minutes) and the screen from 60 frames a second to 19.
+ * The same day it took sapd-ios's emulator from 80 stale-code traps on the M3s to none. So it wants to be on for the
+ * threads of a process that writes code (one with a MAP_JIT mapping), switched with the thread, not on for a core.
+ * kern.sweet_ucache_abs is the time spent in the work (mach_absolute_time units), to see the cost at a glance.
  */
-uint64_t sweet_ucache_ops[4], sweet_ucache_faults;
+uint64_t sweet_ucache_ops[4], sweet_ucache_faults, sweet_ucache_abs;
 static uint32_t sweet_ucache_mode = 0xffffffff;
 
 void
@@ -1306,12 +1314,14 @@ sweet_ucache_emulate(arm_saved_state_t *ss, uint64_t esr, uint64_t *fault_addr)
 	}
 	uint64_t va = reg_get(ss, rt, false);
 	uint64_t start = va & ~(uint64_t)(SWEET_UCACHE_GRANULE - 1);
+	uint64_t from = mach_absolute_time();
 	if (sweet_copy_ucache((user_addr_t)start, op, sweet_ucache_step(__builtin_arm_rsr64("CTR_EL0"))) != 0) {
 		sweet_ucache_faults++;
 		*fault_addr = va;
 		return -1;
 	}
 	sweet_ucache_ops[op]++;
+	sweet_ucache_abs += mach_absolute_time() - from;       /* the work alone: the trap's entry and return are not in it */
 	set_saved_state_pc(ss, get_saved_state_pc(ss) + 4);
 	return 1;
 }

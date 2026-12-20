@@ -502,6 +502,8 @@ SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_dc_cvau, CTLFLAG_RD | CTLFLAG_LOCKED |
 SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_dc_cvac, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_ops[2], "");
 SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_dc_civac, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_ops[3], "");
 SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_faults, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_faults, "");
+extern uint64_t sweet_ucache_abs;
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_abs, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_abs, "");
 
 #endif /* ARM64_BOARD_CONFIG_STARLTE */
 
