@@ -217,14 +217,14 @@ extern "C" void hakios_display_power(int on);
 static GenericARMCPU ** gCPUList;               /* GenericARMPE::start()'s cpus[], by cpu number */
 static uint32_t gPanelSleep, gSleepCores, gSleepCoresAfter = 10;
 /*
- * sleep_cores_keep=MPIDR: a core of the cluster that stays (~0: none). The Galaxy Note9's default: 0x100, its first M3, as
+ * sleep_cores_keep=MPIDR: a core of the cluster that stays (~0: none). The Exynos 9810's default: 0x100, its first M3, as
  * Samsung's hotplug takes only cpus 5-7 down (fast_hp_cpus) and Scion-Project/xnu#67 never cpu 4.
  */
 static uint32_t gSleepKeepMpidr = ~0u;
 /*
  * sleep_cores_aff1=N: the cluster to take, by its MPIDR's Aff1, for a device tree without cluster-type (every core
- * CLUSTER_TYPE_SMP: round 27 on the Note9 took no core at all). The Note9's default: 1, its M3s (0x100-0x103; its A55s
- * are 0x0-0x3).
+ * CLUSTER_TYPE_SMP: round 27 on the Note9 took no core at all). The Exynos 9810's default: 1, its M3s (0x100-0x103; its
+ * A55s are 0x0-0x3).
  */
 static uint32_t gSleepAff1 = ~0u;
 extern "C" uint32_t hakios_m3_power(void);
@@ -330,14 +330,21 @@ screenPowerInit(void)
 {
 	PE_parse_boot_argn("panel_sleep", &gPanelSleep, sizeof(gPanelSleep));
 	{
-		/* the Galaxy Note9: sleep_cores=1 and its first M3 kept, by default (its boot line has no room; sleep_cores=0 turns it off) */
+		/*
+		 * The Exynos 9810's phones (the Galaxy S9, S9+ and Note9): sleep_cores=1 by default, the M3s by their cluster's Aff1
+		 * and the first one kept, as measured on the Note9 (sleep_cores=0 turns it off). The M3s' PMU sequences around
+		 * CPU_OFF and CPU_ON are scion-kernel's drivers/soc/exynos/hakios.exynos_m3.c.
+		 */
+		static const char * const exynos9810_boards[] = { "starlte", "star2lte", "crownlte" };
 		char platform[24] = "";
 
 		(void)PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform));
-		if (strcmp(platform, "crownlte") == 0) {
-			gSleepCores = 1;
-			gSleepKeepMpidr = 0x100;
-			gSleepAff1 = 1;
+		for (size_t i = 0; i < sizeof(exynos9810_boards) / sizeof(exynos9810_boards[0]); i++) {
+			if (strcmp(platform, exynos9810_boards[i]) == 0) {
+				gSleepCores = 1;
+				gSleepKeepMpidr = 0x100;
+				gSleepAff1 = 1;
+			}
 		}
 	}
 	PE_parse_boot_argn("sleep_cores", &gSleepCores, sizeof(gSleepCores));
