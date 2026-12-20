@@ -69,6 +69,19 @@ char *proc_name_address(void *p);
 #include <kperf/kperf.h>
 
 #include <kern/host.h>
+#include <pexpert/pexpert.h>
+
+static int
+native_ktrace_bg_allowed(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		unsigned enabled = 0;
+		PE_parse_boot_argn("ktrace-bg", &enabled, sizeof(enabled));
+		cached = (enabled != 0) ? 1 : 0;
+	}
+	return cached;
+}
 
 #define KTRACE_ALLOW_ENTITLEMENT "com.apple.private.ktrace-allow"
 
@@ -247,6 +260,13 @@ ktrace_promote_background(void)
 {
 	assert(ktrace_state != KTRACE_STATE_BG);
 
+	if (!native_ktrace_bg_allowed()) {
+		should_notify_on_init = false;
+		ktrace_release_ownership();
+		ktrace_state = KTRACE_STATE_OFF;
+		return;
+	}
+
 	os_log(OS_LOG_DEFAULT, "ktrace: promoting background tool");
 
 	/*
@@ -416,6 +436,14 @@ ktrace_init_background(void)
 
 	if ((err = priv_check_cred(kauth_cred_get(), PRIV_KTRACE_BACKGROUND, 0))) {
 		return err;
+	}
+
+	if (!native_ktrace_bg_allowed()) {
+		should_notify_on_init = false;
+		proc_t p = current_proc();
+		ktrace_bg_unique_id = proc_uniqueid(p);
+		ktrace_bg_pid = proc_pid(p);
+		return 0;
 	}
 
 	/*
