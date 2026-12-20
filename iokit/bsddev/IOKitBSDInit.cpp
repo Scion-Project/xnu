@@ -880,9 +880,10 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		starlte_smp_probe();       /* boot-arg starsmpprobe=1 */
 		/* Mali-G72 read-only probe (bsd/dev/starlte_gpu.c), boot-arg stargpu=0 off. */
 		starlte_gpu_probe();
-		/* Boot-arg mfc=N (1-5): the video codec block (bsd/dev/starlte_mfc.c): 1 a read-only look, 2 the block on, 3 its
-		 * firmware read from VENDOR and started; then bsd/dev/starlte_mfc_dec.c: 4 a decode self-test, 5 /dev/hakios-mfc
-		 * (H.264 into a client's surfaces). Off: nothing mapped, nothing read. */
+		/* The video codec block (bsd/dev/starlte_mfc.c, starlte_mfc_dec.c), one switch: boot-arg mfc=1, or by default a
+		 * boot line that inserts the decoder library (hakios_mfc_wanted()). On: a look that writes nothing, and
+		 * /dev/hakios-mfc; the block is switched on and its firmware started when the device is first opened (H.264 and
+		 * HEVC into a client's surfaces). Off: nothing mapped, nothing read, no device. */
 		starlte_mfc_init();
 	}
 	{

@@ -210,37 +210,33 @@ sweet_surface_put(SweetSurface *s)
 }
 
 /*
- * Frames for the Galaxy S9's video codec block (bsd/dev/starlte_mfc.c, boot-arg mfc=5; nothing of this happens
- * without it). The block's addresses are 32 bits wide and physical, and it writes a decoded picture straight into
+ * Frames for the Galaxy S9's video codec block (bsd/dev/starlte_mfc.c; nothing of this happens unless its one switch
+ * is on: hakios_mfc_wanted(), osfmk/vm/vm_resident.c). The block's addresses are 32 bits wide and physical, and it writes a decoded picture straight into
  * the frame it was given, so a frame is one piece of memory below 4 GB. A client asks for one with the IOSurface
  * property HAKIOS_MFC_FRAME_KEY on a two-plane surface (the decoder library's pixel-buffer pool does). When no such
  * piece is to be had the surface is an ordinary one, which the driver will not take: that video is decoded in
  * software. At most SWEET_SURFACE_LOW_MAX bytes of them at once, whoever asks.
  *
  * Where such memory comes from. All of this phone's RAM below 4 GB is beside XNU's page array (the low bank, given to
- * the VM as extra RAM), and the VM hands out a piece of it only on a kernel booted with lowmem=1 (osfmk/vm/vm_resident.c,
- * vm_page_find_contiguous). Without lowmem=1 IOKit gives nothing below 4 GB, and says so: mfc=4's second pass then
- * reports no memory, mfc=5 makes no device, and video stays in software. So the hardware path needs both: lowmem=1 mfc=5.
+ * the VM as extra RAM), and the VM hands out a piece of it only with lowmem on (osfmk/vm/vm_resident.c,
+ * vm_page_find_contiguous), which the block's switch brings with it unless the line says lowmem=0. With lowmem=0 IOKit
+ * gives nothing below 4 GB, and says so: the block's self-test then reports no memory, no frame is to be had, and video
+ * stays in software.
  *
  * When. The VM has a piece of a frame's size below 4 GB only early in boot: minutes later the low bank is too broken up
  * by wired pages (phone 2, 13 Dec 2026: four minutes after boot 1 MB in one piece was had, 2 MB and 4 MB were not). So
- * under mfc=5 this driver takes the frames' pool when it starts (hakios.mfc_session.h: MFC_POOL_PIECES pieces of
- * MFC_POOL_PIECE bytes, 56 MB, the price of mfc=5) and a frame that fits a piece gets one of them, zeroed; any other
+ * with the switch on this driver takes the frames' pool when it starts (hakios.mfc_session.h: MFC_POOL_PIECES pieces of
+ * MFC_POOL_PIECE bytes, 56 MB, the price of the switch) and a frame that fits a piece gets one of them, zeroed; any other
  * frame is asked of the VM there and then, as before. A piece is the pool's for good: a frame's surface holds one more
  * reference, and a piece that comes back with a reference besides those two (somebody still maps it) leaves the pool.
  * (The other ways were weighed in docs/ios27/VIDEO.md of scion-kernel: a carve-out in the device tree costs its RAM
- * with mfc=5 off too, copying out of the 32 MB window costs the CPU time the block is there to save and cannot hold
+ * with the switch off too, copying out of the 32 MB window costs the CPU time the block is there to save and cannot hold
  * 1080p's frames, and the block's SysMMUs, which would lift the limit and give the pool's RAM back, are the next step.)
  */
 static bool
 sweet_mfc_frames_wanted(void)
 {
-	static int wanted = -1;
-	if (wanted < 0) {
-		uint32_t steps = 0;
-		wanted = PE_parse_boot_argn("mfc", &steps, sizeof(steps)) && steps >= 5;
-	}
-	return wanted > 0;
+	return hakios_mfc_wanted();
 }
 
 #define SWEET_MFC_POOL_MAX      32
@@ -248,7 +244,7 @@ static IOBufferMemoryDescriptor *sweet_mfc_pool[SWEET_MFC_POOL_MAX];
 static IOLock *sweet_mfc_pool_lock;
 static uint32_t sweet_mfc_pool_told;
 
-/* at the root's start, under mfc=5 only: the pieces, each one piece below 4 GB (IOKit gives no other, or none) */
+/* at the root's start, with the video codec block's switch on only: the pieces, each one piece below 4 GB (IOKit gives no other, or none) */
 static void
 sweet_mfc_pool_start(void)
 {
@@ -274,8 +270,8 @@ sweet_mfc_pool_start(void)
 	IOLockLock(sweet_mfc_pool_lock);
 	starlte_mfc_pool_set(had);
 	IOLockUnlock(sweet_mfc_pool_lock);
-	IOLog("SWEET SURF: mfc=5: the frames' pool: %u of %u pieces of %u KB below 4 GB (the first at %#llx)%s\n", had, want,
-	    each >> 10, first, had < want ? ": the VM had no more (lowmem=1 on the line?); larger video stays in software" : "");
+	IOLog("SWEET SURF: video codec: the frames' pool: %u of %u pieces of %u KB below 4 GB (the first at %#llx)%s\n", had, want,
+	    each >> 10, first, had < want ? ": the VM had no more (lowmem=0 on the line?); larger video stays in software" : "");
 }
 
 static IOBufferMemoryDescriptor *
@@ -317,7 +313,7 @@ sweet_mfc_pool_back(IOMemoryDescriptor *memory)
 				sweet_mfc_pool[i] = NULL;
 				memory->release();              /* the pool's: the piece is freed when the last mapping goes */
 				if (sweet_mfc_pool_told++ < 8) {
-					IOLog("SWEET SURF: mfc=5: piece %u of the frames' pool came back still mapped: out of the pool "
+					IOLog("SWEET SURF: video codec: piece %u of the frames' pool came back still mapped: out of the pool "
 					    "(%u are left free)\n", i, starlte_mfc_pool_free());
 				}
 			}
@@ -761,7 +757,7 @@ sweet_surface_client_remove(IOSurfaceRootUserClient *c)
 	IOLockUnlock(sweet_surface_clients_lock);
 }
 
-/* this client's surfaces: [0] how many, [1] their KB, [2] of them video codec frames (mfc=5), [3] mapped more than once */
+/* this client's surfaces: [0] how many, [1] their KB, [2] of them video codec frames, [3] mapped more than once */
 void
 IOSurfaceRootUserClient::census(uint32_t counts[4])
 {
@@ -1667,7 +1663,7 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
  * The video codec block's driver's view of a frame (sys/hakios.starlte_mfc.h). sweet_mfc_frame: surface `id` as a frame,
  * held (the surface and its memory stay until sweet_mfc_frame_done, whatever its clients do), with where its two planes
  * are in physical memory and how much room each has. 0; ENOENT no such surface; EINVAL not a frame (not made with the
- * property, or made without mfc=5, or no two planes inside it); ENOMEM its memory is not one piece below 4 GB (it
+ * property, or made with the block's switch off, or no two planes inside it); ENOMEM its memory is not one piece below 4 GB (it
  * cannot be: checked all the same, since the block would write wherever it is told).
  */
 int
@@ -1724,7 +1720,7 @@ sweet_mfc_frame_done(void *hold)
 	((SweetSurface *)hold)->release();
 }
 
-/* the driver's self-test (mfc=4): memory of the kind a frame's is, with no surface around it */
+/* the driver's self-test: memory of the kind a frame's is, with no surface around it */
 void *
 sweet_mfc_test_memory(uint32_t bytes, uint8_t **memory, uint64_t *at)
 {

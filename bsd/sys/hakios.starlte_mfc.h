@@ -1,28 +1,37 @@
 /*
- * Galaxy S9 (STARLTE) Exynos video codec block, bsd/dev/starlte_mfc.c (mfc=N; off without it).
+ * Galaxy S9 (STARLTE) Exynos video codec block, bsd/dev/starlte_mfc.c and starlte_mfc_dec.c (off unless
+ * hakios_mfc_wanted()).
  */
 #ifndef _SYS_HAKIOS_STARLTE_MFC_H_
 #define _SYS_HAKIOS_STARLTE_MFC_H_
 
 #include <sys/cdefs.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 __BEGIN_DECLS
 
-void starlte_mfc_init(void);            /* boot-arg mfc=1 to 5: a look, the block on, its firmware started, a self-test, the device */
+/*
+ * The one switch (osfmk/vm/vm_resident.c): boot-arg mfc=1 on, mfc=0 off; absent: on when the boot line's sweetinject=
+ * names the decoder library, /usr/lib/mfc27.dylib. With it go the device, the frames' pool and memory below 4 GB.
+ */
+bool hakios_mfc_wanted(void);
 
-/* stage 2 (bsd/dev/starlte_mfc_dec.c): decoding, over a firmware that runs. `sessions`: the part of the window a session may use. */
+void starlte_mfc_init(void);            /* at boot, when wanted: a look that writes nothing, and /dev/hakios-mfc */
+
+/* for bsd/dev/starlte_mfc_dec.c: the block over a firmware that runs. `sessions`: the part of the window a session may use. */
 struct starlte_mfc_block {
 	volatile uint8_t *regs;         /* the block's registers */
 	uint8_t *window;                /* the window, mapped write-combined */
 	uint64_t window_at, window_bytes;
 	uint32_t sessions, sessions_bytes;
 };
-void starlte_mfc_decoder(const struct starlte_mfc_block *block, uint32_t steps);
+const struct starlte_mfc_block *starlte_mfc_start(void);       /* the block on, its firmware started: once, by the decoder; NULL: failed */
+void starlte_mfc_decoder_init(void);                            /* the device, at boot */
 
 /*
  * A client's IOSurface as a frame the block decodes into (iokit/Kernel/arm/SweetSurface.cpp): made with the property
- * HAKIOS_MFC_FRAME_KEY under mfc=5, its memory one piece below 4 GB.
+ * HAKIOS_MFC_FRAME_KEY when hakios_mfc_wanted(), its memory one piece below 4 GB.
  */
 #define HAKIOS_MFC_FRAME_KEY    "HakiosMFCFrame"
 struct sweet_mfc_frame {
@@ -43,7 +52,7 @@ void sweet_mfc_test_memory_free(void *handle);
 
 /*
  * The frames' pool (hakios.mfc_session.h; kept in bsd/dev/starlte_mfc_dec.c): pieces of memory below 4 GB the surfaces'
- * driver takes when it starts under mfc=5, because minutes after boot the VM has no piece of a frame's size there.
+ * driver takes when it starts (when hakios_mfc_wanted()), because minutes after boot the VM has no piece of a frame's size there.
  * The surfaces' driver holds its own lock around these.
  */
 uint32_t starlte_mfc_pool_piece(uint32_t *pieces);      /* a piece's bytes, and how many pieces to ask for */

@@ -1,19 +1,25 @@
 /*
- * STARLTE (Galaxy S9) iOS 27 line: the Exynos 9810's video codec block, stage 2: H.264 decoded. bsd/dev/starlte_mfc.c
- * (stage 1) switches the block on and starts its firmware; with boot-arg mfc=4 or 5 it then hands the block to this
- * file. Off without them: mfc absent, or 1 to 3, and nothing here runs.
+ * STARLTE (Galaxy S9) iOS 27 line: the Exynos 9810's video codec block as a decoder: /dev/hakios-mfc
+ * (drivers/media/mfc/hakios.mfc_dev.h of scion-kernel), H.264 and HEVC decoded into a client's IOSurfaces. One client
+ * at a time: the decoder library in videocodecd (tools/ios27/video/mfc27.c). Nothing here runs unless the block's one
+ * switch is on (hakios_mfc_wanted(); bsd/dev/starlte_mfc.c, which finds the block and starts its firmware).
  *
- *   mfc=4  a self-test and nothing else: the 16.5 line's test stream (six frames of H.264 baseline, 176 x 144, x264 over
- *          ffmpeg's test pattern; drivers/media/mfc/hakios.exynos_mfc_test.h of scion-kernel) decoded twice and each
- *          frame's CRC compared with what ffmpeg decodes: once with the frames in the block's own memory window, once
- *          with the frames in XNU's memory (one piece each, below 4 GB), which is where a client's frames are. iOS is
- *          told of no decoder.
- *   mfc=5  4, and when both passes are right, /dev/hakios-mfc (drivers/media/mfc/hakios.mfc_dev.h): one client at a
- *          time, the decoder library in videocodecd (tools/ios27/video/mfc27.c). Also: the IOSurface service gives
- *          surfaces made with the property HakiosMFCFrame memory the block can address (SweetSurface.cpp).
+ * The life of the block in a boot:
+ *   at boot      the device is made (starlte_mfc_decoder_init). The block is not touched.
+ *   first open   bsd/dev/starlte_mfc.c switches the block on and starts its firmware (starlte_mfc_start), and the
+ *                self-test runs: the H.264 test stream (six frames, 176 x 144; hakios.mfc_selftest.h) decoded twice and
+ *                each frame's CRC compared with what ffmpeg decodes: once with the frames in the block's own memory
+ *                window, once with the frames in XNU's memory (one piece each, below 4 GB), which is where a client's
+ *                frames are. About a second, once. Wrong: the open is ENXIO, now and for the rest of the boot, and the
+ *                client's video stays in software. (No memory for the test's frames is not "wrong": that open is
+ *                ENXIO and the next one tries again.)
+ *   first HEVC   the same test with the HEVC stream, before the first HEVC session, once. Wrong: HEVC sessions are
+ *                refused (EINVAL: software) and H.264 goes on.
+ * sysctl kern.hakios.mfc says where the block is; writing 1 to kern.hakios.mfc_start (root) does all of the above at
+ * once without a client, for a phone test.
  *
  * What is decoded here and what is not. The stream's parameter sets are read by hakios.mfc_stream.h before the block
- * sees a byte; only what that reader takes (8-bit 4:2:0 H.264 frames, no crop at the top or left, a session that fits
+ * sees a byte; only what that reader takes (8-bit 4:2:0 H.264 or HEVC frames, no crop at the top or left, a session that fits
  * the window, frames that fit the allowance of XNU's memory) is opened. Everything else gets a verdict and stays in
  * iOS's software decoder. The session itself is hakios.mfc_session.h (host-tested: tools/mfc-session-test.sh): the
  * firmware's numbers are checked against the reader's, a frame the firmware flags or that follows an error is marked
@@ -26,8 +32,8 @@
  * then says it has stopped writing. A frame's memory is ordinary cached RAM, unlike the window (mapped write-combined):
  * its cache lines are written back and dropped before the block gets it and dropped again after the block wrote it.
  *
- * Not here: the interrupt (answers are polled, a millisecond apart, by the thread that asked), HEVC (stage 3), any
- * clock rate or voltage (the block runs at what the boot chain left). The SysMMUs pass addresses through, as on the 16.5
+ * Not here: the interrupt (answers are polled, a millisecond apart, by the thread that asked), switching the block off
+ * again, any clock rate or voltage (the block runs at what the boot chain left). The SysMMUs pass addresses through, as on the 16.5
  * line: what confines the block's writes is the firmware and the checks above, not page tables (docs/ios27/VIDEO.md).
  * Log lines start with "STARLTE MFC:".
  *
@@ -53,12 +59,14 @@
 #include <sys/errno.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/hakios.starlte_mfc.h>
 #include <sys/hakios.xnu.h>
 #include "hakios.mfc_stream.h"
 #include "hakios.mfc_session.h"
 #include "hakios.mfc_dev.h"
+#include "hakios.mfc_selftest.h"
 
 #define RISC_ON                 0x0000
 #define RISC2HOST_INT           0x003C
@@ -70,12 +78,19 @@
 
 
 static LCK_GRP_DECLARE(mfc_grp, "starlte_mfc");
-static LCK_MTX_DECLARE(mfc_lock, &mfc_grp);     /* everything below, and every register of the block after stage 1 */
+static LCK_MTX_DECLARE(mfc_lock, &mfc_grp);     /* everything below, and every register of the block once it is started */
 static struct starlte_mfc_block B;
 static struct mfc_session S;
+/* where the block is in this boot; only forwards, under the lock */
+enum { BLOCK_OFF, BLOCK_FIRMWARE, BLOCK_READY, BLOCK_FAILED };
+static int block_state;                         /* OFF: not touched yet; FIRMWARE: it runs, the self-test has not passed; FAILED: for good */
+enum { CODEC_UNTESTED, CODEC_RIGHT, CODEC_WRONG };
+static int codec_state[2];                      /* by MFC_STREAM_H264, MFC_STREAM_HEVC: its self-test */
 static bool dead;                               /* the block is not understood: left alone until the next boot */
+static bool device;                             /* /dev/hakios-mfc was made at boot: the look found nothing against the block */
 static bool opened;                             /* the device has its one client */
 static struct sweet_mfc_frame slot_frame[MFC_SESSION_MAX_DPB];
+static uint32_t elsewhere;      /* this session's pictures decoded into a frame other than the one given at that call */
 static uint32_t slot_has;                       /* slots whose slot_frame is held */
 
 static int mfc_say(const char *format, ...) __printflike(1, 2);
@@ -203,14 +218,7 @@ frame_uncache(const uint8_t *memory, uint32_t bytes)
 	__builtin_arm_dsb(15);
 }
 
-/* ---- 4: the self-test ---- */
-
-static const uint8_t test_stream[] = {
-#include "hakios.exynos_mfc_test.h"
-};
-/* where its six access units start, and each frame's CRC as ffmpeg decodes it (tags 100 to 105) */
-static const uint32_t test_units[] = { 0, 2629, 3245, 4002, 4640, 5258, sizeof(test_stream) };
-static const uint32_t test_crc[6] = { 0xd1ffb670, 0xc0a84809, 0x4c045182, 0xbbd7939f, 0x82230b84, 0xcd52fb70 };
+/* ---- the self-test (the streams, their units and CRCs: hakios.mfc_selftest.h; tags 100 to 105) ---- */
 
 #define TEST_FRAMES     (MFC_SESSION_MAX_DPB + 2)
 
@@ -236,43 +244,36 @@ frame_crc(const struct test_frame *f)
 	return crc;
 }
 
-/* the parameter sets at the start of the test stream: the bytes before the first unit that is neither SPS nor PPS */
-static uint32_t
-test_header_bytes(void)
+/*
+ * One codec's test stream decoded once, with the frames in the window or in XNU's memory. 0: every frame right;
+ * ENOMEM: no memory for the frames (nothing is known of the block: to be tried again); anything else: wrong.
+ */
+static int
+self_test(uint32_t codec, bool xnus)
 {
-	for (uint32_t i = 0; i + 4 < test_units[1]; i++) {
-		if (test_stream[i] == 0 && test_stream[i + 1] == 0 && test_stream[i + 2] == 1) {
-			uint32_t type = test_stream[i + 3] & 0x1f;
-
-			if (type != 7 && type != 8) {
-				return i > 0 && test_stream[i - 1] == 0 ? i - 1 : i;
-			}
-		}
-	}
-	return 0;
-}
-
-static bool
-self_test(bool xnus)
-{
-	const char *where = xnus ? "frames in XNU's memory" : "frames in the window";
+	const struct mfc_selftest t = mfc_selftest_of(codec);
+	const uint8_t *const test_stream = t.stream;
+	const uint32_t *const test_units = t.units, *const test_crc = t.crc;
+	char where[48];
 	struct test_frame *frames;
 	struct mfc_stream_info probe = { 0 };
 	struct mfc_frame_result r;
-	uint32_t header = test_header_bytes(), nframes = 0, shown = 0, right = 0, below = 0, each;
+	uint32_t header = mfc_selftest_header_bytes(codec), nframes = 0, shown = 0, right = 0, below = 0, each;
 	uint64_t begun, ended, ns, next;
+	bool no_memory = false;
 	int e;
 
-	if (header == 0 || mfc_stream_probe(MFC_STREAM_H264, test_stream, header, &probe) != 0 ||
+	snprintf(where, sizeof(where), "%s, frames in %s", t.name, xnus ? "XNU's memory" : "the window");
+	if (header == 0 || mfc_stream_probe(codec, test_stream, header, &probe) != 0 ||
 	    mfc_stream_verdict_zc(&probe, B.sessions_bytes, SCRATCH_ALLOWED) != MFC_TAKE) {
-		mfc_say("4: the test stream's own header is not taken (%u bytes): a build error\n", header);
-		return false;
+		mfc_say("self-test (%s): the test stream's own header is not taken (%u bytes): a build error\n", where, header);
+		return EINVAL;
 	}
 	frames = kalloc_data(TEST_FRAMES * sizeof(*frames), Z_WAITOK | Z_ZERO);
 	if (frames == NULL) {
-		return false;
+		return ENOMEM;
 	}
-	e = mfc_session_open(&S, &io, MFC_STREAM_H264, B.sessions, B.sessions_bytes, mfc_stream_buffer_bytes(&probe));
+	e = mfc_session_open(&S, &io, codec, B.sessions, B.sessions_bytes, mfc_stream_buffer_bytes(&probe));
 	if (e == 0) {
 		memcpy(stream_at(), test_stream, header);
 		stream_end(header);
@@ -282,10 +283,10 @@ self_test(bool xnus)
 		e = mfc_session_buffers(&S, &io);
 	}
 	if (e != 0) {
-		mfc_say("4 (%s): the instance, the header and the buffers: errno %d, ERROR_CODE %#x\n", where, e, io_rd(NULL, MFC_R_ERROR_CODE));
+		mfc_say("self-test (%s): the instance, the header and the buffers: errno %d, ERROR_CODE %#x\n", where, e, io_rd(NULL, MFC_R_ERROR_CODE));
 		goto out;
 	}
-	mfc_say("4 (%s): instance %u: %ux%u shown of %ux%u, %u bytes a row, planes of %u and %u bytes, %u slots; the session has "
+	mfc_say("self-test (%s): instance %u: %ux%u shown of %ux%u, %u bytes a row, planes of %u and %u bytes, %u slots; the session has "
 	    "%#x-%#x of the window\n", where, S.inst, S.crop_w, S.crop_h, S.width, S.height, S.stride, S.plane0, S.plane1, S.slots, S.base,
 	    S.codec_at + S.codec_bytes);
 	/* the frames: two more than the block may hold */
@@ -301,15 +302,16 @@ self_test(bool xnus)
 		if (xnus) {
 			f->handle = sweet_mfc_test_memory(each, &f->memory, &at);
 			if (f->handle == NULL) {
-				mfc_say("4 (%s): no piece of %u bytes below 4 GB for frame %u (the VM gives memory below 4 GB on this "
-				    "phone only with lowmem=1 on the line)\n", where, each, nframes);
+				mfc_say("self-test (%s): no piece of %u bytes below 4 GB for frame %u (lowmem=0 on the line, or the VM has "
+				    "none just now)\n", where, each, nframes);
 				e = ENOMEM;
+				no_memory = true;
 				goto out;
 			}
 			below += at < B.window_at;
 		} else {
 			if (!in_window(next, each) || next + each > S.end) {
-				mfc_say("4 (%s): the window has no room for frame %u\n", where, nframes);
+				mfc_say("self-test (%s): the window has no room for frame %u\n", where, nframes);
 				e = ENOMEM;
 				goto out;
 			}
@@ -321,12 +323,12 @@ self_test(bool xnus)
 		f->uv = (uint32_t)at + f->second;
 	}
 	if (xnus) {
-		mfc_say("4 (%s): %u frames of %u bytes, the first at %#x, %u of them below the firmware's own address %#llx\n", where, nframes,
+		mfc_say("self-test (%s): %u frames of %u bytes, the first at %#x, %u of them below the firmware's own address %#llx\n", where, nframes,
 		    each, frames[0].y, below, B.window_at);
 	}
 	clock_get_uptime(&begun);
-	for (uint32_t unit = 0; unit < 6 + 8 && e == 0; unit++) {
-		bool drain = unit >= 6;
+	for (uint32_t unit = 0; unit < MFC_SELFTEST_FRAMES + 8 && e == 0; unit++) {
+		bool drain = unit >= MFC_SELFTEST_FRAMES;
 		uint32_t offset = drain ? 0 : unit == 0 ? header : test_units[unit], bytes = drain ? 0 : test_units[unit + 1] - offset;
 		struct test_frame *f = NULL;
 
@@ -349,7 +351,7 @@ self_test(bool xnus)
 		}
 		e = mfc_session_frame(&S, &io, bytes, 100 + unit, drain ? MFC_FRAME_LAST : unit == 0 ? MFC_FRAME_SYNC : 0, f->y, f->uv, &r);
 		if (e != 0) {
-			mfc_say("4 (%s): unit %u: errno %d, ERROR_CODE %#x\n", where, unit, e, r.error_code);
+			mfc_say("self-test (%s): unit %u: errno %d, ERROR_CODE %#x\n", where, unit, e, r.error_code);
 			break;
 		}
 		for (uint32_t i = 0; i < nframes; i++) {
@@ -363,7 +365,7 @@ self_test(bool xnus)
 		}
 		if (r.shown) {
 			const struct test_frame *out = NULL;
-			uint32_t crc = 0, expected = r.shown_tag >= 100 && r.shown_tag < 106 ? test_crc[r.shown_tag - 100] : 0;
+			uint32_t crc = 0, expected = r.shown_tag >= 100 && r.shown_tag < 100 + MFC_SELFTEST_FRAMES ? test_crc[r.shown_tag - 100] : 0;
 
 			for (uint32_t i = 0; i < nframes; i++) {
 				if (r.shown_slot >= 0 && frames[i].slot == r.shown_slot) {
@@ -375,7 +377,7 @@ self_test(bool xnus)
 				right += crc == expected;
 			}
 			shown++;
-			mfc_say("4 (%s): frame tag %u%s: CRC %#x, %s\n", where, r.shown_tag, drain ? " (drained)" : "", crc,
+			mfc_say("self-test (%s): frame tag %u%s: CRC %#x, %s\n", where, r.shown_tag, drain ? " (drained)" : "", crc,
 			    out == NULL ? "FROM NO FRAME OF OURS" : r.shown_damaged ? "MARKED DAMAGED" : crc == expected ? "right" : "WRONG");
 		}
 		if (r.finished) {
@@ -384,11 +386,11 @@ self_test(bool xnus)
 	}
 	clock_get_uptime(&ended);
 	absolutetime_to_nanoseconds(ended - begun, &ns);
-	mfc_say("4 (%s): %u frames shown, %u with the right CRC, of 6, in %llu us (errno %d; %u errors, %u odd answers)\n", where, shown,
+	mfc_say("self-test (%s): %u frames shown, %u with the right CRC, of 6, in %llu us (errno %d; %u errors, %u odd answers)\n", where, shown,
 	    right, ns / 1000, e, S.n_errors, S.n_odd);
 out:
 	if (mfc_session_close(&S, &io) != 0 || mfc_session_dead(&S)) {
-		block_dead("4");
+		block_dead("self-test");
 	}
 	/* XNU's memory goes back only when the block has let go of it for certain */
 	for (uint32_t i = 0; i < nframes && !dead; i++) {
@@ -398,10 +400,80 @@ out:
 	}
 	kfree_data(frames, TEST_FRAMES * sizeof(*frames));
 	bzero(&S, sizeof(S));
-	return !dead && e == 0 && right == 6 && shown == 6;
+	if (dead) {
+		return EIO;
+	}
+	if (no_memory) {
+		return ENOMEM;
+	}
+	return e != 0 ? e : right == MFC_SELFTEST_FRAMES && shown == MFC_SELFTEST_FRAMES ? 0 : EBADMSG;
 }
 
-/* ---- 5: the device ---- */
+/*
+ * A codec's self-test, both ways, when it has not been run: 0 the codec is right (now or before); ENOMEM not known,
+ * ask again; anything else: wrong, for the rest of the boot. No session may be open. Under the lock.
+ */
+static int
+codec_test(uint32_t codec)
+{
+	const char *name = mfc_selftest_of(codec).name;
+	int e;
+
+	if (codec_state[codec] != CODEC_UNTESTED) {
+		return codec_state[codec] == CODEC_RIGHT ? 0 : EBADMSG;
+	}
+	e = self_test(codec, false);
+	if (e != 0 && e != ENOMEM) {
+		mfc_say("self-test: %s is NOT what ffmpeg decodes (errno %d): it is not offered to iOS\n", name, e);
+	} else if (e == 0 && (e = self_test(codec, true)) != 0 && e != ENOMEM) {
+		mfc_say("self-test: %s is right with the frames in the window, NOT with them in XNU's memory (errno %d): a client's frames "
+		    "are there, so it is not offered to iOS\n", name, e);
+	}
+	if (e == ENOMEM) {
+		mfc_say("self-test: %s: no memory for the test's frames: not known, tried again at the next open\n", name);
+		return ENOMEM;
+	}
+	codec_state[codec] = e == 0 ? CODEC_RIGHT : CODEC_WRONG;
+	if (e == 0) {
+		mfc_say("self-test: %s passed both ways\n", name);
+	}
+	return e;
+}
+
+/*
+ * The block from wherever it is to ready: switched on and its firmware started (once), H.264's self-test passed.
+ * 0: ready. ENXIO: not, and why was said. Under the lock; about a second the first time, nothing after.
+ */
+static int
+block_ready(void)
+{
+	if (block_state == BLOCK_OFF) {
+		const struct starlte_mfc_block *block = starlte_mfc_start();
+
+		if (block == NULL) {
+			block_state = BLOCK_FAILED;
+			return ENXIO;
+		}
+		B = *block;
+		block_state = BLOCK_FIRMWARE;
+	}
+	if (block_state == BLOCK_FIRMWARE) {
+		const int e = codec_test(MFC_STREAM_H264);
+
+		if (e == ENOMEM) {
+			return ENXIO;           /* still BLOCK_FIRMWARE: the next open tries the test again */
+		}
+		block_state = e == 0 && !dead ? BLOCK_READY : BLOCK_FAILED;
+		if (block_state == BLOCK_READY) {
+			mfc_say("ready: H.264 and (once its own self-test has passed) HEVC, 8-bit 4:2:0 frames; anything else is left to software\n");
+		} else {
+			mfc_say("NOT ready: nothing is offered to iOS, video stays in software until the next boot\n");
+		}
+	}
+	return block_state == BLOCK_READY && !dead ? 0 : ENXIO;
+}
+
+/* ---- the device ---- */
 
 /* the session over: closed, and every frame let go; or, when the block will not close it, the frames kept for good */
 static void
@@ -416,6 +488,7 @@ session_end(const char *when)
 		}
 	}
 	slot_has = 0;
+	elsewhere = 0;
 	bzero(&S, sizeof(S));
 }
 
@@ -447,18 +520,23 @@ dev_session_open(struct hakios_mfc27_open *o)
 	uint8_t *header;
 	int e;
 
-	if (o->abi != HAKIOS_MFC_ABI || o->codec != MFC_STREAM_H264 || o->header_bytes == 0 || o->header_bytes > HEADER_MAX) {
+	if (o->abi != HAKIOS_MFC_ABI || (o->codec != MFC_STREAM_H264 && o->codec != MFC_STREAM_HEVC) || o->header_bytes == 0 ||
+	    o->header_bytes > HEADER_MAX) {
 		return EINVAL;
 	}
 	if (S.state != MFC_S_CLOSED) {
 		return EBUSY;
+	}
+	/* HEVC's own self-test, before its first session (H.264's ran when the device was opened) */
+	if ((e = codec_test(o->codec)) != 0) {
+		return dead ? EIO : e == ENOMEM ? ENOMEM : EINVAL;
 	}
 	header = kalloc_data(HEADER_MAX, Z_WAITOK);
 	if (header == NULL) {
 		return ENOMEM;
 	}
 	e = copyin((user_addr_t)o->header, header, o->header_bytes);
-	if (e == 0 && mfc_stream_probe(MFC_STREAM_H264, header, o->header_bytes, &probe) != 0) {
+	if (e == 0 && mfc_stream_probe(o->codec, header, o->header_bytes, &probe) != 0) {
 		e = EINVAL;
 	}
 	if (e != 0) {
@@ -467,12 +545,12 @@ dev_session_open(struct hakios_mfc27_open *o)
 	}
 	o->verdict = mfc_stream_verdict_zc(&probe, B.sessions_bytes, SCRATCH_ALLOWED);
 	if (o->verdict != MFC_TAKE) {
-		mfc_say("5: %ux%u, profile %u, level %u: %s\n", probe.shown_width, probe.shown_height, probe.profile, probe.level,
+		mfc_say("device: %s %ux%u, profile %u, level %u: %s\n", mfc_selftest_of(o->codec).name, probe.shown_width, probe.shown_height, probe.profile, probe.level,
 		    mfc_verdict_name((enum mfc_verdict)o->verdict));
 		kfree_data(header, HEADER_MAX);
 		return 0;               /* no session: the verdict says why, and the client leaves the stream to software */
 	}
-	e = mfc_session_open(&S, &io, MFC_STREAM_H264, B.sessions, B.sessions_bytes, mfc_stream_buffer_bytes(&probe));
+	e = mfc_session_open(&S, &io, o->codec, B.sessions, B.sessions_bytes, mfc_stream_buffer_bytes(&probe));
 	if (e == 0) {
 		/*
 		 * A client's session shows each picture at the call that decoded it (decoding order), as a VideoToolbox decoder
@@ -491,9 +569,9 @@ dev_session_open(struct hakios_mfc27_open *o)
 	}
 	kfree_data(header, HEADER_MAX);
 	if (e != 0) {
-		mfc_say("5: %ux%u, profile %u, level %u: taken by the reader, but the session did not start (errno %d, ERROR_CODE %#x)\n",
-		    probe.shown_width, probe.shown_height, probe.profile, probe.level, e, io_rd(NULL, MFC_R_ERROR_CODE));
-		session_end("5 (open)");
+		mfc_say("device: %s %ux%u, profile %u, level %u: taken by the reader, but the session did not start (errno %d, ERROR_CODE %#x)\n",
+		    mfc_selftest_of(o->codec).name, probe.shown_width, probe.shown_height, probe.profile, probe.level, e, io_rd(NULL, MFC_R_ERROR_CODE));
+		session_end("device (open)");
 		return dead ? EIO : e;
 	}
 	o->width = S.crop_w;
@@ -504,8 +582,8 @@ dev_session_open(struct hakios_mfc27_open *o)
 	o->plane1 = S.plane1;
 	o->slots = S.slots;
 	o->stream_room = mfc_session_stream_room(&S);
-	mfc_say("5: a session: %ux%u, profile %u, level %u, %u slots, frames of %u bytes a row and %u + %u bytes; %u KB of the window\n",
-	    S.crop_w, S.crop_h, probe.profile, probe.level, S.slots, S.stride, S.plane0, S.plane1, (S.codec_at + S.codec_bytes - S.base) >> 10);
+	mfc_say("device: a session: %s %ux%u, profile %u, level %u, %u slots, frames of %u bytes a row and %u + %u bytes; %u KB of the window\n",
+	    mfc_selftest_of(o->codec).name, S.crop_w, S.crop_h, probe.profile, probe.level, S.slots, S.stride, S.plane0, S.plane1, (S.codec_at + S.codec_bytes - S.base) >> 10);
 	return 0;
 }
 
@@ -544,7 +622,7 @@ dev_decode(struct hakios_mfc27_decode *d)
 	d->error_code = r.error_code;
 	d->held = r.held;
 	if (mfc_session_dead(&S)) {
-		block_dead("5 (a frame)");      /* the surface stays held: the block may have it */
+		block_dead("device (a frame)");      /* the surface stays held: the block may have it */
 		return EIO;
 	}
 	if (r.slot < 0) {
@@ -556,6 +634,19 @@ dev_decode(struct hakios_mfc27_decode *d)
 		frame_uncache(f.memory, f.bytes);
 		if (e == 0) {
 			sweet_mfc_frame_written(f.hold);
+		}
+	}
+	/*
+	 * The picture went into a frame given at an earlier call (the session offers the firmware this call's frame alone, so
+	 * this is not expected: with its held frames offered too, the firmware decoded HEVC pictures into them). That frame
+	 * was read when it was shown before: its cached lines are the old picture's, and are dropped as the given frame's are.
+	 */
+	if (r.decoded_slot >= 0 && r.decoded_slot != r.slot && (slot_has & (1u << r.decoded_slot))) {
+		frame_uncache(slot_frame[r.decoded_slot].memory, slot_frame[r.decoded_slot].bytes);
+		sweet_mfc_frame_written(slot_frame[r.decoded_slot].hold);
+		if (elsewhere++ == 0) {
+			mfc_say("device: a picture (tag %u) was decoded into the frame of slot %d, given at an earlier call, not into this call's (slot %d)\n",
+			    d->tag, r.decoded_slot, r.slot);
 		}
 	}
 	/* the block has the frame under r.slot (a slot it had let go of: what was held there is the client's again) */
@@ -598,7 +689,7 @@ dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, proc_t p 
 		e = ENXIO;
 	} else if (opened) {
 		e = EBUSY;
-	} else {
+	} else if ((e = block_ready()) == 0) {  /* the first open switches the block on, starts its firmware and tests it */
 		opened = true;
 	}
 	lck_mtx_unlock(&mfc_lock);
@@ -610,10 +701,10 @@ dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, proc_t p
 {
 	lck_mtx_lock(&mfc_lock);
 	if (S.state != MFC_S_CLOSED) {
-		mfc_say("5: the session ends: %u access units in, %u frames out, %u of them damaged and dropped, %u errors\n", S.n_in, S.n_out,
+		mfc_say("device: the session ends: %u access units in, %u frames out, %u of them damaged and dropped, %u errors\n", S.n_in, S.n_out,
 		    S.n_damaged, S.n_errors);
 	}
-	session_end("5 (close)");
+	session_end("device (close)");
 	opened = false;
 	lck_mtx_unlock(&mfc_lock);
 	return 0;
@@ -645,7 +736,7 @@ dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flag __unused, proc_
 	} else if (cmd == HAKIOS_MFC27_DECODE) {
 		e = dev_decode((struct hakios_mfc27_decode *)(void *)data);
 	} else if (cmd == HAKIOS_MFC27_CLOSE) {
-		session_end("5 (the client's close)");
+		session_end("device (the client's close)");
 		e = dead ? EIO : 0;
 	} else {
 		e = ENOTTY;
@@ -671,38 +762,75 @@ static const struct cdevsw mfc_cdevsw = {
 	.d_type       = 0,
 };
 
-/* called once by stage 1's thread when the firmware runs and mfc is 4 or 5 */
+/* at boot, by bsd/dev/starlte_mfc.c when the switch is on and its look found nothing against it: the device, and no more */
 void
-starlte_mfc_decoder(const struct starlte_mfc_block *block, uint32_t steps)
+starlte_mfc_decoder_init(void)
 {
-	bool window, xnus;
-	int major;
+	const int major = cdevsw_add(-1, &mfc_cdevsw);
 
-	B = *block;
-	lck_mtx_lock(&mfc_lock);
-	window = self_test(false);
-	xnus = window && self_test(true);
-	lck_mtx_unlock(&mfc_lock);
-	if (!window) {
-		mfc_say("4: NOT what ffmpeg decodes: nothing is offered to iOS\n");
-		return;
-	}
-	if (!xnus) {
-		mfc_say("4: right with the frames in the window, NOT with them in XNU's memory: a client's frames are there, so nothing is "
-		    "offered to iOS\n");
-		return;
-	}
-	mfc_say("4: the self-test passed both ways\n");
-	if (steps < 5) {
-		return;
-	}
-	major = cdevsw_add(-1, &mfc_cdevsw);
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mfc") == NULL) {
-		mfc_say("5: /dev/hakios-mfc could not be made\n");
+		mfc_say("/dev/hakios-mfc could not be made: video stays in software\n");
 		return;
 	}
-	mfc_say("5: /dev/hakios-mfc is there (H.264, 8-bit 4:2:0 frames; anything else is left to software)\n");
+	device = true;
+	mfc_say("/dev/hakios-mfc is there; the block is switched on, its firmware started and tested when it is first opened\n");
 }
+
+/* ---- kern.hakios.mfc: where the block is; kern.hakios.mfc_start: all of it now, without a client ---- */
+
+static const char *
+codec_state_name(int state)
+{
+	return state == CODEC_RIGHT ? "right" : state == CODEC_WRONG ? "WRONG" : "not tested";
+}
+
+static int
+mfc_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static const char *const states[] = { "off (not opened yet)", "firmware runs, self-test not passed", "ready", "FAILED" };
+	char text[260];
+
+	/* read without the lock: a start holds it for a second, and these are words for a person */
+	(void)snprintf(text, sizeof(text), "%s; %s; H.264 %s, HEVC %s; client %s",
+	    !hakios_mfc_wanted() ? "switch off" : device ? "switch on" : "switch on, NO DEVICE (the look at boot found against it)",
+	    dead ? "DEAD (not understood: stopped until the next boot)" : states[block_state & 3], codec_state_name(codec_state[MFC_STREAM_H264]),
+	    codec_state_name(codec_state[MFC_STREAM_HEVC]), opened ? "open" : "none");
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, mfc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, mfc_sysctl, "A",
+    "the video codec block: its switch, where it is in this boot, each codec's self-test, the device's client");
+
+static int
+mfc_start_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = 0, e = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (e != 0 || req->newptr == USER_ADDR_NULL) {
+		return e;
+	}
+	if (value != 1) {
+		return EINVAL;
+	}
+	if (!device) {
+		return ENXIO;           /* the switch is off, or the look at boot found against the block: nothing is touched now */
+	}
+	lck_mtx_lock(&mfc_lock);
+	if (dead) {
+		e = EIO;
+	} else if (opened) {
+		e = EBUSY;              /* a client has the block: it has been started, and its session is not to be disturbed */
+	} else if ((e = block_ready()) == 0) {
+		e = codec_test(MFC_STREAM_HEVC) == 0 ? 0 : EIO;
+	}
+	lck_mtx_unlock(&mfc_lock);
+	return e;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, mfc_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, mfc_start_sysctl, "I",
+    "write 1 (root): the video codec block switched on, its firmware started and both codecs' self-tests run now, as the device's "
+    "first open and the first HEVC session would; 0 when all of it is right");
 #endif /* ARM64_BOARD_CONFIG_STARLTE */
 
 /* The frames' pool (hakios.mfc_session.h), for the surfaces' driver (iokit/Kernel/arm/SweetSurface.cpp), under its lock. */
