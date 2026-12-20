@@ -838,6 +838,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		(void)hakios_exynos_cpufreq_gov_start();
 		/* MIF and INT lowered while the panel sleeps (bsd/dev/starlte_mif_dark.c): on by default, mif_dark=0 off. */
 		starlte_mif_dark_start();
+		/* The unused blocks' power domains (IVA, DSPS, DSPM, G2D) off 45 s after (bsd/dev/starlte_pd_off.c): on by default, pd_off=0 off. */
+		starlte_pd_off_start();
 		/* Boot-arg wifi_pcie=N (1-5): Scion's Wi-Fi stage 1, PCIe channel 0 to the BCM4361 (bsd/dev/hakios.exynos_pcie.c). */
 		/* Boot-arg extra_ram_canary=1 (with extra_ram=1): the extra RAM's canary pages checked every 10 s (arm_vm_init.c). */
 		hakios_extra_ram_canary_start();

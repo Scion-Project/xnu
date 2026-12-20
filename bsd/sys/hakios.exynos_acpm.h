@@ -69,5 +69,7 @@ bool starlte_acpm_sram_read(uint32_t off, uint32_t *value);
 bool starlte_acpm_send_id(uint32_t id, uint32_t cmd[4]);      /* a request on the channel with this id (not PMIC's or DVFS's) */
 /* bsd/dev/starlte_mif_dark.c: MIF and INT down while the panel sleeps (mif_dark=, on by default); from IOKitBSDInit */
 void starlte_mif_dark_start(void);
+/* bsd/dev/starlte_pd_off.c: the unused blocks' power domains off once (pd_off=, on by default); from IOKitBSDInit */
+void starlte_pd_off_start(void);
 
 #endif /* _SYS_HAKIOS_EXYNOS_ACPM_H_ */
