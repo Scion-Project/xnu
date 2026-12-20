@@ -6966,6 +6966,11 @@ sweet_compat_append_rules(struct image_params *imgp, const char *name,
 		"ind", "familycircled", "cdpd", "cloudd", "bird",
 		"cloudphotod", "photolibraryd", "dataaccessd", "calaccessd",
 		"com.apple.sbd", "ProtectedCloudKeySyncing", "apsd",
+		"appstored", "AppStore", "itunesstored", "amsaccountsd",
+		"amsengagementd", "jetpackassetd", "storebookkeeperd",
+		"itunescloudd", "Music", "fileproviderd", "ckdiscretionaryd",
+		"identityservicesd", "nsurlsessiond", "Setup",
+		"AuthKitUI", "PassbookUIService",
 		NULL
 	};
 	static const char *const kAppSyncProcs[] = {
@@ -6974,13 +6979,14 @@ sweet_compat_append_rules(struct image_params *imgp, const char *name,
 	};
 	static const char *const kMescalProcs[] = {
 		"appstored", "itunesstored", "AppStore", "jetpackassetd",
-		"amsaccountsd", "amsengagementd",
-		"Weather", "WeatherWidget", "com.apple.weatherkit.authservice", "weatherd",
+		"amsaccountsd", "amsengagementd", "itunescloudd", "Music",
+		"storebookkeeperd", "Weather", "WeatherWidget",
+		"com.apple.weatherkit.authservice", "weatherd",
 		NULL
 	};
 	static const char *const kStoreProcs[] = {
 		"appstored", "itunesstored", "AppStore", "jetpackassetd",
-		"amsaccountsd", "amsengagementd",
+		"amsaccountsd", "amsengagementd", "itunescloudd", "storebookkeeperd",
 		NULL
 	};
 	static const char *const kFairPlayProcs[] = {

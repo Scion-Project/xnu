@@ -195,7 +195,7 @@ static const char starlte_default_bootargs[] =
     "vm_compression_limit=196608 cs_integrity_skip=1 sweetmemscale=4 sweetacl=1 sweetpanic=1 usb_gadget=5 "
     "sweetinject=/usr/lib/s.dylib,backboardd,Preferences;/usr/lib/m.dylib,@bundle,-MobileSafari,-Photos,-com.apple.WebKit.WebContent,-IDSBlastDoorService;/usr/lib/b.dylib,backboardd "
     "sbprof=0 sbmtl=1 extra_ram=1 extra_ram_mask=127 cpufreq_gov=1 cpufreq_gov_big_min=1794000 "
-    "sweetm3unpin=2 sweetspeed=100351 "
+    "sweetm3unpin=2 sweetspeed=24217599 " /* 0x187FF | 0x100000 (HFS pclass) | 0x200000 (MNT_CPROTECT) | 0x400000 (SweetKeyStore sls=3) | 0x1000000 (APFS purgeable fsctl) */
     /*
      * The S9's own hardware, on by default since 17 November 2026 so that one image has all of it to test together
      * (each was merged off; a run turns one off again by naming it on the loader's line: cp=0, abox=0, ...).
