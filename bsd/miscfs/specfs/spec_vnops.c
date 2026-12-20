@@ -215,6 +215,87 @@ int     throttle_io_period_ssd_msecs[THROTTLE_LEVEL_END + 1] = {
 
 int     throttled_count[THROTTLE_LEVEL_END + 1];
 
+/*
+ * sweet: what the low-priority I/O throttle costs. Every sleep in throttle_lowpri_io() is counted by the sleeper's
+ * tier, with the time slept, and by process (the 12 that slept longest; a slot is taken over from the one that slept
+ * least). Read as text through debug.sweet_throttle; counted without a lock, so a number can be a sleep out.
+ */
+#define SWEET_THROTTLE_PROCS 12
+uint64_t sweet_throttle_sleeps[THROTTLE_LEVEL_END + 1], sweet_throttle_us[THROTTLE_LEVEL_END + 1];
+static struct sweet_throttle_proc {
+	pid_t    pid;
+	char     name[MAXCOMLEN + 1];
+	uint32_t sleeps;
+	uint64_t us;
+} sweet_throttle_procs[SWEET_THROTTLE_PROCS];
+
+static void
+sweet_throttle_count(int level, int sleeps, uint64_t abs)
+{
+	uint64_t ns = 0;
+	pid_t pid = proc_selfpid();
+	struct sweet_throttle_proc *slot = &sweet_throttle_procs[0];
+
+	absolutetime_to_nanoseconds(abs, &ns);
+	if (level < 0 || level > THROTTLE_LEVEL_END) {
+		level = THROTTLE_LEVEL_END;
+	}
+	OSAddAtomic64(sleeps, (SInt64 *)&sweet_throttle_sleeps[level]);
+	OSAddAtomic64((SInt64)(ns / 1000), (SInt64 *)&sweet_throttle_us[level]);
+	for (int i = 0; i < SWEET_THROTTLE_PROCS; i++) {
+		struct sweet_throttle_proc *q = &sweet_throttle_procs[i];
+
+		if (q->pid == pid && q->sleeps != 0) {
+			slot = q;
+			break;
+		}
+		if (q->us < slot->us) {
+			slot = q;
+		}
+	}
+	if (slot->pid != pid || slot->sleeps == 0) {
+		slot->pid = pid;
+		slot->sleeps = 0;
+		slot->us = 0;
+		proc_selfname(slot->name, sizeof(slot->name));
+	}
+	slot->sleeps += (uint32_t)sleeps;
+	slot->us += ns / 1000;
+}
+
+static int
+sweet_throttle_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[256];
+	size_t n = 0;
+	bool used[SWEET_THROTTLE_PROCS] = { false };
+
+	n += scnprintf(text + n, sizeof(text) - n, "tier sleeps/ms:");
+	for (int t = THROTTLE_LEVEL_TIER1; t <= THROTTLE_LEVEL_TIER3; t++) {
+		n += scnprintf(text + n, sizeof(text) - n, " %d %llu/%llu", t, sweet_throttle_sleeps[t],
+		    sweet_throttle_us[t] / 1000);
+	}
+	n += scnprintf(text + n, sizeof(text) - n, " |");
+	for (int k = 0; k < SWEET_THROTTLE_PROCS && n + 40 < sizeof(text); k++) {
+		int best = -1;
+
+		for (int i = 0; i < SWEET_THROTTLE_PROCS; i++) {
+			if (!used[i] && sweet_throttle_procs[i].sleeps != 0 &&
+			    (best < 0 || sweet_throttle_procs[i].us > sweet_throttle_procs[best].us)) {
+				best = i;
+			}
+		}
+		if (best < 0) {
+			break;
+		}
+		used[best] = true;
+		n += scnprintf(text + n, sizeof(text) - n, " %s[%d] %u/%llu", sweet_throttle_procs[best].name,
+		    sweet_throttle_procs[best].pid, sweet_throttle_procs[best].sleeps, sweet_throttle_procs[best].us / 1000);
+	}
+	return SYSCTL_OUT(req, text, n + 1);
+}
+
 struct _throttle_io_info_t {
 	lck_mtx_t       throttle_lock;
 
@@ -1044,6 +1125,8 @@ SYSCTL_INT(_debug, OID_AUTO, lowpri_throttle_tier2_io_period_ssd_msecs, CTLFLAG_
 SYSCTL_INT(_debug, OID_AUTO, lowpri_throttle_tier3_io_period_ssd_msecs, CTLFLAG_RW | CTLFLAG_LOCKED, &throttle_io_period_ssd_msecs[THROTTLE_LEVEL_TIER3], 0, "");
 
 SYSCTL_INT(_debug, OID_AUTO, lowpri_throttle_enabled, CTLFLAG_RW | CTLFLAG_LOCKED, &lowpri_throttle_enabled, 0, "");
+SYSCTL_PROC(_debug, OID_AUTO, sweet_throttle, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    sweet_throttle_sysctl, "A", "sweet: the low-priority I/O throttle's sleeps and milliseconds, by tier and by process");
 
 
 static LCK_GRP_DECLARE(throttle_lock_grp, "throttle I/O");
@@ -2019,6 +2102,7 @@ throttle_lowpri_io(int sleep_amount)
 	int     mylevel = 0;
 	int     throttling_level = THROTTLE_LEVEL_NONE;
 	int     sleep_cnt = 0;
+	uint64_t  sweet_slept = 0, sweet_from;
 	uint32_t  throttle_io_period_num = 0;
 	boolean_t insert_tail = TRUE;
 	boolean_t s;
@@ -2125,7 +2209,9 @@ throttle_lowpri_io(int sleep_amount)
 
 		lck_mtx_unlock(&info->throttle_lock);
 
+		sweet_from = mach_absolute_time();
 		thread_block(THREAD_CONTINUE_NULL);
+		sweet_slept += mach_absolute_time() - sweet_from;
 
 		ut->uu_wmesg = NULL;
 
@@ -2161,6 +2247,7 @@ done:
 		 * means doing a proc_find while holding the throttle lock which leads to deadlock.
 		 */
 		throttle_update_proc_stats(info->throttle_last_IO_pid[throttling_level], sleep_cnt);
+		sweet_throttle_count(mylevel, sleep_cnt, sweet_slept);
 	}
 
 	ut->uu_throttle_info = NULL;

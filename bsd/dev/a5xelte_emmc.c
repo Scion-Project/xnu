@@ -559,6 +559,15 @@ emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
 	case DKIOCISWRITABLE:
 		*(uint32_t *)data = emmc_writable ? 1 : 0;
 		return 0;
+	case DKIOCISSOLIDSTATE:
+		/*
+		 * Flash, not a turning disk. Unanswered, spec_open() and the mount take the device for a
+		 * rotating one ("isssd is (0)" in the boot log): the low-priority I/O throttle then uses its
+		 * disk periods (40/85/200 ms a turn for tiers 1 to 3, against 5/15/25 ms), the mount has
+		 * no MNTK_SSD and page-in clusters are sized for seeks.
+		 */
+		*(uint32_t *)data = 1;
+		return 0;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
 		*(uint64_t *)data = 1;
 		return 0;

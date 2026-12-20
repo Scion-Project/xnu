@@ -11,7 +11,8 @@
  * by VA traps (EC 0x18), and the kernel does it on the thread's behalf: IC IVAU becomes DC CVAU + DSB + IC IVAU +
  * DSB over the 64 bytes around the address; DC CVAU, DC CVAC and DC CIVAC are done as asked over the same 64
  * bytes. A fault becomes EXC_BAD_ACCESS, as the instruction's own fault would. Off by default (each trapped
- * line costs a trip into the kernel); kern.sweet_ucache_ops counts the operations done.
+ * line costs a trip into the kernel, about 0.65 us, and the Metal driver's DC CIVAC over each GPU buffer traps with
+ * the rest: sweet_a64e.c has the measurement); kern.sweet_ucache_ic_ivau and its siblings count the operations done.
  *
  * The decoding below is plain C so a host test can check it (tools/tests/sweet_ucache/).
  */
