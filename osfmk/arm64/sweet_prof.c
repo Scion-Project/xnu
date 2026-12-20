@@ -97,6 +97,26 @@ sp_add(uint64_t key)
 	os_atomic_inc(&sp_lost[t], relaxed);
 }
 
+extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern boolean_t ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t debug);
+
+/* pc is in one of the two functions that turn interrupts back on (neither is longer than this) */
+static inline bool
+sp_in_unmask(uint64_t pc)
+{
+	uint64_t a = (uint64_t)(uintptr_t)&ml_set_interrupts_enabled_with_debug;
+	uint64_t b = (uint64_t)(uintptr_t)&ml_set_interrupts_enabled;
+	return (pc >= a && pc < a + 0x200) || (pc >= b && pc < b + 0x80);
+}
+
+/* a frame record (two words) wholly inside the thread's kernel stack, and aligned */
+static inline bool
+sp_on_stack(thread_t th, uint64_t fp)
+{
+	vm_offset_t base = th->kernel_stack;
+	return base != 0 && (fp & 7) == 0 && fp >= base && fp + 16 <= base + kernel_stack_size;
+}
+
 static void
 sweet_prof_sample(void)
 {
@@ -119,7 +139,33 @@ sweet_prof_sample(void)
 	uint32_t t = os_atomic_load(&sp_cur, relaxed) & 1;
 	bool m3 = (__builtin_arm_rsr64("MIDR_EL1") >> 24) == 0x53;
 	os_atomic_inc(&sp_cpu[t][m3 ? 1 : 0], relaxed);
-	sp_add(sp_key(kern, pid, pc) | (m3 ? SP_M3 : 0) | ((uint64_t)(cdp->cpu_number & 7) << 59));
+	uint64_t tags = (m3 ? SP_M3 : 0) | ((uint64_t)(cdp->cpu_number & 7) << 59);
+	/*
+	 * A sample inside ml_set_interrupts_enabled() is the timer taken the moment interrupts came back on: the time
+	 * before it was spent with them masked, and the function itself says nothing about by whom (27 % of all
+	 * samples on phone 1, 20 Dec 2026, were this one address). So for those the callers are recorded instead,
+	 * read from the frame records on the thread's own kernel stack, as the exact address of the call (not a
+	 * bucket): the three callers, nearest first, with 1, 2 and 3 in the low two bits (a plain sample's pc ends in 0;
+	 * prof.py lists each level apart). Off the stack, or no frame: the plain sample.
+	 */
+	if (kern && st != NULL && sp_in_unmask(get_saved_state_pc(st))) {
+		uint64_t fp = get_saved_state_fp(st);
+		uint64_t callers[3] = { 0, 0, 0 };
+		for (int i = 0; i < 3; i++) {
+			if (!sp_on_stack(th, fp)) {
+				break;
+			}
+			callers[i] = ((const uint64_t *)fp)[1];
+			fp = ((const uint64_t *)fp)[0];
+		}
+		if (callers[0] != 0) {
+			for (int i = 0; i < 3 && callers[i] != 0; i++) {
+				sp_add(sp_key(true, pid, ((VM_KERNEL_UNSLIDE(callers[i]) - 4) & ~(uint64_t)3) | (uint64_t)(i + 1)) | tags);
+			}
+			return;
+		}
+	}
+	sp_add(sp_key(kern, pid, pc) | tags);
 }
 
 void
