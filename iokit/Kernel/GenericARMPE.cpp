@@ -19,6 +19,7 @@ extern "C" {
 #include <IOKit/IOCPU.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <string.h>
 
 #include "MiniDrivers.h"
 
@@ -215,6 +216,21 @@ extern "C" void hakios_display_power(int on);
 
 static GenericARMCPU ** gCPUList;               /* GenericARMPE::start()'s cpus[], by cpu number */
 static uint32_t gPanelSleep, gSleepCores, gSleepCoresAfter = 10;
+/*
+ * sleep_cores_keep=MPIDR: a core of the cluster that stays (~0: none). The Exynos 9810's default: 0x100, its first M3, as
+ * Samsung's hotplug takes only cpus 5-7 down (fast_hp_cpus) and Scion-Project/xnu#67 never cpu 4.
+ */
+static uint32_t gSleepKeepMpidr = ~0u;
+/*
+ * sleep_cores_aff1=N: the cluster to take, by its MPIDR's Aff1, for a device tree without cluster-type (every core
+ * CLUSTER_TYPE_SMP: round 27 on the Note9 took no core at all). The Exynos 9810's default: 1, its M3s (0x100-0x103; its
+ * A55s are 0x0-0x3).
+ */
+static uint32_t gSleepAff1 = ~0u;
+extern "C" uint32_t hakios_m3_power(void);
+/* the kept log (drivers/core/hakios.platform.c): the screen's off and on and the cores taken off happen minutes before a
+ * run ends, and IOLog's lines are gone from last_kmsg by then (round 27) */
+extern "C" int hakios_say(const char *format, ...) __printflike(1, 2);      /* drivers/soc/exynos/hakios.exynos_m3.c: the M3s' PMU status (~0: none) */
 static thread_call_t gSleepCoresCall;
 static volatile int gDisplayOn = -1;            /* -1: not said yet */
 static uint32_t gParked;                        /* the cores taken off (only gSleepCoresCall touches it) */
@@ -225,10 +241,12 @@ sleepCoreWanted(unsigned int number)
 	const ml_topology_info_t * topology = ml_get_topology_info();
 
 	if (gCPUList == NULL || gCPUList[number] == NULL || number == (unsigned int)master_cpu ||
-	    psci_smp_cpu_is_loaders((int)number) || gCPUList[number]->getCPUState() != kIOCPUStateRunning) {
+	    psci_smp_cpu_is_loaders((int)number) || gCPUList[number]->getCPUState() != kIOCPUStateRunning ||
+	    (topology->cpus[number].phys_id & 0xffffu) == gSleepKeepMpidr) {
 		return false;
 	}
-	return gSleepCores >= 2 || topology->cpus[number].cluster_type == CLUSTER_TYPE_P;
+	return gSleepCores >= 2 || topology->cpus[number].cluster_type == CLUSTER_TYPE_P ||
+	       ((topology->cpus[number].phys_id >> 8) & 0xffu) == gSleepAff1;
 }
 
 static void
@@ -252,9 +270,9 @@ sleepCoresWork(thread_call_param_t, thread_call_param_t)
 				__atomic_fetch_and(&hakios_cpu_exit_mask, ~(1u << number), __ATOMIC_RELAXED);
 			}
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t0);
-			IOLog("GenericARMPE: sleep_cores: cpu %u %s (%d) in %llu us, %u of its interrupts to cpu %d first; "
-			    "%u processors running\n", number, kr == KERN_SUCCESS ? "taken off" : "NOT taken off", kr, t0 / 1000, moved,
-			    master_cpu, processor_avail_count);
+			hakios_say("GenericARMPE: sleep_cores: cpu %u %s (%d) in %llu us, %u of its interrupts to cpu %d first; "
+			    "%u processors running; M3 power %04x\n", number, kr == KERN_SUCCESS ? "taken off" : "NOT taken off", kr,
+			    t0 / 1000, moved, master_cpu, processor_avail_count, hakios_m3_power() & 0xffffu);
 		}
 	}
 	if (gDisplayOn != 0 && gParked != 0) {
@@ -269,8 +287,9 @@ sleepCoresWork(thread_call_param_t, thread_call_param_t)
 				gParked &= ~(1u << number);
 			}
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &t0);
-			IOLog("GenericARMPE: sleep_cores: cpu %u %s (%d) in %llu us; %u processors running\n", number,
-			    kr == KERN_SUCCESS ? "started again" : "NOT started again", kr, t0 / 1000, processor_avail_count);
+			hakios_say("GenericARMPE: sleep_cores: cpu %u %s (%d) in %llu us; %u processors running; M3 power %04x\n", number,
+			    kr == KERN_SUCCESS ? "started again" : "NOT started again", kr, t0 / 1000, processor_avail_count,
+			    hakios_m3_power() & 0xffffu);
 		}
 	}
 }
@@ -284,13 +303,13 @@ hakios_display_power(int on)
 		return;
 	}
 	gDisplayOn = on;
-	IOLog("GenericARMPE: the display %s (iOS's power request)%s%s\n", on ? "on" : "off",
+	hakios_say("GenericARMPE: the display %s (iOS's power request)%s%s\n", on ? "on" : "off",
 	    gPanelSleep ? "; panel_sleep=1" : "", gSleepCores ? "; sleep_cores=" : "");
 	if (gPanelSleep) {
 		int error = hakios_s6e3ha8_power(on);
 
 		if (error != 0) {
-			IOLog("GenericARMPE: panel_sleep: the panel says %d\n", error);
+			hakios_say("GenericARMPE: panel_sleep: the panel says %d\n", error);
 		}
 	}
 	if (gSleepCoresCall != NULL) {
@@ -310,12 +329,32 @@ static void
 screenPowerInit(void)
 {
 	PE_parse_boot_argn("panel_sleep", &gPanelSleep, sizeof(gPanelSleep));
+	{
+		/*
+		 * The Exynos 9810's phones (the Galaxy S9, S9+ and Note9): sleep_cores=1 by default, the M3s by their cluster's Aff1
+		 * and the first one kept, as measured on the Note9 (sleep_cores=0 turns it off). The M3s' PMU sequences around
+		 * CPU_OFF and CPU_ON are scion-kernel's drivers/soc/exynos/hakios.exynos_m3.c.
+		 */
+		static const char * const exynos9810_boards[] = { "starlte", "star2lte", "crownlte" };
+		char platform[24] = "";
+
+		(void)PE_parse_boot_arg_str("loader_platform", platform, sizeof(platform));
+		for (size_t i = 0; i < sizeof(exynos9810_boards) / sizeof(exynos9810_boards[0]); i++) {
+			if (strcmp(platform, exynos9810_boards[i]) == 0) {
+				gSleepCores = 1;
+				gSleepKeepMpidr = 0x100;
+				gSleepAff1 = 1;
+			}
+		}
+	}
 	PE_parse_boot_argn("sleep_cores", &gSleepCores, sizeof(gSleepCores));
+	PE_parse_boot_argn("sleep_cores_keep", &gSleepKeepMpidr, sizeof(gSleepKeepMpidr));
+	PE_parse_boot_argn("sleep_cores_aff1", &gSleepAff1, sizeof(gSleepAff1));
 	PE_parse_boot_argn("sleep_cores_after", &gSleepCoresAfter, sizeof(gSleepCoresAfter));
 	if (gSleepCores != 0 && ml_get_cpu_count() > 1) {
 		gSleepCoresCall = thread_call_allocate_with_options(sleepCoresWork, NULL, THREAD_CALL_PRIORITY_KERNEL,
 		    THREAD_CALL_OPTIONS_ONCE);
-		IOLog("GenericARMPE: sleep_cores=%u: %s taken off %u s after the screen goes off\n", gSleepCores,
+		hakios_say("GenericARMPE: sleep_cores=%u: %s taken off %u s after the screen goes off\n", gSleepCores,
 		    gSleepCores >= 2 ? "every core but the boot processor (and the loader's)" : "the performance cores",
 		    gSleepCoresAfter);
 	}
