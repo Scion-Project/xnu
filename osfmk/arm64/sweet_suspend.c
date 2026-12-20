@@ -37,12 +37,12 @@
 #include <arm64/hakios.sweet_suspend.h>
 #include <arm64/sweet_c2.h>
 #include <arm64/sweet_m3off.h>
+#include <arm64/sweet_suspend_priv.h>
 #include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/sweet_gic.h>
 
-/* bsd/dev/starlte_reboot.c (sys/hakios.starlte_reboot.h): WDT1 is fed from the wait loop below, the tick cannot run there */
-extern void starlte_hwdog_sleep_feed(void);
+/* bsd/dev/starlte_reboot.c (sys/hakios.starlte_reboot.h): the sleep feeds of WDT1 (sweet_suspend_wait.c feeds it) */
 extern uint64_t starlte_hwdog_sleep_feeds(void);
 
 #define SWS_NAME                "STARLTE SUSPEND"
@@ -84,12 +84,6 @@ static uint64_t sws_wake_start_cnt;
 static uint64_t sws_wake_us_last, sws_wake_us_min, sws_wake_us_max;
 static uint64_t sws_sleep_ms_last;
 static uint64_t sws_sleep_start_cnt;
-
-static inline uint32_t
-sws_rd(vm_offset_t base, uint32_t off)
-{
-	return *(volatile uint32_t *)(base + off);
-}
 
 static inline void
 sws_wr(vm_offset_t base, uint32_t off, uint32_t v)
@@ -155,7 +149,7 @@ sws_bc_write_raw(const struct sws_breadcrumb *in)
 }
 
 /* Caller holds sws_lock (or runs on boot CPU while all secondaries are quiesced). */
-static void
+void
 sws_bc_mark_locked(enum sws_bc_step step, unsigned int cpu)
 {
 	if (sws_bc_va == 0) {
@@ -229,24 +223,6 @@ sws_pmu_core_on(unsigned int cpu)
 	sws_set(sws_pmu, SWS_PMU_EVT_GRP2_EN, bit, false);
 	__builtin_arm_dsb(DSB_SY);
 	sws_lock_give();
-}
-
-static uint32_t
-sws_collect_wake_spis(void)
-{
-	static const uint32_t ids[] = {
-		SWS_INTID_POWER, SWS_INTID_BIXBY, SWS_INTID_PMIC, SWS_INTID_RTC_ALARM,
-		SWS_INTID_WLAN_WAKE, SWS_INTID_PCIE_WAKE, SWS_INTID_PCIE_RC,
-		SWS_INTID_MODEM_IPC, SWS_INTID_MODEM_ACTIVE, SWS_INTID_MODEM_FAIL,
-		SWS_INTID_MCT_G0
-	};
-	uint32_t mask = 0u;
-	for (unsigned int i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
-		if (starlte_gic_spi_is_pending(ids[i])) {
-			mask |= sws_intid_to_wspi_bit(ids[i]);
-		}
-	}
-	return mask;
 }
 
 static void
@@ -581,43 +557,10 @@ sweet_suspend_quiesce(void)
 		wake_s = sws_auto_wake_secs(mode);
 	}
 	uint64_t auto_deadline = wake_s != 0u ? (hw_start + (uint64_t)wake_s * frq) : 0ULL;
-	/* Snapshot GPA0 at entry so an unserviced pre-existing low PMIC_IRQB (GPA0-1) never loops wakeups. */
-	uint32_t gpa0_entry = sws_alive != 0 ? sws_rd(sws_alive, SWS_GPA0_DAT) : 0xffu;
-
-	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
-	__builtin_arm_wsr64("CNTP_CTL_EL0", 0ULL);
-	__builtin_arm_isb(ISB_SY);
-	sws_bc_mark_locked(SWS_BC_WFI_ENTER, cpu);
-
-	enum sws_wake_reason reason = SWS_WAKE_NONE;
-	uint32_t wfi_ticks = 0u;
-	for (;;) {
-		starlte_hwdog_sleep_feed();     /* WDT1 (80 s): fed while this loop turns, every 50 ms at most */
-		uint64_t now_cnt = __builtin_arm_rsr64("CNTVCT_EL0");
-		uint32_t gpa0 = sws_alive != 0 ?
-		    (sws_rd(sws_alive, SWS_GPA0_DAT) | (~gpa0_entry & SWS_PIN_PMIC_GPA0)) : 0xffu;
-		uint32_t gpa2 = sws_alive != 0 ? sws_rd(sws_alive, SWS_GPA2_DAT) : 0xffu;
-		uint32_t wspi = sws_collect_wake_spis();
-		bool auto_exp = (auto_deadline != 0ULL && now_cnt >= auto_deadline);
-		reason = sws_decode_wake_reason(gpa0, gpa2, wspi, auto_exp);
-		if (reason != SWS_WAKE_NONE) {
-			break;
-		}
-		if (++wfi_ticks >= 20u) {
-			wfi_ticks = 0u;
-			sws_bc_mark_locked(SWS_BC_WFI_TICK, cpu);
-		}
-		uint64_t next = now_cnt + tick_50ms;
-		if (auto_deadline != 0ULL && auto_deadline < next) {
-			next = auto_deadline;
-		}
-		__builtin_arm_wsr64("CNTV_CVAL_EL0", next);
-		__builtin_arm_wsr64("CNTV_CTL_EL0", 1ULL);     /* ENABLE=1, IMASK=0: wakes WFI with DAIF.I=1 */
-		__builtin_arm_isb(ISB_SY);
-		__builtin_arm_wfi();
-		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
-		__builtin_arm_isb(ISB_SY);
-	}
+	struct sws_wait wait = {
+		.alive = sws_alive, .tick = tick_50ms, .auto_deadline = auto_deadline, .cpu = cpu,
+	};
+	enum sws_wake_reason reason = sws_wait_for_wake(&wait);
 
 	uint64_t wake_cnt = __builtin_arm_rsr64("CNTVCT_EL0");
 	sws_wake_start_cnt = wake_cnt;
