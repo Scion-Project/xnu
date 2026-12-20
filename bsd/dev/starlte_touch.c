@@ -50,11 +50,11 @@ unsigned long long starlte_touch_script_t0;
  *   startouch_ms=N   the polling period, 2..20 ms (Scion: 4; here 5 by default).
  *   startouch_off_ms=N  with the screen off (iOS's request, starlte_display_power.c), no finger down, the INT pin high
  *                    and no event for a second: the period this long instead (up to 200 ms; hakios.screen_off.h). The
- *                    first poll after the screen comes on, or after an event, is back at startouch_ms. 0 or none: as on
+ *                    first poll after the screen comes on, or after an event, is back at startouch_ms. 100 if not given; 0: as on
  *                    (docs/ios27/SLEEP.md stage 1: 200 polls a second over I2C with the screen off).
  */
 static unsigned st_poll_ms = 5;
-static unsigned st_off_ms;
+static unsigned st_off_ms = 100;
 static uint64_t st_last_event;          /* the thread's: mach time of the last finger event */
 
 #define ST_CMU_PERIC0_PA        0x10400000u     /* gates +0x2018/0x206c/0x20dc/0x20e0, QCH +0x3038 */

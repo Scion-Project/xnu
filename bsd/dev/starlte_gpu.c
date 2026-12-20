@@ -2102,14 +2102,14 @@ static uint32_t sgu_q_spin_us = 200;                    /* boot-arg sgu_spin_us 
  */
 static uint32_t sgu_q_depth = SGU_QUEUE;
 /*
- * boot-arg sgu_flushred=1 (off by default): the Mali's flush reduction, as Linux's Panfrost driver uses it on this GPU.
+ * boot-arg sgu_flushred=0 turns it off (on by default; cooblg's Note9 port runs it, Scion's mali_flushred=): the Mali's flush reduction, as Linux's Panfrost driver uses it on this GPU.
  * Every chain is configured to clean and invalidate the GPU's caches when it starts and when it ends. With flush
  * reduction the chain also carries the GPU's flush count as it was when the chain was submitted (LATEST_FLUSH,
  * register 0x38, into the slot's FLUSH_ID_NEXT, 0x70), and the GPU leaves out the flush at the start when a flush
  * has happened since then: for a chain that waited in the queue behind another one, always. 1,100 small chains a
  * second each pay that flush today.
  */
-static uint32_t sgu_flushred;
+static uint32_t sgu_flushred = 1;
 /*
  * boot-arg sgu_irq=1 (off by default; NOT run on a phone): the queue's worker sleeps until the GPU's job interrupt says a
  * chain has ended instead of napping sgu_nap_us at a time and looking. The Mali's three lines, from Samsung's device tree
