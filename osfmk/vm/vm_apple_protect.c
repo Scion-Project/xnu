@@ -631,9 +631,10 @@ retry_src_fault:
 		}
 		if (ret) {
 			/*
-			 * Decryption failed.  Abort the fault.
+			 * Decryption failed.  Honor KERN_MEMORY_ERROR as a fatal fault
+			 * (SIGBUS) instead of entering an infinite KERN_ABORTED retry loop.
 			 */
-			retval = KERN_ABORTED;
+			retval = (ret == KERN_MEMORY_ERROR) ? KERN_MEMORY_ERROR : KERN_ABORTED;
 		}
 
 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);
