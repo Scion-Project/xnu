@@ -41,6 +41,10 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/sweet_gic.h>
 
+/* bsd/dev/starlte_reboot.c (sys/hakios.starlte_reboot.h): WDT1 is fed from the wait loop below, the tick cannot run there */
+extern void starlte_hwdog_sleep_feed(void);
+extern uint64_t starlte_hwdog_sleep_feeds(void);
+
 #define SWS_NAME                "STARLTE SUSPEND"
 #define SWS_PMU_CPU_INFORM(p)   (0x0860u + 4u * (p))
 #define SWS_PMU_STATUS(cpu)     ((cpu) < 4u ? 0x2024u + 8u * (cpu) : 0x2004u + 8u * ((cpu) - 4u))
@@ -452,8 +456,9 @@ sweet_suspend_post_resume(void)
 	sweet_c2_block(0);
 	if (oerr == 0ULL) {
 		printf(SWS_NAME ": cycle %llu woke by %s after %llu ms; kernel wake %llu us (min %llu max %llu); "
-		    "cpuoff ok=%llu fb=%llu order_err=0\n", cycles, sws_wake_reason_name(wr), sws_sleep_ms_last,
-		    lat_us, sws_wake_us_min, sws_wake_us_max, ok, fb);
+		    "cpuoff ok=%llu fb=%llu order_err=0; hwdog sleep feeds %llu\n", cycles, sws_wake_reason_name(wr),
+		    sws_sleep_ms_last, lat_us, sws_wake_us_min, sws_wake_us_max, ok, fb,
+		    (unsigned long long)starlte_hwdog_sleep_feeds());
 	} else {
 		printf(SWS_NAME ": cycle %llu woke by %s after %llu ms; kernel wake %llu us (min %llu max %llu); "
 		    "cpuoff ok=%llu fb=%llu order_err=%llu (%s@%s m=0x%x c=%u)\n",
@@ -587,6 +592,7 @@ sweet_suspend_quiesce(void)
 	enum sws_wake_reason reason = SWS_WAKE_NONE;
 	uint32_t wfi_ticks = 0u;
 	for (;;) {
+		starlte_hwdog_sleep_feed();     /* WDT1 (80 s): fed while this loop turns, every 50 ms at most */
 		uint64_t now_cnt = __builtin_arm_rsr64("CNTVCT_EL0");
 		uint32_t gpa0 = sws_alive != 0 ?
 		    (sws_rd(sws_alive, SWS_GPA0_DAT) | (~gpa0_entry & SWS_PIN_PMIC_GPA0)) : 0xffu;

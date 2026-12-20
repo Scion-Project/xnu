@@ -2,7 +2,8 @@
  * Host test for bsd/dev/starlte_hwdog.h (the S9's SoC watchdog behind sweetwdog) against a simulated WDT1: the counter
  * runs at 793.457 Hz while WTCON's enable bit is set and resets the "SoC" at zero when the reset bit is set and the PMU
  * lets the request through. Good runs must never reset; the broken variants (the tick stops, a sleep entered with WDT1
- * counting, a stop that is resumed when it must not be) must reset or be caught.
+ * counting and no feeding wait loop, a wait loop that hangs, a stop that is resumed when it must not be) must reset or
+ * be caught.
  *   cc -I bsd/dev -o /tmp/hwdog_test tools/tests/sweet_hwdog/hwdog_test.c && /tmp/hwdog_test
  */
 #include <stddef.h>
@@ -72,10 +73,26 @@ check(const char *what, int ok)
 static struct starlte_hwdog
 fresh(void)
 {
-	struct starlte_hwdog d = { wdt, pmu, HWDOG_OFF, 0, 0 };
+	struct starlte_hwdog d = { wdt, pmu, HWDOG_OFF, 0, 0, 0 };
 	hw_power_on();
 	last_wtcnt_seen = wdt[STARLTE_WTCNT];
 	return d;
+}
+
+/* a system sleep: the tick stopped, the wait loop turning every 50 ms (feeding = 0: a loop that does not feed) */
+static void
+sleep_for(struct starlte_hwdog *d, double secs, int feeding)
+{
+	for (double ms = 0; ms < secs * 1000 && !was_reset; ms += 50) {
+		hw_advance(50);
+		if (feeding) {
+			uint64_t before = d->feeds;
+			starlte_hwdog_core_sleep_feed(d);
+			if (d->feeds != before) {
+				cnt = wdt[STARLTE_WTCNT];
+			}
+		}
+	}
 }
 
 /* run with ticks every 2 s for `secs` (ticking = 0: the tick has stopped) */
@@ -148,6 +165,39 @@ main(void)
 	check("broken: a sleep entered with WDT1 counting is caught before it and resets in it", caught && was_reset);
 
 	d = fresh(); starlte_hwdog_core_run(&d); cnt = wdt[STARLTE_WTCNT];
+	run_for(&d, 30, 1);
+	sleep_for(&d, 600, 1);
+	check("a 10 min sleep whose wait loop feeds WDT1: no reset, still running", !was_reset && d.state == HWDOG_RUNNING &&
+	    d.sleep_feeds >= 11999);
+	run_for(&d, 300, 1);
+	check("awake again after it: the tick goes on feeding, no reset", !was_reset);
+
+	d = fresh(); starlte_hwdog_core_run(&d); cnt = wdt[STARLTE_WTCNT];
+	run_for(&d, 30, 1); t0 = now_ms;
+	sleep_for(&d, 300, 0);
+	check("broken: a wait loop that does not feed -> reset 80 s into the sleep", was_reset &&
+	    reset_at_ms - t0 > 78000 && reset_at_ms - t0 < 81000);
+
+	d = fresh(); starlte_hwdog_core_run(&d); cnt = wdt[STARLTE_WTCNT];
+	sleep_for(&d, 20, 1); t0 = now_ms;
+	sleep_for(&d, 200, 0);
+	check("broken: the wait loop hangs mid-sleep (stops turning) -> reset 80 s later", was_reset &&
+	    reset_at_ms - t0 > 79000 && reset_at_ms - t0 < 81000);
+
+	d = fresh(); starlte_hwdog_core_run(&d); cnt = wdt[STARLTE_WTCNT];
+	d.test = 1; t0 = now_ms;
+	sleep_for(&d, 200, 1);
+	check("kern.sweethwdog_test=1 holds in a sleep too: no feed -> reset in 80 s", was_reset && d.sleep_feeds == 0 &&
+	    reset_at_ms - t0 > 79000 && reset_at_ms - t0 < 81000);
+
+	d = fresh(); sleep_for(&d, 300, 1);
+	check("never armed: the sleep feed writes nothing", d.feeds == 0 && wdt[STARLTE_WTCON] == 0 && !was_reset);
+
+	d = fresh(); starlte_hwdog_core_run(&d); cnt = wdt[STARLTE_WTCNT];
+	starlte_hwdog_core_stop(&d, HWDOG_HANDED_OVER); sleep_for(&d, 1, 1);
+	check("handed over: the sleep feed does not feed", d.sleep_feeds == 0);
+
+	d = fresh(); starlte_hwdog_core_run(&d); cnt = wdt[STARLTE_WTCNT];
 	starlte_hwdog_core_stop(&d, HWDOG_HANDED_OVER);
 	starlte_hwdog_core_resume(&d); tick(&d);
 	check("handed to the warm restart: stopped for good (resume and tick do nothing)", d.state == HWDOG_HANDED_OVER &&
@@ -168,8 +218,9 @@ main(void)
 	d = fresh(); starlte_hwdog_core_stop(&d, HWDOG_SUSPENDED); starlte_hwdog_core_resume(&d);
 	check("never armed: a suspend/resume pair does not arm it", d.state == HWDOG_OFF && wdt[STARLTE_WTCON] == 0);
 
-	struct starlte_hwdog none = { NULL, pmu, HWDOG_OFF, 0, 0 };
+	struct starlte_hwdog none = { NULL, pmu, HWDOG_OFF, 0, 0, 0 };
 	starlte_hwdog_core_tick(&none); starlte_hwdog_core_stop(&none, HWDOG_SUSPENDED); starlte_hwdog_core_last_feed(&none);
+	(void)starlte_hwdog_core_sleep_feed(&none);
 	check("not mapped: every call is a no-op", none.state == HWDOG_OFF && !starlte_hwdog_core_sleep_unsafe(&none));
 
 

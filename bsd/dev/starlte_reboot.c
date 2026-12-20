@@ -435,8 +435,10 @@ SYSCTL_QUAD(_kern, OID_AUTO, sweetwdog_user_age_ms, CTLFLAG_RD | CTLFLAG_LOCKED 
  * Boot-arg sweethwdog=0 leaves it off (on wherever sweetwdog= is on the line). Never armed with debug= DB_HALT.
  *
  * Who stops it, and how (lines "STARLTE HWDOG: ..."):
- *   - a system sleep: starlte_hwdog_suspend() before the cores go down (stopped: the tick does not run asleep, and
- *     mach_absolute_time() is paused there), starlte_hwdog_resume() after the wake (fed and running again);
+ *   - a system sleep does not stop it: the boot CPU's wait loop (osfmk/arm64/sweet_suspend.c) calls
+ *     starlte_hwdog_sleep_feed() on every turn, since the tick does not run asleep (mach_absolute_time() is paused
+ *     there). A sleep whose loop hangs is reset 80 s later. starlte_hwdog_suspend()/_resume() stay for a sleep path
+ *     that cannot feed it;
  *   - the warm restart: starlte_hwdog_handover() (no more feeding; starlte_warm.c then arms WDT1 for its own 60 s and
  *     the loader stops it);
  *   - the kernel debugger: sweet_debugger_hook, before KDP waits (stopped, for good);
@@ -538,6 +540,19 @@ starlte_hwdog_handover(void)
 	starlte_hwdog_core_stop(&starlte_hwdog, HWDOG_HANDED_OVER);
 	starlte_swd_clean_end();                        /* a warm restart is deliberate */
 	(void)ml_set_interrupts_enabled(on);
+}
+
+/* From the wait loop of a system sleep (interrupts off, console suspended): no lock, no log. */
+void
+starlte_hwdog_sleep_feed(void)
+{
+	(void)starlte_hwdog_core_sleep_feed(&starlte_hwdog);
+}
+
+uint64_t
+starlte_hwdog_sleep_feeds(void)
+{
+	return starlte_hwdog.sleep_feeds;
 }
 
 int
