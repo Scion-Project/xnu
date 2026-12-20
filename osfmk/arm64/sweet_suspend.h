@@ -14,6 +14,18 @@
 #define SWEET_SUSPEND 0
 #endif
 
+#if !defined(__ASSEMBLER__)
+#include <sys/cdefs.h>
+#include <stdint.h>
+__BEGIN_DECLS
+/*
+ * The reason of the last system-sleep wake (enum sws_wake_reason: 1 power key, 2 Bixby key, ...), once: 0 after it has
+ * been taken, and always 0 on boards without SWEET_SUSPEND. The keys driver (bsd/dev/hakios.exynos_keys.c) takes it.
+ */
+uint32_t sweet_suspend_take_wake(void);
+__END_DECLS
+#endif
+
 #if SWEET_SUSPEND && !defined(__ASSEMBLER__)
 #include <sys/cdefs.h>
 #include <stdbool.h>

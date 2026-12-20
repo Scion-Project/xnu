@@ -43,6 +43,8 @@ sws_wait_for_wake(const struct sws_wait *w)
 {
 	/* Snapshot GPA0 at entry so an unserviced pre-existing low PMIC_IRQB (GPA0-1) never loops wakeups. */
 	uint32_t gpa0_entry = w->alive != 0 ? sws_rd(w->alive, SWS_GPA0_DAT) : 0xffu;
+	/* USB (bit 7): the controller's event count at entry; only events added while asleep wake it. */
+	uint32_t usb_entry = w->dwc3 != 0 ? sws_rd(w->dwc3, SWS_DWC3_GEVNTCOUNT) : 0xffffffffu;
 
 	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
 	__builtin_arm_wsr64("CNTP_CTL_EL0", 0ULL);
@@ -58,6 +60,9 @@ sws_wait_for_wake(const struct sws_wait *w)
 		    (sws_rd(w->alive, SWS_GPA0_DAT) | (~gpa0_entry & SWS_PIN_PMIC_GPA0)) : 0xffu;
 		uint32_t gpa2 = w->alive != 0 ? sws_rd(w->alive, SWS_GPA2_DAT) : 0xffu;
 		uint32_t wspi = sws_collect_wake_spis();
+		if (w->dwc3 != 0 && sws_usb_events_new(usb_entry, sws_rd(w->dwc3, SWS_DWC3_GEVNTCOUNT))) {
+			wspi |= SWS_WSPI_USB;
+		}
 		bool auto_exp = (w->auto_deadline != 0ULL && now_cnt >= w->auto_deadline);
 		reason = sws_decode_wake_reason(gpa0, gpa2, wspi, auto_exp);
 		if (reason != SWS_WAKE_NONE) {

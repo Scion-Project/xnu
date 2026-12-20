@@ -22,6 +22,7 @@ void sws_bc_mark_locked(enum sws_bc_step step, unsigned int cpu);
 
 struct sws_wait {
 	vm_offset_t alive;              /* the ALIVE GPIO block (keys, PMIC line), 0 if not mapped */
+	vm_offset_t dwc3;               /* the USB controller, mapped only for sweetsleep bit 7, else 0 */
 	uint64_t tick;                  /* a turn, in CNTVCT counts (50 ms) */
 	uint64_t auto_deadline;         /* CNTVCT of the unattended wake, 0 = none */
 	unsigned int cpu;               /* the boot CPU */
