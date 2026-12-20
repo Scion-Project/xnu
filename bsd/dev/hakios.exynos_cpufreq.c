@@ -2666,6 +2666,13 @@ hakios_exynos_cpufreq_gov_start(void)
 	(void)PE_parse_boot_argn("gov_off_after_s", &off_after_s, sizeof(off_after_s));
 	(void)PE_parse_boot_argn("gov_idle_big_min", &idle_big_min, sizeof(idle_big_min));
 	(void)PE_parse_boot_argn("gov_idle_after_ms", &idle_after_ms, sizeof(idle_after_ms));
+	{
+		/* gov_off_park=1 by default, the Note9's sleep_cores (sleep_cores=0: none, as before; a gov_off_park= given wins) */
+		uint32_t sleep_cores = 1;
+
+		(void)PE_parse_boot_argn("sleep_cores", &sleep_cores, sizeof(sleep_cores));
+		off_park = sleep_cores != 0 ? 1 : 0;
+	}
 	(void)PE_parse_boot_argn("gov_off_park", &off_park, sizeof(off_park));
 	(void)PE_parse_boot_argn("gov_off_log", &off_log_s, sizeof(off_log_s));
 	if (idle_big_min != 0 || off_park != 0) {

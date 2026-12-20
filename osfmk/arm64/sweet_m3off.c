@@ -132,9 +132,13 @@ m3_us(uint64_t abs)
 void
 sweet_m3off_init(void)
 {
-	uint32_t mode = 0;
+	uint32_t mode, sleep_cores = 1;
 
-	if (!PE_parse_boot_argn("m3off", &mode, sizeof(mode)) || mode == 0) {
+	/* m3off=2 by default, the Note9's sleep_cores (sleep_cores=0: off, as before; an m3off= given wins) */
+	(void)PE_parse_boot_argn("sleep_cores", &sleep_cores, sizeof(sleep_cores));
+	mode = sleep_cores != 0 ? 2 : 0;
+	(void)PE_parse_boot_argn("m3off", &mode, sizeof(mode));
+	if (mode == 0) {
 		return;
 	}
 	if (ml_get_topology_info()->num_cpus != 8 || !m3_is_m3(M3_LAST)) {
