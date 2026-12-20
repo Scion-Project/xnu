@@ -15,6 +15,7 @@ struct hakios_exynos_spi {
 	const char *name;               /* for the log */
 	uint64_t regs_pa;               /* the SPI */
 	uint64_t usi_mode_pa;           /* the USI's mode word in its system register block: 2 makes it an SPI */
+	uint32_t usi_mode;              /* the mode word to write there, 0: 2 (a USI v2 block's SPI); a USI v1 one's differs (the 8895) */
 	uint64_t cmu_pa;                /* the CMU block its clocks are in, and in it: */
 	uint32_t cmu_size;
 	uint32_t gates[4], ngates;      /*   gates forced on (bit 20 manual, bit 21 on) */
