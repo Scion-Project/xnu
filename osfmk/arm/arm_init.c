@@ -195,7 +195,7 @@ static const char starlte_default_bootargs[] =
     "vm_compression_limit=196608 cs_integrity_skip=1 sweetmemscale=4 sweetacl=1 sweetpanic=1 usb_gadget=5 "
     "sweetinject=/usr/lib/s.dylib,backboardd,Preferences;/usr/lib/m.dylib,@bundle,-MobileSafari,-Photos,-com.apple.WebKit.WebContent,-IDSBlastDoorService;/usr/lib/b.dylib,backboardd "
     "sbprof=0 sbmtl=1 extra_ram=1 extra_ram_mask=127 cpufreq_gov=1 cpufreq_gov_big_min=1794000 "
-    "sweetm3unpin=2 sweetspeed=24217599 " /* 0x187FF | 0x100000 (HFS pclass) | 0x200000 (MNT_CPROTECT) | 0x400000 (SweetKeyStore sls=3) | 0x1000000 (APFS purgeable fsctl) */
+    "sweetm3unpin=2 sweetspeed=459114495 " /* both S9s' line since 20 December 2026 (below); before: 24217599 = 0x187FF | 0x100000 (HFS pclass) | 0x200000 (MNT_CPROTECT) | 0x400000 (SweetKeyStore sls=3) | 0x1000000 (APFS purgeable fsctl) */
     /*
      * The S9's own hardware, on by default since 17 November 2026 so that one image has all of it to test together
      * (each was merged off; a run turns one off again by naming it on the loader's line: cp=0, abox=0, ...).
@@ -207,11 +207,11 @@ static const char starlte_default_bootargs[] =
      * NV data read from EFS READ ONLY into RAM (cp_nv=2: nothing is written to the phone) and its data context as
      * pdp_ip0 (cp_if=1: no data without cp_apn=, which only a run gives).
      */
-    "tmu=3 shub=6 shub_hid=3 sweethalt=1 sweetfg=1 rtc_pmic=1 persona_lax=1 wifi_pcie=6 brcmfmac=8 "
+    "tmu=3 shub=6 shub_hid=243 sweethalt=1 sweetfg=1 rtc_pmic=1 persona_lax=1 wifi_pcie=6 brcmfmac=8 "
     /* On by default since 24 November 2026: the charger guard (bsd/dev/starlte_charger.c): the charger's watchdog fed,
      * Samsung's temperature bands and limits for the charger type. Its fast-charge path (sweetafc=1) stays off. */
     "sweetchg=2 "
-    "abox=8 max98512=3 cs47l93=6 abox_mic=1 abox_rmem=1 bt=7 "
+    "abox=8 max98512=3 cs47l93=6 abox_mic=3 abox_rmem=1 bt=7 "
     "cp=7 cp_nv=2 cp_delay=40 cp_rfs=1 cp_if=1 "
     /*
      * On by default since 18 November 2026, at the owner's word ("enable all features"; faults are for follow-ups):
@@ -236,7 +236,17 @@ static const char starlte_default_bootargs[] =
      * Not here: bt_module= (the module is read from the chip's OTP when it is not named; one phone names its own to skip
      * that ~9 s wait) and sweetfb_lh= (it must match the device tree's canvas: make-boot-image.sh writes both).
      */
-    "bt_vsc=1 bt_addr_efs=1 sweet_priv_ent=1 wifi_delay=10";
+    "bt_vsc=1 bt_addr_efs=1 sweet_priv_ent=1 wifi_delay=10 "
+    /*
+     * Built in since 20 December 2026, to give the loader's 607 bytes room: the settings both S9s' lines carried, unchanged and
+     * identical, through the iOS 27.3 runs of 18-20 December (phone 1 ch-27_3-appstore-v5, phone 2 ch-main-p2-b543), so that a
+     * test line need not repeat them (and sweetspeed=, shub_hid=, abox_mic= above take those lines' values). Each can still be
+     * set on the loader's line. Left on the line on purpose: sweetinject= (each line's own dylibs), sweetfb_lh= (the device
+     * tree's canvas, written by make-boot-image.sh), sweetepoch= (the image's own time), devsh=, haptics= and torch= (asked for
+     * by a line, never by default).
+     */
+    "sbgl=0 wifi_noise=1 sta_rejoin=3 cam_s9_cached=1 cam_idle_stop=3000 sweetsurfdim=16777216 sweetmanifest=1 sweetfb_align=1 "
+    "backlight=1 cs47l93_hp=3 audio_receiver=1 shub_lcd=1 sweetwdog=60 sweetfb_fadeoff=3 sweetsyscfg=1";
 
 /* STARLTE_BOOTARGS_ASSEMBLY_BEGIN: from here to ..._END builds on its own too (a host test of the line's assembly). */
 static bool
@@ -341,11 +351,14 @@ starlte_bootargs_assemble(char *out, size_t outsz, const char *loader, const cha
 /* STARLTE_BOOTARGS_ASSEMBLY_END */
 
 /*
- * Every default appended costs at most its own bytes plus one separator, so a line of BOOT_LINE_LENGTH - 1 bytes
- * from the loader and all of starlte_default_bootargs fit together: the defaults can no longer be left out for room.
- * A default added past this budget stops the build here instead of dropping silently on a phone.
+ * Every default appended costs at most its own bytes plus one separator, so the longest line the S9's loader can hand over
+ * (STARLTE_LOADER_LINE: its payload's 607 bytes and the NUL, tools/ios27/s9/make-boot-image.sh) and all of
+ * starlte_default_bootargs fit together: the defaults can no longer be left out for room. A default added past this budget stops
+ * the build here instead of dropping silently on a phone. (Until 20 December 2026 the budget took the whole BOOT_LINE_LENGTH,
+ * 1024, which no S9 loader fills; a longer line from another loader would still drop the last defaults, and say so.)
  */
-_Static_assert(PE_BOOT_ARGS_LENGTH >= BOOT_LINE_LENGTH + sizeof(starlte_default_bootargs),
+#define STARLTE_LOADER_LINE 608
+_Static_assert(PE_BOOT_ARGS_LENGTH >= STARLTE_LOADER_LINE + sizeof(starlte_default_bootargs),
     "STARLTE: the effective boot line (PE_BOOT_ARGS_LENGTH) cannot hold the loader's line and every default");
 
 /* Read by PE_boot_args() (pexpert/arm/pe_bootargs.c); read only once the kernel's constant data is locked down. */
