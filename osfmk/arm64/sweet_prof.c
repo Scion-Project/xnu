@@ -11,6 +11,9 @@
  * Plus how late the ticks were and where interrupt time went (how long interrupts stay masked, and by which handler):
  *   "SWEET PROF late: <20us N, <100us N, <300us N, <1ms N, <3ms N, more N; max M us, sum S ms"
  *   "SWEET PROF irq (id: count x avg us = ms, max us): 30: 9000 x 12 = 108, 400; ... the rest R ms"   (30: the timer)
+ * and who asks for the timer interrupts: each timer callout by its function, each wait that timed out by where it waited:
+ *   "SWEET PROF timers (function:callouts): fffffff0071c2a40:9120 ...; the rest R, not kept K"
+ *   "SWEET PROF wake: 4980 kernel_task[0]: PC PC PC ..."   (return addresses from the switch outwards; one ending in 1: a continuation)
  * and a kernel pc ending in 1, 2 or 3: a caller of a sample taken as interrupts were unmasked (sweet_prof_sample).
  * Plus the time spent inside the arm64e/LSE emulator (sweet_a64e.c), by class:
  *   "SWEET PROF emu: lse N x A ns, a64e N x A ns, pins P"
@@ -40,6 +43,16 @@ sweet_prof_running_setup(__unused processor_t processor, __unused uint64_t now)
 
 void
 sweet_prof_irq(__unused uint32_t intid, __unused uint64_t abs)
+{
+}
+
+void
+sweet_prof_timer(__unused void *func)
+{
+}
+
+void
+sweet_prof_wake(__unused thread_t thread)
 {
 }
 #else
@@ -234,6 +247,147 @@ sweet_prof_irq(uint32_t intid, uint64_t abs)
 	}
 }
 
+/*
+ * Who asks for timer interrupts. timer_call.c, each timer callout as it is run: a count by its function ("SWEET PROF
+ * timers"). sched_prim.c thread_timer_expire(), each thread a wait's timeout wakes: a count by where it waited
+ * ("SWEET PROF wake"), the return addresses on its kernel stack from the switch outwards (thread_invoke, thread_block,
+ * the sleep, then who slept), or its continuation when it waits without a stack. Called under the thread's lock with
+ * the thread waiting, so the stack is its own and is not handed on meanwhile; one still running towards its block
+ * (TH_RUN) has no saved registers yet and is counted with no addresses.
+ */
+#define SP_TF 48
+#define SP_WK 128
+#define SP_WK_PCS 8
+static struct { void *volatile func; uint32_t n; } sp_tf[SP_TF];
+static struct sp_wake { volatile uint64_t key; uint32_t n; int pid; uint64_t pc[SP_WK_PCS]; } sp_wk[SP_WK];
+static uint32_t sp_tf_lost, sp_wk_lost, sp_wk_all;
+
+void
+sweet_prof_timer(void *func)
+{
+	for (unsigned i = 0, h = (unsigned)(((uintptr_t)func >> 4) % SP_TF); i < SP_TF; i++, h = (h + 1) % SP_TF) {
+		void *f = sp_tf[h].func;
+		if (f == NULL && os_atomic_cmpxchg(&sp_tf[h].func, NULL, func, relaxed)) {
+			f = func;
+		} else if (f == NULL) {
+			f = sp_tf[h].func;
+		}
+		if (f == func) {
+			os_atomic_inc(&sp_tf[h].n, relaxed);
+			return;
+		}
+	}
+	os_atomic_inc(&sp_tf_lost, relaxed);
+}
+
+void
+sweet_prof_wake(thread_t thread)
+{
+	uint64_t pc[SP_WK_PCS] = { 0 };
+	int n = 0;
+	int pid = task_pid(get_threadtask(thread));
+	vm_offset_t base = thread->kernel_stack;
+
+	os_atomic_inc(&sp_wk_all, relaxed);
+	if (thread->continuation != NULL) {
+		pc[n++] = (uint64_t)(uintptr_t)thread->continuation | 1;
+	} else if (base != 0 && (thread->state & TH_RUN) == 0 && thread->machine.kstackptr != NULL) {
+		const struct arm_kernel_saved_state *ss = &((thread_kernel_state_t)thread->machine.kstackptr)->machine.ss;
+		uint64_t fp = ss->fp;
+
+		pc[n++] = ss->lr;
+		while (n < SP_WK_PCS && sp_on_stack(thread, fp)) {
+			uint64_t next = ((const uint64_t *)fp)[0];
+
+			pc[n++] = ((const uint64_t *)fp)[1];
+			if (next <= fp) {
+				break;
+			}
+			fp = next;
+		}
+	}
+	uint64_t key = 0x9e3779b97f4a7c15ULL * (uint64_t)(pid + 1);
+	for (int i = 0; i < n; i++) {
+		key = (key ^ pc[i]) * 0x100000001b3ULL;
+	}
+	key |= 1;
+	for (unsigned i = 0, h = (unsigned)((key >> 20) % SP_WK); i < SP_WK; i++, h = (h + 1) % SP_WK) {
+		struct sp_wake *e = &sp_wk[h];
+		uint64_t k = e->key;
+		if (k == 0) {
+			if (os_atomic_cmpxchg(&e->key, 0, key, relaxed)) {
+				e->pid = pid;
+				for (int j = 0; j < SP_WK_PCS; j++) {
+					e->pc[j] = pc[j];
+				}
+				k = key;
+			} else {
+				k = e->key;
+			}
+		}
+		if (k == key) {
+			os_atomic_inc(&e->n, relaxed);
+			return;
+		}
+	}
+	os_atomic_inc(&sp_wk_lost, relaxed);
+}
+
+/* the two lists above, the most frequent first; each report starts them again */
+static void
+sp_wakers_report(void (*namefn)(int pid, char *buf, int size))
+{
+	char line[400];
+	int ln = snprintf(line, sizeof(line), "SWEET PROF timers (function:callouts):");
+
+	for (int pick = 0; pick < 12; pick++) {
+		int best = -1;
+		for (int i = 0; i < SP_TF; i++) {
+			if (sp_tf[i].n != 0 && (best < 0 || sp_tf[i].n > sp_tf[best].n)) {
+				best = i;
+			}
+		}
+		if (best < 0 || ln >= (int)sizeof(line) - 40) {
+			break;
+		}
+		ln += snprintf(line + ln, sizeof(line) - (size_t)ln, " %llx:%u", (uint64_t)VM_KERNEL_UNSLIDE(sp_tf[best].func),
+		    os_atomic_xchg(&sp_tf[best].n, 0, relaxed));
+	}
+	uint32_t rest = 0;
+	for (int i = 0; i < SP_TF; i++) {
+		rest += os_atomic_xchg(&sp_tf[i].n, 0, relaxed);
+	}
+	printf("%s; the rest %u, not kept %u\n", line, rest, os_atomic_xchg(&sp_tf_lost, 0, relaxed));
+
+	uint32_t all = os_atomic_xchg(&sp_wk_all, 0, relaxed), shown = 0;
+	for (int pick = 0; pick < 16; pick++) {
+		int best = -1;
+		for (int i = 0; i < SP_WK; i++) {
+			if (sp_wk[i].n != 0 && (best < 0 || sp_wk[i].n > sp_wk[best].n)) {
+				best = i;
+			}
+		}
+		if (best < 0 || sp_wk[best].n < 20) {
+			break;
+		}
+		char name[24];
+		uint32_t cnt = os_atomic_xchg(&sp_wk[best].n, 0, relaxed);
+
+		namefn(sp_wk[best].pid, name, sizeof(name));
+		ln = snprintf(line, sizeof(line), "SWEET PROF wake: %u %s[%d]:", cnt, name, sp_wk[best].pid);
+		for (int j = 0; j < SP_WK_PCS && sp_wk[best].pc[j] != 0; j++) {
+			ln += snprintf(line + ln, sizeof(line) - (size_t)ln, " %llx", (uint64_t)VM_KERNEL_UNSLIDE(sp_wk[best].pc[j]));
+		}
+		printf("%s\n", line);
+		shown += cnt;
+	}
+	for (int i = 0; i < SP_WK; i++) {
+		sp_wk[i].n = 0;
+	}
+	printf("SWEET PROF wake: %u timed-out waits in all, %u in the lines above, %u not kept\n", all, shown,
+	    os_atomic_xchg(&sp_wk_lost, 0, relaxed));
+}
+
 /* sched_prim.c thread_dispatch: a CPU leaves idle */
 void
 sweet_prof_running_setup(processor_t processor, uint64_t now)
@@ -365,6 +519,7 @@ sweet_prof_report(uint64_t window_ns, void (*namefn)(int pid, char *buf, int siz
 		absolutetime_to_nanoseconds(rest, &rest);
 		printf("%s the rest %llu ms\n", line, rest / NSEC_PER_MSEC);
 	}
+	sp_wakers_report(namefn);
 
 	uint32_t old = os_atomic_load(&sp_cur, relaxed) & 1;
 	os_atomic_store(&sp_cur, old ^ 1, release);

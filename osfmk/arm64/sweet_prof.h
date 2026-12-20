@@ -22,12 +22,14 @@ void sweet_prof_init(void);
 void sweet_prof_set(uint32_t period_us);              /* on with that period (us, at least 100), or off with 0 */
 uint32_t sweet_prof_period(void);                       /* the period, us */
 void sweet_prof_irq(uint32_t intid, uint64_t abs);      /* sleh_irq: one interrupt took this long (absolute time) */
+void sweet_prof_timer(void *func);                      /* timer_call.c: a timer callout is about to run */
 void sweet_prof_report(uint64_t window_ns, void (*namefn)(int pid, char *buf, int size), void (*regionfn)(int pid, uint64_t pc));
 
 #ifdef MACH_KERNEL_PRIVATE
 #include <kern/timer_call.h>
 void sweet_prof_expire(timer_call_param_t p0, timer_call_param_t p1);  /* the running timer's tick */
 void sweet_prof_running_setup(processor_t processor, uint64_t now);    /* a processor starts running a thread */
+void sweet_prof_wake(thread_t thread);                  /* thread_timer_expire: a wait timed out (thread locked, waiting) */
 #endif
 
 #ifdef __cplusplus
