@@ -927,6 +927,28 @@ AppleCLCD::start(IOService *provider)
 	setProperty("IOMFBYUVPackedUnSupported", true);
 	setProperty("IOMFBYUV420UnSupported", true);
 	setProperty("IOMFBRGBMultiPlaneSupportKey", false);
+	/*
+	 * How many layers a swap may enable (the same reader: IOMFBNumLayers {MaxNumLayers}; absent, QuartzCore takes the
+	 * display to have several). With several, the window server hands a full-screen Metal layer to SwapEnd as a layer
+	 * of its own under its own, and draws only the glass over it itself: Maps' map (20 Dec, both phones) was black but
+	 * for what a glass panel or the status bar's edge sampled, with "a frame of more than one layer" from the moment
+	 * Maps opened, and every such frame left the DPP path for the CPU's copy. sweetfb_layers=N (default 1): N layers
+	 * are published, so the window server composites everything into layer 0 on the GPU; 0 publishes nothing, as before.
+	 */
+	{
+		uint32_t layers = 1;
+		PE_parse_boot_argn("sweetfb_layers", &layers, sizeof(layers));
+		OSDictionary *num = layers ? OSDictionary::withCapacity(1) : NULL;
+		OSNumber *max = layers ? OSNumber::withNumber((unsigned long long)layers, 32) : NULL;
+		if (num != NULL && max != NULL && num->setObject("MaxNumLayers", max)) {
+			setProperty("IOMFBNumLayers", num);
+			IOLog("SWEET FB: sweetfb_layers=%u: IOMFBNumLayers is {MaxNumLayers = %u}\n", layers, layers);
+		} else {
+			IOLog("SWEET FB: sweetfb_layers=%u: IOMFBNumLayers not published (QuartzCore assumes several layers)\n", layers);
+		}
+		OSSafeReleaseNULL(max);
+		OSSafeReleaseNULL(num);
+	}
 	PE_parse_boot_argn("sweetfb_cav", &sweet_fb_cav, sizeof(sweet_fb_cav));
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	PE_parse_boot_argn("sweetfb_lockblank", &sweet_fb_lockblank, sizeof(sweet_fb_lockblank));
