@@ -11,6 +11,11 @@
  * States: OFF (never armed, or sweethwdog=0), RUNNING (armed, fed by every tick), SUSPENDED (stopped for a system
  * sleep, resumed after the wake), HANDED_OVER (the warm restart arms it for its own 60 s), DEBUGGER (stopped for KDP).
  * Only RUNNING is fed; only SUSPENDED is resumed; the other stops are final for this boot.
+ *
+ * A system sleep (sweetsleep=, osfmk/arm64/sweet_suspend.c) keeps WDT1 RUNNING: the boot CPU's wait loop feeds it on
+ * every turn (starlte_hwdog_core_sleep_feed), as the tick cannot run there (interrupts are off and
+ * mach_absolute_time() is paused). A loop that stops turning is reset by WDT1 80 s later, the way back from a sleep
+ * that never wakes.
  */
 #ifndef _STARLTE_HWDOG_H_
 #define _STARLTE_HWDOG_H_
@@ -44,6 +49,7 @@ struct starlte_hwdog {
 	uint32_t state;
 	uint32_t test;                  /* kern.sweethwdog_test: 1 = the tick no longer feeds it */
 	uint64_t feeds;
+	uint64_t sleep_feeds;           /* the feeds a system sleep's wait loop made */
 };
 
 #ifndef STARLTE_HWDOG_BARRIER
@@ -82,6 +88,22 @@ starlte_hwdog_core_tick(struct starlte_hwdog *d)
 	}
 }
 
+/*
+ * The wait loop of a system sleep (interrupts off, the tick stopped), on each turn: fed while RUNNING, unless
+ * kern.sweethwdog_test=1 asks for the hardware path (then WDT1 resets the sleeping phone in 80 s, as it would awake).
+ * No lock and no log: one register write. 1 = fed.
+ */
+static inline int
+starlte_hwdog_core_sleep_feed(struct starlte_hwdog *d)
+{
+	if (d->wdt != NULL && d->state == HWDOG_RUNNING && d->test == 0) {
+		starlte_hwdog_core_feed(d);
+		d->sleep_feeds++;
+		return 1;
+	}
+	return 0;
+}
+
 /* Stopped for `why` (SUSPENDED, HANDED_OVER, DEBUGGER); nothing unless it runs. */
 static inline void
 starlte_hwdog_core_stop(struct starlte_hwdog *d, uint32_t why)
@@ -111,7 +133,7 @@ starlte_hwdog_core_last_feed(struct starlte_hwdog *d)
 	}
 }
 
-/* A system sleep must not be entered with WDT1 counting (nothing feeds it asleep): 1 = it would reset the phone. */
+/* A system sleep whose wait loop does not feed WDT1 must not be entered with it counting: 1 = it would reset the phone. */
 static inline int
 starlte_hwdog_core_sleep_unsafe(const struct starlte_hwdog *d)
 {

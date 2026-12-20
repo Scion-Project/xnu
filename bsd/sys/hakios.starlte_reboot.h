@@ -7,6 +7,7 @@
 #define _SYS_HAKIOS_STARLTE_REBOOT_H_
 
 #include <sys/cdefs.h>
+#include <stdint.h>
 
 __BEGIN_DECLS
 
@@ -18,6 +19,8 @@ void starlte_hwdog_suspend(void);       /* a system sleep is next: stopped (the 
 void starlte_hwdog_resume(void);        /* after the wake: running and fed again (only if suspend stopped it) */
 void starlte_hwdog_handover(void);      /* the warm restart takes WDT1 over: no more feeding, stopped */
 int starlte_hwdog_sleep_unsafe(void);   /* 1 = WDT1 still counts: a sleep entered now would reset the phone */
+void starlte_hwdog_sleep_feed(void);    /* from a system sleep's wait loop, every turn: fed while running */
+uint64_t starlte_hwdog_sleep_feeds(void); /* the feeds made that way since boot */
 
 __END_DECLS
 
