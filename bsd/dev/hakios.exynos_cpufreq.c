@@ -142,14 +142,16 @@
  *   cpufreq_gov_lit_min=<kHz>, cpufreq_gov_big_min=<kHz>   the floors (at least 455000 and 650000)
  *   gov_off_big_min=<kHz>    with the screen off (iOS's request, bsd/dev/starlte_display_power.c) for gov_off_after_s=
  *                            seconds (10), the M3s' floor lowered to this (650000 at least; never raised), and frames
- *                            boost nothing (0, or none: the screen changes nothing; docs/ios27/SLEEP.md stage 1)
+ *                            boost nothing (0, or none: the screen changes nothing; docs/ios27/SLEEP.md stage 1);
+ *                            kern.hakios.gov_off_big_min while running
  *   gov_off_ms=<ms>          the window while the screen is off and no boost holds (40 to 1000; 0, or none: as on)
  *   gov_off_after_s=<s>      how long the screen is off before gov_off_big_min= holds (10; at most 3600)
  *   gov_off_log=<s>          with the screen off for 10 s: the summary line this often instead of cpufreq_gov_log= (never
  *                            more often; at most 3600; 0, or none: as with the screen on; hakios.quiet_diag.h)
  *   gov_idle_big_min=<kHz>   the M3s' floor lowered to this (650000 at least; never raised) once no finger and no moving
  *                            frame has been seen for gov_idle_after_ms=, whatever the screen; today's floor again at the
- *                            look that sees either (0, or none: nothing changes; hakios.idle_big.h has the rule)
+ *                            look that sees either (0, or none: nothing changes; hakios.idle_big.h has the rule);
+ *                            kern.hakios.gov_idle_big_min while running
  *   gov_idle_after_ms=<ms>   how long nothing is in use before gov_idle_big_min= holds (3000; at most 600000)
  *   gov_off_park=1           cpus 7 and 6 offline (the m3off path: needs m3off=2 processor_exit=1; m3off=1 says the
  *                            decisions only) once the screen has been off for gov_off_after_s=, the interface is still
@@ -465,7 +467,8 @@ hakios_exynos_cpufreq_fingers(uint32_t down)
 void
 hakios_exynos_cpufreq_screen(bool on)
 {
-	if (!__atomic_load_n(&gov_running, __ATOMIC_ACQUIRE) || (off_big_min == 0 && off_window_ms == 0 && off_park == 0)) {
+	if (!__atomic_load_n(&gov_running, __ATOMIC_ACQUIRE) ||
+	    (__atomic_load_n(&off_big_min, __ATOMIC_RELAXED) == 0 && off_window_ms == 0 && off_park == 0)) {
 		return;
 	}
 	if (on) {
@@ -498,7 +501,7 @@ hakios_exynos_cpufreq_frame(void)
 	if (!__atomic_load_n(&gov_running, __ATOMIC_ACQUIRE) || frame_span == 0) {
 		return;
 	}
-	if ((off_big_min != 0 || off_park != 0) && starlte_display_is_off()) {
+	if ((__atomic_load_n(&off_big_min, __ATOMIC_RELAXED) != 0 || off_park != 0) && starlte_display_is_off()) {
 		return;                 /* gov_off_big_min=, gov_off_park=: frames nobody sees (CoreAnimation's 10 Hz with the screen off) boost nothing */
 	}
 	now = mach_absolute_time();
@@ -579,6 +582,58 @@ frame_lit_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_frame_lit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     frame_lit_sysctl, "I", "the A55s' floor while frames are moving or a touch boost holds, kHz (gov_frame_lit=; 0: none)");
+
+/*
+ * kern.hakios.gov_off_big_min and kern.hakios.gov_idle_big_min: gov_off_big_min= and gov_idle_big_min=, changed while the
+ * system runs (kHz; 0: the rule off, today's floor), for an idle A/B in one boot: the USB console's
+ * "sysctl kern.hakios.gov_off_big_min=N". 0, or 650000 to 3000000 (the helpers never go under 650000 nor above the floor
+ * they replace; anything else is refused). The governor's thread reads them at its next look.
+ */
+static int
+big_min_khz_ok(int khz)
+{
+	return khz == 0 || (khz >= (int)SOFF_BIG_MIN_KHZ && khz <= 3000000);
+}
+
+static int
+off_big_min_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int khz = (int)__atomic_load_n(&off_big_min, __ATOMIC_RELAXED), error;
+
+	error = sysctl_io_number(req, khz, sizeof(khz), &khz, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (!big_min_khz_ok(khz)) {
+		return EINVAL;
+	}
+	__atomic_store_n(&off_big_min, (uint32_t)khz, __ATOMIC_RELEASE);
+	say("cpufreq_gov: the M3s' floor with the screen off %d kHz after %u s (kern.hakios.gov_off_big_min; 0: off)\n",
+	    khz, off_after_s);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_off_big_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    off_big_min_sysctl, "I", "the M3s' floor once the screen is off, kHz (gov_off_big_min=; 0: none)");
+
+static int
+idle_big_min_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int khz = (int)__atomic_load_n(&idle_big_min, __ATOMIC_RELAXED), error;
+
+	error = sysctl_io_number(req, khz, sizeof(khz), &khz, NULL);
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (!big_min_khz_ok(khz)) {
+		return EINVAL;
+	}
+	__atomic_store_n(&idle_big_min, (uint32_t)khz, __ATOMIC_RELEASE);
+	say("cpufreq_gov: the M3s' floor with nothing in use %d kHz after %u ms (kern.hakios.gov_idle_big_min; 0: off)\n",
+	    khz, idle_after_ms);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gov_idle_big_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
+    idle_big_min_sysctl, "I", "the M3s' floor once nothing is in use, kHz (gov_idle_big_min=; 0: none)");
 
 /* kern.hakios.gov_policy: gov_policy=, changed while the system runs (the USB console's "sysctl kern.hakios.gov_policy=N") */
 static int
@@ -1761,15 +1816,20 @@ cores_set(uint32_t cores, uint64_t now)
 static uint32_t
 floor_now(struct cluster *c)
 {
-	uint32_t khz = c->floor;
-	bool off;
+	uint32_t off_khz = __atomic_load_n(&off_big_min, __ATOMIC_RELAXED);
+	uint32_t idle_khz = __atomic_load_n(&idle_big_min, __ATOMIC_RELAXED);
+	uint32_t khz = c->floor, idle;
+	uint64_t now, ns;
+	bool off, in_use;
 
-	if (c != &clusters[1] || (off_big_min == 0 && idle_big_min == 0)) {
+	if (c != &clusters[1]) {
 		return c->floor;
 	}
-	if (off_big_min != 0) {
-		off = starlte_display_is_off();
-		khz = soff_big_floor(c->floor, off_big_min, off, starlte_display_off_ms(), off_after_s);
+	/* both rules are read afresh each look (kern.hakios.gov_off_big_min / gov_idle_big_min may change them): a rule
+	 * turned off gives today's floor back in this look, and says so once */
+	if (off_khz != 0 || off_said) {
+		off = off_khz != 0 && starlte_display_is_off();
+		khz = soff_big_floor(c->floor, off_khz, off, off ? starlte_display_off_ms() : 0, off_after_s);
 		khz = MIN(c->levels[level_at_least(c, khz)], c->floor);
 		if ((khz != c->floor) != off_said) {
 			off_said = khz != c->floor;
@@ -1777,23 +1837,24 @@ floor_now(struct cluster *c)
 			    khz, off_said && off_window_ms != 0 ? ", a longer window while nothing boosts" : "");
 		}
 	}
-	if (idle_big_min != 0) {
+	if (idle_khz != 0 || idle_said) {
 		/* gov_idle_big_min=: nothing in use for gov_idle_after_ms (hakios.idle_big.h: never under 650000, never raised) */
-		uint64_t now = mach_absolute_time(), ns;
-		bool in_use = touch_held(now) || frames_moving(now);
-		uint32_t idle;
-
+		now = mach_absolute_time();
+		in_use = touch_held(now) || frames_moving(now);
 		if (in_use || idle_used_last == 0) {
 			idle_used_last = now;
 		}
 		absolutetime_to_nanoseconds(now - idle_used_last, &ns);
-		idle = ibig_idle_floor(khz, idle_big_min, in_use, ns / NSEC_PER_MSEC, idle_after_ms);
+		idle = ibig_idle_floor(khz, idle_khz, in_use, ns / NSEC_PER_MSEC, idle_after_ms);
 		idle = MIN(c->levels[level_at_least(c, idle)], khz);
 		if ((idle != khz) != idle_said) {
 			idle_said = idle != khz;
 			say("cpufreq_gov: %s: the M3s' floor %u kHz\n", idle_said ? "nothing in use" : "in use again", idle);
 		}
 		khz = idle;
+		if (idle_khz == 0) {
+			idle_used_last = 0;     /* the rule off: its next turn on counts gov_idle_after_ms from then */
+		}
 	}
 	return khz;
 }
