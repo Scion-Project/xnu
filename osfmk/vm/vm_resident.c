@@ -4798,11 +4798,16 @@ vm_page_grablo(vm_grab_options_t options)
  * served: vm_page_find_contiguous() walks the extra RAM (vm/hakios.lowmem.h's scan index) when the ceiling is below
  * the array, taking free pages and moving used ones away exactly as it does in the array. Without lowmem=1 they find
  * nothing, as before, and the callers' own messages say so.
+ *
+ * The video codec block's frames are such memory, so its switch brings this one with it: with no lowmem= on the line,
+ * lowmem is on exactly when hakios_mfc_wanted(). lowmem=0 keeps it off whatever else is asked (the block then finds
+ * no memory for its frames and video stays in software), lowmem=1 on.
  */
 #include <vm/hakios.lowmem.h>
 #include <arm/pmap/pmap.h>              /* hakios_extra_ram[] */
 
-static TUNABLE(uint32_t, hakios_lowmem_on, "lowmem", 0);
+#define HAKIOS_LOWMEM_UNSAID     2u              /* no lowmem= on the line: as hakios_mfc_wanted() */
+static TUNABLE(uint32_t, hakios_lowmem_on, "lowmem", HAKIOS_LOWMEM_UNSAID);
 static unsigned int hakios_lowmem_find_contiguous_last_idx = 0;
 /* (counted without a lock: for the log and kern.hakios.lowmem only) */
 unsigned int hakios_lowmem_refused;             /* KMA_LOMEM pages asked for and not given: lowmem=1 not set */
@@ -4811,10 +4816,47 @@ unsigned int hakios_lowmem_pages_given;         /* KMA_LOMEM pages given, each b
 unsigned int hakios_lowmem_runs_given;          /* contiguous requests served from the extra RAM */
 unsigned int hakios_lowmem_runs_missed;         /* ... and not: no such run there */
 
+/*
+ * (Scion) The Galaxy S9's video codec block's one switch (bsd/dev/starlte_mfc.c, iokit/Kernel/arm/SweetSurface.cpp,
+ * and lowmem above): boot-arg mfc=0 off, any other mfc= on; with no mfc= on the line, on exactly when the line's
+ * sweetinject= inserts the decoder library (/usr/lib/mfc27.dylib: scion-kernel's tools/ios27/s9/make-boot-image.sh
+ * writes that for a root built with ENABLE_VIDEO_MFC=1, and for no other), so the root's build is the switch and a
+ * line needs no argument that has to agree with it. Read once; asked from early boot on.
+ */
+bool
+hakios_mfc_wanted(void)
+{
+	static int wanted = -1;
+
+	if (wanted < 0) {
+		static char inject[512];        /* kern_exec.c keeps as much; early boot is one thread */
+		uint32_t value = 0;
+
+		if (PE_parse_boot_argn("mfc", &value, sizeof(value))) {
+			wanted = value != 0;
+		} else {
+			static const char library[] = "/usr/lib/mfc27.dylib";
+
+			inject[0] = 0;
+			wanted = 0;
+			if (PE_parse_boot_argn("sweetinject", inject, sizeof(inject))) {
+				inject[sizeof(inject) - 1] = 0;
+				for (const char *at = inject; *at != 0 && !wanted; at++) {
+					wanted = strncmp(at, library, sizeof(library) - 1) == 0;
+				}
+			}
+		}
+	}
+	return wanted > 0;
+}
+
 bool
 hakios_lowmem_enabled(void)
 {
-	return hakios_lowmem_on != 0 && hakios_extra_ram_pages != 0;
+	if (hakios_extra_ram_pages == 0 || hakios_lowmem_on == 0) {
+		return false;
+	}
+	return hakios_lowmem_on != HAKIOS_LOWMEM_UNSAID || hakios_mfc_wanted();
 }
 
 /*
@@ -4891,7 +4933,7 @@ hakios_lowmem_kept(vm_offset_t address, vm_size_t size, uint64_t max_phys, uint6
 void
 hakios_lowmem_counts(unsigned int counts[6])
 {
-	counts[0] = hakios_lowmem_on;
+	counts[0] = hakios_lowmem_enabled();    /* 1: on, by lowmem=1 or with the video codec block's switch */
 	counts[1] = hakios_lowmem_refused;
 	counts[2] = hakios_lowmem_missed;
 	counts[3] = hakios_lowmem_pages_given;

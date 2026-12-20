@@ -1777,6 +1777,7 @@ extern kern_return_t device_pager_populate_object( memory_object_t device,
  * the first page above it, *physical where that page is); and the counts for kern.hakios.lowmem.
  */
 extern bool hakios_lowmem_enabled(void);
+extern bool hakios_mfc_wanted(void);     /* vm_resident.c: the video codec block's switch (and lowmem's default) */
 extern bool hakios_lowmem_kept(vm_offset_t address, vm_size_t size, uint64_t max_phys, uint64_t *at, uint64_t *physical);
 extern void hakios_lowmem_counts(unsigned int counts[6]);
 #endif
