@@ -75,8 +75,72 @@
 #include <sys/param.h>
 
 #include <IOKit/IOBSD.h>
+#include <pexpert/pexpert.h>
 
 #include "bindfs.h"
+
+static bool
+bindfs_stable_id_enabled(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		unsigned enabled = 1;
+		PE_parse_boot_argn("bindfs_stable_id", &enabled, sizeof(enabled));
+		cached = (enabled != 0) ? 1 : 0;
+	}
+	return cached != 0;
+}
+
+static uint64_t
+bindfs_fnv1a64(const char *prefix, const char *str)
+{
+	uint64_t h = 0xcbf29ce484222325ULL;
+	for (const unsigned char *p = (const unsigned char *)prefix; p && *p; ++p) {
+		h ^= (uint64_t)*p;
+		h *= 0x100000001b3ULL;
+	}
+	for (const unsigned char *p = (const unsigned char *)str; p && *p; ++p) {
+		h ^= (uint64_t)*p;
+		h *= 0x100000001b3ULL;
+	}
+	return h;
+}
+
+static void
+bindfs_stable_boot_fsid(struct mount *mp)
+{
+	struct vfsstatfs *sp = vfs_statfs(mp);
+	if (!sp || sp->f_mntonname[0] == '\0') {
+		return;
+	}
+	const int maj = major(sp->f_fsid.val[0]);
+	const uint64_t h = bindfs_fnv1a64("unixnu-bindfs-fsid:", sp->f_mntonname);
+	uint32_t minor_id = 0x100000u + (uint32_t)((h ^ (h >> 32)) % 0xE00000u);
+	fsid_t tfsid;
+	tfsid.val[1] = sp->f_fsid.val[1];
+	for (uint32_t probe = 0; probe < 1024; ++probe) {
+		uint32_t cand = 0x100000u + ((minor_id - 0x100000u + probe) % 0xE00000u);
+		tfsid.val[0] = makedev(maj, (int)cand);
+		if (vfs_getvfs(&tfsid) == NULL) {
+			sp->f_fsid = tfsid;
+			return;
+		}
+	}
+}
+
+static void
+bindfs_stable_boot_uuid(const char *mntonname, uuid_t out)
+{
+	const uint64_t hi = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-hi:", mntonname);
+	const uint64_t lo = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-lo:", mntonname);
+	for (int i = 0; i < 8; ++i) {
+		out[i] = (uint8_t)(hi >> (56 - i * 8));
+		out[8 + i] = (uint8_t)(lo >> (56 - i * 8));
+	}
+	/* RFC 4122 v5 + standard variant */
+	out[6] = (uint8_t)((out[6] & 0x0Fu) | 0x50u);
+	out[8] = (uint8_t)((out[8] & 0x3Fu) | 0x80u);
+}
 
 #define BINDFS_ENTITLEMENT "com.apple.private.bindfs-allow"
 
@@ -267,6 +331,9 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
 	sp->f_bsize  = bsize;
 	sp->f_iosize = iosize;
 	sp->f_blocks = blocks;
+	if (bindfs_stable_id_enabled()) {
+		bindfs_stable_boot_fsid(mp);
+	}
 	sp->f_bfree  = bfree;
 	sp->f_bavail = bavail;
 	sp->f_bused  = bused;
@@ -499,7 +566,18 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
 		volattr->nativeattr.fileattr   = 0;
 		volattr->nativeattr.forkattr   = 0;
 
+		if (bindfs_stable_id_enabled() && sp->f_mntonname[0] != '\0') {
+			volattr->validattr.volattr  |= ATTR_VOL_UUID;
+			volattr->nativeattr.volattr |= ATTR_VOL_UUID;
+		}
+
 		VFSATTR_SET_SUPPORTED(vfap, f_attributes);
+	}
+
+	if (VFSATTR_IS_ACTIVE(vfap, f_uuid) &&
+	    bindfs_stable_id_enabled() && sp->f_mntonname[0] != '\0') {
+		bindfs_stable_boot_uuid(sp->f_mntonname, vfap->f_uuid);
+		VFSATTR_SET_SUPPORTED(vfap, f_uuid);
 	}
 
 	if (VFSATTR_IS_ACTIVE(vfap, f_vol_name)) {

@@ -2175,6 +2175,9 @@ task_deallocate_internal(
 #if CONFIG_COALITIONS
 	task_release_coalitions(task);
 #endif /* CONFIG_COALITIONS */
+#if CONFIG_THREAD_GROUPS
+	native_task_release_isolated_thread_group(task);
+#endif /* CONFIG_THREAD_GROUPS */
 
 	bzero(task->coalition, sizeof(task->coalition));
 

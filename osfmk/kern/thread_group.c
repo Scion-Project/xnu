@@ -879,6 +879,143 @@ thread_resolve_and_enforce_thread_group_hierarchy_if_needed(thread_t t)
 }
 #endif
 
+#define NATIVE_MAX_ISOLATED_TGS 32
+
+static struct {
+	task_t task;
+	struct thread_group *tg;
+} native_isolated_tgs[NATIVE_MAX_ISOLATED_TGS];
+static uint32_t native_isolated_tg_active;
+static uint32_t native_isolated_tg_spin;
+
+uint64_t native_conn_tg_count;
+
+struct thread_group *
+native_task_get_isolated_thread_group(task_t task)
+{
+	if (task == TASK_NULL || __atomic_load_n(&native_isolated_tg_active, __ATOMIC_ACQUIRE) == 0) {
+		return NULL;
+	}
+	for (uint32_t i = 0; i < NATIVE_MAX_ISOLATED_TGS; i++) {
+		if (__atomic_load_n(&native_isolated_tgs[i].task, __ATOMIC_ACQUIRE) == task) {
+			struct thread_group *tg = __atomic_load_n(&native_isolated_tgs[i].tg, __ATOMIC_ACQUIRE);
+			if (tg != NULL && __atomic_load_n(&native_isolated_tgs[i].task, __ATOMIC_ACQUIRE) == task) {
+				return tg;
+			}
+		}
+	}
+	return NULL;
+}
+
+void
+native_task_release_isolated_thread_group(task_t task)
+{
+	if (task == TASK_NULL || __atomic_load_n(&native_isolated_tg_active, __ATOMIC_ACQUIRE) == 0) {
+		return;
+	}
+	struct thread_group *to_release = NULL;
+	spl_t s = splsched();
+	while (__atomic_exchange_n(&native_isolated_tg_spin, 1u, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__arm64__)
+		__builtin_arm_yield();
+#endif
+	}
+	for (uint32_t i = 0; i < NATIVE_MAX_ISOLATED_TGS; i++) {
+		if (native_isolated_tgs[i].task == task) {
+			to_release = native_isolated_tgs[i].tg;
+			__atomic_store_n(&native_isolated_tgs[i].task, TASK_NULL, __ATOMIC_RELEASE);
+			__atomic_store_n(&native_isolated_tgs[i].tg, NULL, __ATOMIC_RELEASE);
+			__atomic_sub_fetch(&native_isolated_tg_active, 1u, __ATOMIC_RELEASE);
+			break;
+		}
+	}
+	__atomic_store_n(&native_isolated_tg_spin, 0u, __ATOMIC_RELEASE);
+	splx(s);
+	if (to_release != NULL) {
+		thread_group_release(to_release);
+	}
+}
+
+void
+native_task_isolate_thread_group(task_t task, const char *name)
+{
+	if (task == TASK_NULL || name == NULL) {
+		return;
+	}
+	struct thread_group *existing = native_task_get_isolated_thread_group(task);
+	if (existing != NULL) {
+		thread_group_set_name(existing, name);
+		return;
+	}
+	struct thread_group *tg = thread_group_create_and_retain(
+	    THREAD_GROUP_FLAGS_DEFAULT | THREAD_GROUP_FLAGS_STRICT_TIMERS);
+	if (tg == NULL) {
+		return;
+	}
+	thread_group_set_name(tg, name);
+
+	bool installed = false;
+	task_lock(task);
+	spl_t s = splsched();
+	while (__atomic_exchange_n(&native_isolated_tg_spin, 1u, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__arm64__)
+		__builtin_arm_yield();
+#endif
+	}
+	for (uint32_t i = 0; i < NATIVE_MAX_ISOLATED_TGS; i++) {
+		if (native_isolated_tgs[i].task == task) {
+			goto already_set;
+		}
+	}
+	for (uint32_t i = 0; i < NATIVE_MAX_ISOLATED_TGS; i++) {
+		if (native_isolated_tgs[i].task == TASK_NULL) {
+			__atomic_store_n(&native_isolated_tgs[i].tg, tg, __ATOMIC_RELEASE);
+			__atomic_store_n(&native_isolated_tgs[i].task, task, __ATOMIC_RELEASE);
+			__atomic_add_fetch(&native_isolated_tg_active, 1u, __ATOMIC_RELEASE);
+			installed = true;
+			break;
+		}
+	}
+already_set:
+	__atomic_store_n(&native_isolated_tg_spin, 0u, __ATOMIC_RELEASE);
+	splx(s);
+	if (!installed) {
+		task_unlock(task);
+		thread_group_release(tg);
+		return;
+	}
+
+	thread_t thread;
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		spl_t ts = splsched();
+		thread_lock(thread);
+		struct thread_group *old_tg = thread->thread_group;
+		struct thread_group *resolved_tg = NULL;
+		if (thread_compute_resolved_thread_group(thread, &resolved_tg)) {
+			if ((thread->state & (TH_RUN | TH_IDLE)) != TH_RUN) {
+				thread->thread_group = resolved_tg;
+				thread_mark_thread_group_hierarchy_resolved(thread);
+			} else if (thread == current_thread()) {
+				thread_set_resolved_thread_group(thread, old_tg, resolved_tg, true);
+			} else if (thread_run_queue_remove(thread)) {
+				thread_set_resolved_thread_group(thread, old_tg, resolved_tg, false);
+				thread_run_queue_reinsert(thread, SCHED_TAILQ);
+			} else {
+#if CONFIG_PREADOPT_TG
+				thread_set_reevaluate_tg_hierarchy_locked(thread);
+#else
+				thread->thread_group = resolved_tg;
+#endif
+			}
+		}
+		thread_unlock(thread);
+		splx(ts);
+	}
+	task_unlock(task);
+
+	__atomic_fetch_add(&native_conn_tg_count, 1, __ATOMIC_RELAXED);
+}
+
 #if CONFIG_PREADOPT_TG
 /*
  * The thread being passed can be the current thread and it can also be another
