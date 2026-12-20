@@ -27,6 +27,7 @@
 #include <libkern/libkern.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.a5xelte_emmc.h>
+#include <sys/hakios.s6e3ha8.h>
 #include <sys/hakios.starlte_haptic.h>
 #include <sys/hakios.starlte_reboot.h>
 #include <sys/hakios.starlte_sd.h>
@@ -218,10 +219,21 @@ starlte_reboot_pmu_mapped(void)
  *     power-off). A charger or a held power key keeps the PMIC up; if the phone still runs a second later it restarts
  *     as above instead (Samsung goes to its charging screen there).
  * Off by default. Lines "STARLTE HALT: ...".
+ *
+ * Boot-arg halt_off= (the Note9's halt_off from cooblg's port on Scion's ios-16.5 kernel, hakios.exynos_poweroff.c; on by
+ * default on the 9810 phones): the power-off half of the above without sweethalt=, so that a shut-down phone is off and not a
+ * phone frozen on its last frame. 1 (the default): a power-off (kPEHaltCPU) first darkens the panel (DCS display off, 28, or
+ * with panel_sleep=1 its sleep-in: hakios_s6e3ha8_display(), hakios_s6e3ha8_power()), then PS_HOLD low as above; still running
+ * a second later (a charger, the power key), a restart into the system. A restart, and every panic, stay as they were without
+ * sweethalt= (nothing here). sweethalt=1 is as before, and takes the panel dark too; it is among this kernel's built-in
+ * defaults (osfmk/arm/arm_init.c), so on the phones halt_off=1 adds the panel step. halt_off=0: the power-off exactly as before
+ * (PS_HOLD alone with sweethalt=1; without it, no power-off: the CPU halted on its last frame). (Scion's halt_off=2, the APM stopped first, has never been run anywhere: not here.)
  */
 #define STARLTE_PS_HOLD_PAGE    0x14063000
 #define STARLTE_PS_HOLD_OFF     0x30C
 static volatile uint32_t *starlte_halt_pmu_va, *starlte_halt_ps_hold_page;
+static bool starlte_halt_all;           /* sweethalt=1: restart and power off; else halt_off=1 alone: power off only */
+static uint32_t starlte_halt_off = 1;   /* halt_off= (0: the power-off exactly as before, no panel step) */
 
 __attribute__((noreturn))
 static void
@@ -246,6 +258,9 @@ starlte_halt_restart(unsigned int type)
 	/* A panic keeps its own way out (sweetreboot's hook: the log into pmsg, recovery), never a restart into the system:
 	 * a panic at every boot must end in TWRP, not in a loop. */
 	if (panic_active()) {
+		if (!starlte_halt_all) {
+			return -1;      /* (halt_off= alone: a panic's way out is as without either) */
+		}
 		if (sweet_panic_hook != NULL && (type == kPERestartCPU || type == kPEPanicRestartCPU ||
 		    type == kPEPanicRestartCPUNoCallouts)) {
 			sweet_panic_hook();
@@ -254,6 +269,9 @@ starlte_halt_restart(unsigned int type)
 	}
 	switch (type) {
 	case kPERestartCPU:
+		if (!starlte_halt_all) {
+			return -1;      /* (halt_off= alone: a restart as without it) */
+		}
 		starlte_warm_from_restart();    /* sweetwarm=2: a warm restart instead, when it can be had (returns if not) */
 		starlte_hwdog_last_feed();
 		printf("STARLTE HALT: restart (type %u): PMU reset into the system\n", type);
@@ -264,6 +282,15 @@ starlte_halt_restart(unsigned int type)
 		volatile uint32_t *ps_hold = starlte_halt_ps_hold_page + STARLTE_PS_HOLD_OFF / 4;
 		uint32_t v = *ps_hold;
 		starlte_hwdog_last_feed();
+		if (starlte_halt_off != 0) {
+			/* the panel dark first: with only PS_HOLD a phone that stays up (a charger) shows its last frame */
+			int e = ml_get_interrupts_enabled() ? hakios_s6e3ha8_display(false) : EDEADLK;  /* (its lock: not with interrupts off) */
+
+			if (e == EBUSY) {
+				e = hakios_s6e3ha8_power(false);        /* (panel_sleep=1: its sleep-in) */
+			}
+			printf("STARLTE HALT: power off: the panel %s (%d)\n", e == 0 ? "dark" : "NOT darkened", e);
+		}
 		printf("STARLTE HALT: power off (type %u): PS_HOLD_CONTROL %08x, PS_HOLD low\n", type, v);
 		delay(50 * 1000);
 		*ps_hold = v & ~(1u << 8);
@@ -282,21 +309,27 @@ starlte_halt_restart(unsigned int type)
 static void
 starlte_halt_setup(void)
 {
-	uint32_t on = 0;
-	if (!PE_parse_boot_argn("sweethalt", &on, sizeof(on)) || on == 0) {
+	uint32_t on = 0, halt_off = 1;
+	(void)PE_parse_boot_argn("sweethalt", &on, sizeof(on));
+	(void)PE_parse_boot_argn("halt_off", &halt_off, sizeof(halt_off));
+	starlte_halt_off = halt_off;
+	if (on == 0 && halt_off == 0) {
+		printf("STARLTE HALT: halt_off=0, no sweethalt=: a power-off halts the CPU on its last frame\n");
 		return;
 	}
+	starlte_halt_all = on != 0;
 	starlte_halt_pmu_va = (volatile uint32_t *)ml_io_map(STARLTE_PMU_PA, PAGE_SIZE);
 	starlte_halt_ps_hold_page = (volatile uint32_t *)ml_io_map(STARLTE_PS_HOLD_PAGE, PAGE_SIZE);
 	if (starlte_halt_pmu_va != NULL && starlte_halt_ps_hold_page != NULL) {
 		PE_halt_restart = starlte_halt_restart;
 	}
-	printf("STARLTE HALT: sweethalt=%u: restart and power off %s (PMU %p, PS_HOLD page %p)\n", on,
+	printf("STARLTE HALT: sweethalt=%u halt_off=%u: %s %s (PMU %p, PS_HOLD page %p)\n", on, halt_off,
+	    on != 0 ? "restart and power off" : "power off (the panel dark, PS_HOLD)",
 	    PE_halt_restart == starlte_halt_restart ? "armed" : "NOT armed", starlte_halt_pmu_va, starlte_halt_ps_hold_page);
 }
 
 /*
- * kern.sweethalt_test (USB console "sysctl kern.sweethalt_test=N", only with sweethalt=1): the system's own way down, as
+ * kern.sweethalt_test (USB console "sysctl kern.sweethalt_test=N"; 1 only with sweethalt=1, 2 with it or halt_off=1): the system's own way down, as
  * reboot(2) takes it (file systems synced and unmounted), from a kernel thread: 1 = restart, 2 = power off.
  */
 #include <sys/sysctl.h>
@@ -317,7 +350,7 @@ starlte_halt_test_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (PE_halt_restart != starlte_halt_restart || (value != 1 && value != 2)) {
+	if (PE_halt_restart != starlte_halt_restart || (value != 1 && value != 2) || (value == 1 && !starlte_halt_all)) {
 		return EINVAL;
 	}
 	if (kernel_thread_start(starlte_halt_test_thread, (void *)(uintptr_t)(value == 2 ? RB_HALT : RB_AUTOBOOT), &thread) ==
