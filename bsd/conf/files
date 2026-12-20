@@ -154,6 +154,7 @@ bsd/dev/starlte_sd.c	optional scion_generic_arm64
 bsd/dev/starlte_rtc.c	optional scion_generic_arm64
 bsd/dev/hakios.exynos_acpm_dvfs.c	optional scion_generic_arm64
 bsd/dev/starlte_mif_dark.c	optional scion_generic_arm64
+bsd/dev/starlte_pd_off.c	optional scion_generic_arm64
 bsd/dev/hakios.exynos_cpufreq.c	optional scion_generic_arm64
 bsd/dev/hakios.exynos_tmu.c	optional scion_generic_arm64
 bsd/dev/hakios.scion_gov.c	optional scion_generic_arm64
