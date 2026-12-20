@@ -90,6 +90,7 @@ static bool dead;                               /* the block is not understood: 
 static bool device;                             /* /dev/hakios-mfc was made at boot: the look found nothing against the block */
 static bool opened;                             /* the device has its one client */
 static struct sweet_mfc_frame slot_frame[MFC_SESSION_MAX_DPB];
+static uint32_t elsewhere;      /* this session's pictures decoded into a frame other than the one given at that call */
 static uint32_t slot_has;                       /* slots whose slot_frame is held */
 
 static int mfc_say(const char *format, ...) __printflike(1, 2);
@@ -487,6 +488,7 @@ session_end(const char *when)
 		}
 	}
 	slot_has = 0;
+	elsewhere = 0;
 	bzero(&S, sizeof(S));
 }
 
@@ -632,6 +634,19 @@ dev_decode(struct hakios_mfc27_decode *d)
 		frame_uncache(f.memory, f.bytes);
 		if (e == 0) {
 			sweet_mfc_frame_written(f.hold);
+		}
+	}
+	/*
+	 * The picture went into a frame given at an earlier call (the session offers the firmware this call's frame alone, so
+	 * this is not expected: with its held frames offered too, the firmware decoded HEVC pictures into them). That frame
+	 * was read when it was shown before: its cached lines are the old picture's, and are dropped as the given frame's are.
+	 */
+	if (r.decoded_slot >= 0 && r.decoded_slot != r.slot && (slot_has & (1u << r.decoded_slot))) {
+		frame_uncache(slot_frame[r.decoded_slot].memory, slot_frame[r.decoded_slot].bytes);
+		sweet_mfc_frame_written(slot_frame[r.decoded_slot].hold);
+		if (elsewhere++ == 0) {
+			mfc_say("device: a picture (tag %u) was decoded into the frame of slot %d, given at an earlier call, not into this call's (slot %d)\n",
+			    d->tag, r.decoded_slot, r.slot);
 		}
 	}
 	/* the block has the frame under r.slot (a slot it had let go of: what was held there is the client's again) */
