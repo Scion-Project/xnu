@@ -108,6 +108,7 @@ extern void proc_selfname(char *buf, int size);
 #endif /* HAS_MTE */
 #include <arm64/sweet_speed.h>
 #include <arm64/sweet_a64e.h>
+#include <arm64/sweet_prof.h>      /* sweet_prof_on, sweet_prof_irq */
 #include <arm64/sweet_cntfrq.h>
 
 
@@ -3214,6 +3215,8 @@ sleh_irq(arm_saved_state_t *state)
 	if (intid >= 1020 && intid <= 1023) {
 		return; /* spurious */
 	}
+	/* SWEET PROF: the time each interrupt takes (sweet_prof.c "SWEET PROF irq"); one flag tested when it is off */
+	uint64_t sweet_irq_t0 = sweet_prof_on ? mach_absolute_time() : 0;
 	if (intid == timer_intid) {
 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
 		cdp->cpu_decrementer = -1; /* Large */
@@ -3245,6 +3248,9 @@ sleh_irq(arm_saved_state_t *state)
 	}
 	#undef A5_IRQ_EOI
 	__builtin_arm_isb(ISB_SY);
+	if (sweet_irq_t0 != 0) {
+		sweet_prof_irq(intid, mach_absolute_time() - sweet_irq_t0);
+	}
 #else
 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
 

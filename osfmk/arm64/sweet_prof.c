@@ -8,6 +8,10 @@
  * flips the table and prints per-pid user/kernel samples and the hottest pcs:
  *   "SWEET PROF (10 s): N samples (lost L), period P us, a55 A m3 M; slide S kslide K; pid u/k: ..."
  *   "SWEET PROF pcs: u56:1a2753e60:123 k56:fffffff007abc120:44 ..."
+ * Plus how late the ticks were and where interrupt time went (how long interrupts stay masked, and by which handler):
+ *   "SWEET PROF late: <20us N, <100us N, <300us N, <1ms N, <3ms N, more N; max M us, sum S ms"
+ *   "SWEET PROF irq (id: count x avg us = ms, max us): 30: 9000 x 12 = 108, 400; ... the rest R ms"   (30: the timer)
+ * and a kernel pc ending in 1, 2 or 3: a caller of a sample taken as interrupts were unmasked (sweet_prof_sample).
  * Plus the time spent inside the arm64e/LSE emulator (sweet_a64e.c), by class:
  *   "SWEET PROF emu: lse N x A ns, a64e N x A ns, pins P"
  * Enabled by boot-arg sweetspeed&16384 (sweet_prof_init from st_top's thread), or at any time by sysctl
@@ -31,6 +35,11 @@ sweet_prof_expire(__unused timer_call_param_t p0, __unused timer_call_param_t p1
 
 void
 sweet_prof_running_setup(__unused processor_t processor, __unused uint64_t now)
+{
+}
+
+void
+sweet_prof_irq(__unused uint32_t intid, __unused uint64_t abs)
 {
 }
 #else
@@ -96,6 +105,17 @@ sp_add(uint64_t key)
 	}
 	os_atomic_inc(&sp_lost[t], relaxed);
 }
+
+/* lateness of the tick (sweet_prof_expire) and time in interrupt handlers (sweet_prof_irq), per report */
+#define SP_CPUS 8
+#define SP_LATE 6
+#define SP_IRQS 1024
+static uint64_t sp_due[SP_CPUS];
+static uint64_t sp_late_edge[SP_LATE - 1];      /* absolute time: 20 us, 100 us, 300 us, 1 ms, 3 ms */
+static uint32_t sp_late[SP_LATE];
+static uint64_t sp_late_abs, sp_late_max;
+static uint32_t sp_irq_n[SP_IRQS];
+static uint64_t sp_irq_abs[SP_IRQS], sp_irq_max[SP_IRQS];
 
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 extern boolean_t ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t debug);
@@ -176,7 +196,42 @@ sweet_prof_expire(__unused timer_call_param_t p0, __unused timer_call_param_t p1
 	}
 	sweet_prof_sample();
 	uint64_t now = mach_absolute_time();
+	/*
+	 * How late the tick is: the time the timer waited for interrupts to be let in (masked sections, and interrupt
+	 * handlers ahead of it). The report's "late" line is the measure of how long interrupts stay masked.
+	 */
+	unsigned cpu = (unsigned)cpu_number() & (SP_CPUS - 1);
+	uint64_t due = sp_due[cpu];
+	if (due != 0 && now > due) {
+		uint64_t late = now - due;
+		unsigned b = 0;
+		while (b < SP_LATE - 1 && late >= sp_late_edge[b]) {
+			b++;
+		}
+		os_atomic_inc(&sp_late[b], relaxed);
+		os_atomic_add(&sp_late_abs, late, relaxed);
+		if (late > sp_late_max) {
+			sp_late_max = late;     /* a race loses one maximum: fine */
+		}
+	}
+	sp_due[cpu] = now + sweet_prof_period_abs;
 	running_timer_enter(current_processor(), RUNNING_TIMER_SWEETPROF, NULL, now + sweet_prof_period_abs, now);
+}
+
+/*
+ * sleh_irq: one hardware interrupt took abs to handle (the timer's includes every timer callout run from it; an
+ * IPI's, cpu_signal_handler). All of it is time with interrupts masked. By interrupt number, per report.
+ */
+void
+sweet_prof_irq(uint32_t intid, uint64_t abs)
+{
+	if (intid < SP_IRQS) {
+		os_atomic_inc(&sp_irq_n[intid], relaxed);
+		os_atomic_add(&sp_irq_abs[intid], abs, relaxed);
+		if (abs > sp_irq_max[intid]) {
+			sp_irq_max[intid] = abs;
+		}
+	}
 }
 
 /* sched_prim.c thread_dispatch: a CPU leaves idle */
@@ -186,6 +241,7 @@ sweet_prof_running_setup(processor_t processor, uint64_t now)
 	if (sweet_prof_on) {
 		/* a little jitter so the CPUs do not sample in lock step */
 		uint64_t j = (now >> 3) % sweet_prof_period_abs;
+		sp_due[(unsigned)processor->cpu_id & (SP_CPUS - 1)] = now + sweet_prof_period_abs / 2 + j;
 		running_timer_setup(processor, RUNNING_TIMER_SWEETPROF, NULL, now + sweet_prof_period_abs / 2 + j, now);
 	}
 }
@@ -207,6 +263,11 @@ sweet_prof_set(uint32_t period_us)
 	uint64_t abs;
 	nanoseconds_to_absolutetime((uint64_t)sweet_prof_period_us * NSEC_PER_USEC, &abs);
 	os_atomic_store(&sweet_prof_period_abs, abs, relaxed);
+	static const uint32_t edge_us[SP_LATE - 1] = { 20, 100, 300, 1000, 3000 };
+	for (int i = 0; i < SP_LATE - 1; i++) {
+		nanoseconds_to_absolutetime((uint64_t)edge_us[i] * NSEC_PER_USEC, &sp_late_edge[i]);
+	}
+	bzero(sp_due, sizeof(sp_due));
 	os_atomic_store(&sweet_prof_on, 1, release);
 	printf("SWEET PROF: on, period %u us per CPU while not idle\n", sweet_prof_period_us);
 }
@@ -256,6 +317,54 @@ sweet_prof_report(uint64_t window_ns, void (*namefn)(int pid, char *buf, int siz
 	printf("SWEET PROF emu: lse %llu x %llu ns = %llu ms, a64e %llu x %llu ns = %llu ms (in %llu ms); a55 retries %llu\n",
 	    en[0], en[0] ? ens[0] / en[0] : 0, ens[0] / NSEC_PER_MSEC, en[1], en[1] ? ens[1] / en[1] : 0,
 	    ens[1] / NSEC_PER_MSEC, window_ns / NSEC_PER_MSEC, sweet_a55_retries);
+
+	{
+		uint32_t l[SP_LATE];
+		uint64_t sum_ns, max_ns;
+		for (int i = 0; i < SP_LATE; i++) {
+			l[i] = os_atomic_xchg(&sp_late[i], 0, relaxed);
+		}
+		absolutetime_to_nanoseconds(os_atomic_xchg(&sp_late_abs, 0, relaxed), &sum_ns);
+		absolutetime_to_nanoseconds(sp_late_max, &max_ns);
+		sp_late_max = 0;
+		printf("SWEET PROF late: <20us %u, <100us %u, <300us %u, <1ms %u, <3ms %u, more %u; max %llu us, sum %llu ms\n",
+		    l[0], l[1], l[2], l[3], l[4], l[5], max_ns / NSEC_PER_USEC, sum_ns / NSEC_PER_MSEC);
+
+		/* the six interrupts that took the most time */
+		char line[320];
+		int ln = snprintf(line, sizeof(line), "SWEET PROF irq (id: count x avg us = ms, max us):");
+		uint64_t all_ns = 0;
+		for (int pick = 0; pick < 6; pick++) {
+			int best = -1;
+			for (int i = 0; i < SP_IRQS; i++) {
+				if (sp_irq_abs[i] != 0 && (best < 0 || sp_irq_abs[i] > sp_irq_abs[best])) {
+					best = i;
+				}
+			}
+			if (best < 0) {
+				break;
+			}
+			uint64_t ns, mx;
+			uint32_t cnt = os_atomic_xchg(&sp_irq_n[best], 0, relaxed);
+			absolutetime_to_nanoseconds(os_atomic_xchg(&sp_irq_abs[best], 0, relaxed), &ns);
+			absolutetime_to_nanoseconds(sp_irq_max[best], &mx);
+			sp_irq_max[best] = 0;
+			all_ns += ns;
+			ln += snprintf(line + ln, sizeof(line) - ln, " %d: %u x %llu = %llu, %llu;", best, cnt,
+			    cnt ? ns / cnt / NSEC_PER_USEC : 0, ns / NSEC_PER_MSEC, mx / NSEC_PER_USEC);
+			if (ln >= (int)sizeof(line) - 1) {
+				break;
+			}
+		}
+		uint64_t rest = 0;
+		for (int i = 0; i < SP_IRQS; i++) {
+			rest += os_atomic_xchg(&sp_irq_abs[i], 0, relaxed);
+			sp_irq_n[i] = 0;
+			sp_irq_max[i] = 0;
+		}
+		absolutetime_to_nanoseconds(rest, &rest);
+		printf("%s the rest %llu ms\n", line, rest / NSEC_PER_MSEC);
+	}
 
 	uint32_t old = os_atomic_load(&sp_cur, relaxed) & 1;
 	os_atomic_store(&sp_cur, old ^ 1, release);
