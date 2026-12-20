@@ -745,6 +745,16 @@ hakios_s6e3ha8_blank(int (*say_as)(const char *, ...))
  */
 static bool panel_asleep;
 
+/*
+ * The panel asleep (from the sleep-in until the sleep-out of a screen-on): no picture is scanned out to it. What the 9810's
+ * screen-off savings wait for (starlte_mif_dark.c, mif_dark=), as Scion's hakios_dark_saving(); false without panel_sleep=1.
+ */
+bool
+hakios_panel_asleep(void)
+{
+	return __atomic_load_n(&panel_asleep, __ATOMIC_RELAXED);
+}
+
 int
 hakios_s6e3ha8_power(bool on)
 {

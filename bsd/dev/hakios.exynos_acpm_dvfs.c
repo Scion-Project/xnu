@@ -29,6 +29,9 @@
 int
 hakios_acpm_request(uint32_t channel, uint32_t cmd[4])
 {
+	if (channel == HAKIOS_ACPM_CH_FVP_MIF) {
+		return starlte_acpm_send_id(channel, cmd) ? 0 : ETIMEDOUT;      /* (starlte_mif_dark.c's FVP table) */
+	}
 	if (channel != HAKIOS_ACPM_CH_DVFS) {
 		return ENODEV;          /* the PMIC's requests go through starlte_pmic_read/write */
 	}
