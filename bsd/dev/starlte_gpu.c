@@ -3214,32 +3214,84 @@ sg_clock_khz(void)
  * 950 mV as before, said once. The thermal steps below only lower the clock, so the voltage stays enough for every rate.
  */
 #define SG_MV_MARGIN_UV 25000u
+#define SG_DVS_FLOOR_UV 800000u         /* mali_dvs: never below (Samsung's gpu_default_voltage) */
 
+/*
+ * The APM's G3D table (its fvmap, DVFS 4) as mali_dvs= takes it: read only, and refused unless it looks right -- 3 to 24
+ * levels, the fastest first, every rate 100-1000 MHz and below the one before, every voltage 500-950 mV and not above the one
+ * before (a slower level never needs more). The level of `khz`, or -1.
+ */
+static int
+sg_dvs_table(uint32_t khz, uint32_t *lk, uint32_t *luv, uint32_t *n)
+{
+	int at = -1;
+
+	*n = hakios_acpm_dvfs_table(4, lk, luv, SG_PERFMAP_LEVELS_MV, printf);
+	if (*n < 3 || *n > SG_PERFMAP_LEVELS_MV) {
+		printf("STARLTE GPU: mali_dvs: the APM's G3D table has %u levels: not used\n", *n);
+		return -1;
+	}
+	for (uint32_t i = 0; i < *n; i++) {
+		if (lk[i] < 100000u || lk[i] > 1000000u || luv[i] < 500000u || luv[i] > 950000u ||
+		    (i > 0 && (lk[i] >= lk[i - 1] || luv[i] > luv[i - 1]))) {
+			printf("STARLTE GPU: mali_dvs: the APM's G3D table looks wrong at level %u (%u kHz, %u uV): not used\n", i,
+			    lk[i], luv[i]);
+			return -1;
+		}
+		if (lk[i] == khz) {
+			at = (int)i;
+		}
+	}
+	if (at < 0) {
+		printf("STARLTE GPU: mali_dvs: the APM's G3D table has no %u kHz level: not used\n", khz);
+	}
+	return at;
+}
+
+/*
+ * vdd_g3d (the S2MPS18's BUCK6; no other rail) for the GPU's clock `khz`, as a B6OUT vsel:
+ *   mali_dvs=1 (on by default; the Note9's from cooblg's port on Scion's ios-16.5 kernel, hakios.mali.c, his rule): the APM's
+ *     own voltage for that level in its G3D table + 25 mV (SG_MV_MARGIN_UV), never below 800 mV, rounded up; the table refused
+ *     (unreadable, or not as sg_dvs_table() wants it), the level not in it, or the result above 950 mV: 950 mV, the boot's
+ *     voltage since the first jobs, said once. The level asked is never above the table's top (it is one of its rates), and the
+ *     voltage never below its table value + the margin. The heat only ever lowers the clock (starlte_gpu_thermal()), and a
+ *     slower level never needs more (the table's order is checked), so the voltage stays enough for every rate it takes.
+ *     With 572 MHz and this chip's table (737500 uV at 572000 kHz, perfmap=1 on phone 1): 800 mV, not 950: (950/800)^2 = 1.41 x
+ *     the GPU's dynamic power at the same clock, i.e. heat.
+ *   mali_dvs=0: 950 mV as before.
+ *   stargpu_mv=N (an explicit voltage, test only; NOT run on a phone): N mV if the table has the level, raised to its voltage +
+ *     25 mV if below, at most 950, as before mali_dvs.
+ */
 static uint8_t
 sg_vdd_vsel(uint32_t khz)
 {
-	uint32_t mv = 0, lk[SG_PERFMAP_LEVELS_MV], luv[SG_PERFMAP_LEVELS_MV], n, floor_uv = 0;
+	uint32_t mv = 0, dvs = 1, lk[SG_PERFMAP_LEVELS_MV], luv[SG_PERFMAP_LEVELS_MV], n = 0, uv, vsel;
+	int at;
 
-	if (!PE_parse_boot_argn("stargpu_mv", &mv, sizeof(mv)) || mv == 0 || mv >= 950) {
+	(void)PE_parse_boot_argn("stargpu_mv", &mv, sizeof(mv));
+	(void)PE_parse_boot_argn("mali_dvs", &dvs, sizeof(dvs));
+	if ((mv == 0 || mv >= 950) && dvs == 0) {
+		printf("STARLTE GPU: mali_dvs=0: vdd_g3d 950 mV\n");
 		return SG_BUCK6_950MV;
 	}
-	n = hakios_acpm_dvfs_table(4, lk, luv, SG_PERFMAP_LEVELS_MV, printf);
-	for (uint32_t i = 0; i < n; i++) {
-		if (lk[i] == khz && luv[i] >= 500000u && luv[i] <= 950000u) {
-			floor_uv = luv[i] + SG_MV_MARGIN_UV;
-		}
-	}
-	if (floor_uv == 0) {
-		printf("STARLTE GPU: stargpu_mv=%u: the APM's table has no %u kHz level (%u levels read): 950 mV as before\n", mv, khz, n);
+	if ((at = sg_dvs_table(khz, lk, luv, &n)) < 0) {
+		printf("STARLTE GPU: vdd_g3d 950 mV as before\n");
 		return SG_BUCK6_950MV;
 	}
-	uint32_t uv = mv * 1000u < floor_uv ? floor_uv : mv * 1000u;
+	uv = luv[at] + SG_MV_MARGIN_UV;
+	if (mv != 0 && mv < 950 && mv * 1000u > uv) {
+		uv = mv * 1000u;                /* (stargpu_mv=: never below the table + the margin) */
+	} else if (mv == 0 || mv >= 950) {
+		uv = uv < SG_DVS_FLOOR_UV ? SG_DVS_FLOOR_UV : uv;
+	}
 	if (uv > 950000u) {
-		uv = 950000u;
+		printf("STARLTE GPU: mali_dvs: %u uV for %u kHz is above 950 mV: vdd_g3d 950 mV as before\n", uv, khz);
+		return SG_BUCK6_950MV;
 	}
-	uint32_t vsel = (uv - 300000u + 6249u) / 6250u;   /* rounded up: never below what was asked */
-	printf("STARLTE GPU: stargpu_mv=%u: vdd_g3d %u uV at %u kHz (the APM's table %u uV + %u margin), not 950 mV\n", mv,
-	    300000u + vsel * 6250u, khz, floor_uv - SG_MV_MARGIN_UV, SG_MV_MARGIN_UV);
+	vsel = (uv - 300000u + 6249u) / 6250u;   /* rounded up: never below what was asked */
+	printf("STARLTE GPU: %s: vdd_g3d %u uV at %u kHz (the APM's table %u uV + %u, at least %u), not 950 mV (mali_dvs=0 for "
+	    "950)\n", mv != 0 && mv < 950 ? "stargpu_mv" : "mali_dvs", 300000u + vsel * 6250u, khz, luv[at], SG_MV_MARGIN_UV,
+	    SG_DVS_FLOOR_UV);
 	return (uint8_t)vsel;
 }
 
@@ -3260,8 +3312,13 @@ sg_clock_up(void)
 	uint32_t before = sg_clock_khz();
 	bool sent = starlte_acpm_dvfs(4, want);
 	delay(1000);
-	uint8_t volt = 0;
-	bool v = starlte_pmic_write(1, SG_BUCK6, sg_vdd_vsel(want)) && starlte_pmic_read(1, SG_BUCK6, &volt);
+	uint8_t volt = 0, vsel = sg_vdd_vsel(want);
+	bool v = starlte_pmic_write(1, SG_BUCK6, vsel) && starlte_pmic_read(1, SG_BUCK6, &volt);
+	if (vsel != SG_BUCK6_950MV && (!v || volt != vsel)) {
+		/* (the lower voltage not read back as asked: the boot's 950 mV again) */
+		v = starlte_pmic_write(1, SG_BUCK6, SG_BUCK6_950MV) && starlte_pmic_read(1, SG_BUCK6, &volt);
+		printf("STARLTE GPU: mali_dvs: BUCK6 read %#x, not %#x: 950 mV again (%s)\n", volt, vsel, v ? "ok" : "NOT SET");
+	}
 	uint32_t after = sg_clock_khz();
 	printf("STARLTE GPU: clock %u -> %u kHz (asked %u, %s), vdd_g3d %s %u uV\n", before, after, want,
 	    sent ? "sent" : "no reply", v ? "at" : "NOT SET,", 300000u + volt * 6250u);
