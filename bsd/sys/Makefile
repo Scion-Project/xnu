@@ -275,6 +275,7 @@ XNU_ONLY_EXPORTS = \
 	hakios.starlte_overlay.h \
 	hakios.starlte_reboot.h \
 	hakios.starlte_rtc.h \
+	hakios.starlte_rtc_regs.h \
 	hakios.starlte_sd.h \
 	hakios.starlte_smp.h \
 	hakios.starlte_torch.h \

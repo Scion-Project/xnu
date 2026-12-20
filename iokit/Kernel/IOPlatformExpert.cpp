@@ -407,6 +407,11 @@ IOPlatformExpert::getGMTTimeOfDay(void)
 void
 IOPlatformExpert::setGMTTimeOfDay(long secs)
 {
+#if defined(ARM64_BOARD_CONFIG_STARLTE)
+	starlte_rtc_set_time(secs);             /* bsd/dev/starlte_rtc.c: nothing unless rtc_pmic_set=1 */
+#else
+	(void)secs;
+#endif
 }
 
 
