@@ -45,6 +45,9 @@
 
 #if CONFIG_DTRACE
 #include <mach/sdt.h>
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+#include <arm64/sweet_prof.h>      /* sweet_prof_on, sweet_prof_timer */
+#endif
 #endif
 
 
@@ -1028,6 +1031,11 @@ timer_queue_expire_with_options(
 			 */
 			uint64_t *ttdp = &current_processor()->timer_call_ttd;
 			*ttdp = call->tc_ttd;
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+			if (__improbable(sweet_prof_on)) {
+				sweet_prof_timer((void *)func);     /* SWEET PROF timers: who asks for timer interrupts */
+			}
+#endif
 			(*func)(param0, param1);
 			*ttdp = 0;
 #if CONFIG_DTRACE

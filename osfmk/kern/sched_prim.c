@@ -872,6 +872,11 @@ thread_timer_expire(void *p0, __unused void *p1)
 
 	if (thread->wait_timer_armed) {
 		thread->wait_timer_armed = false;
+#if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
+		if (__improbable(sweet_prof_on)) {
+			sweet_prof_wake(thread);        /* SWEET PROF wake: which waits time out, and how often */
+		}
+#endif
 		clear_wait_internal(thread, THREAD_TIMED_OUT);
 		/* clear_wait_internal may have dropped and retaken the thread lock */
 	}
