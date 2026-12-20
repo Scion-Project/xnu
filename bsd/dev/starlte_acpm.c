@@ -357,6 +357,67 @@ starlte_acpm_dvfs_send(uint32_t cmd[4])
 	return acpm_send_on(acpm_chans, acpm_rd(acpm_chans), cmd);
 }
 
+/*
+ * One request on the channel whose id is `id` (its descriptor found by id, as acpm_find()), for the channels other than the
+ * PMIC's and DVFS's: MIF's FVP table on channel 1 (starlte_mif_dark.c, mif_dark=), as Samsung's exynos9810_bus_mif.c sends it
+ * and Scion's hakios.exynos_acpm.c request_queue()/request_buffer() do. A queue (q_len > 1) goes as every request here
+ * (acpm_send_on_locked()); a single-slot buffer (q_len <= 1): INTCR1 cleared, the four words at the request base, the
+ * doorbell, INTSR1's bit waited for (1 s), the answer's four words from the answer base, INTCR1 cleared again. False: no
+ * such channel, or no answer.
+ */
+bool
+starlte_acpm_send_id(uint32_t id, uint32_t cmd[4])
+{
+	if (!starlte_acpm_ready() || id >= 16) {
+		return false;
+	}
+	lck_mtx_lock(&acpm_lock);
+	uint32_t c = 0;
+	for (uint32_t i = 0; i < acpm_ap_max; i++) {
+		if ((acpm_rd(acpm_chans + i * 0x48) & 0xffu) == id) {
+			c = acpm_chans + i * 0x48;
+			break;
+		}
+	}
+	bool ok = false;
+	uint32_t qlen = c != 0 ? acpm_rd(c + 0x34) : 0, esz = c != 0 ? acpm_rd(c + 0x38) : 0;
+	uint32_t in_base = c != 0 ? acpm_rd(c + 0x18) : 0, out_base = c != 0 ? acpm_rd(c + 0x30) : 0;
+	if (c == 0) {
+		printf("STARLTE ACPM: no channel %u\n", id);
+	} else if (qlen > 1) {
+		ok = qlen <= 64 && esz >= 16 && esz <= 64 && !(esz & 3) && acpm_send_on_locked(c, id, cmd);
+	} else if (in_base >= 0x3000u && in_base <= ACPM_SRAM_SIZE - 16 && out_base >= 0x3000u && out_base <= ACPM_SRAM_SIZE - 16) {
+		if (++acpm_seq >= 64) {
+			acpm_seq = 1;
+		}
+		cmd[0] = (cmd[0] & ~(0x3fu << 16)) | (acpm_seq << 16);
+		acpm_io_wr(acpm_mbox, 0x20, 1u << id);    /* INTCR1 */
+		for (uint32_t w = 0; w < 4; w++) {
+			acpm_wr(in_base + 4 * w, cmd[w]);
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		acpm_io_wr(acpm_mbox, 0x08, (1u << id) << 16);    /* INTGR0 */
+		for (unsigned us = 0; us < 1000000; us += 50) {
+			if (acpm_io_rd(acpm_mbox, 0x28) & (1u << id)) {    /* INTSR1 */
+				for (uint32_t w = 0; w < 4; w++) {
+					cmd[w] = acpm_rd(out_base + 4 * w);
+				}
+				acpm_io_wr(acpm_mbox, 0x20, 1u << id);
+				ok = true;
+				break;
+			}
+			delay(50);
+		}
+		if (!ok) {
+			printf("STARLTE ACPM: ch %u (a buffer): no answer\n", id);
+		}
+	} else {
+		printf("STARLTE ACPM: ch %u: its buffers are not where they may be touched (%#x, %#x)\n", id, in_base, out_base);
+	}
+	lck_mtx_unlock(&acpm_lock);
+	return ok;
+}
+
 bool
 starlte_acpm_sram_read(uint32_t off, uint32_t *value)
 {

@@ -20,6 +20,9 @@ int hakios_panel_brightness_nits(unsigned int nits);
 
 int hakios_s6e3ha8_power(bool on);
 
+/* the panel asleep (panel_sleep=1 and the screen off): nothing scanned out to it */
+bool hakios_panel_asleep(void);
+
 /* The display off (28) or on (29) alone, the panel powered and set up as it is (SweetFramebuffer.cpp's sweetfb_fadeoff).
  * Thread context, no wait. 0 sent, ENODEV without the panel, EBUSY with panel_sleep=1, EIO if the DSIM did not take it. */
 int hakios_s6e3ha8_display(bool on);
