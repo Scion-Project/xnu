@@ -967,9 +967,13 @@ ml_cpu_can_exit(__unused int cpu_id)
 	 * arguments: hence the boot-argument here. Cores 0-4 never (Samsung's fast_hp_cpus is "5-7").
 	 */
 	if (enable_processor_exit && cpu_id >= 5 && cpu_id <= 7) {
-		uint32_t m3off = 0;
+		uint32_t m3off = 2, sleep_cores = 1;
 
-		if (PE_parse_boot_argn("m3off", &m3off, sizeof(m3off)) && m3off >= 2) {
+		/* m3off=2 by default (sleep_cores=0: none, as before; an m3off= given wins) */
+		(void)PE_parse_boot_argn("sleep_cores", &sleep_cores, sizeof(sleep_cores));
+		m3off = sleep_cores != 0 ? 2 : 0;
+		(void)PE_parse_boot_argn("m3off", &m3off, sizeof(m3off));
+		if (m3off >= 2) {
 			return true;
 		}
 	}

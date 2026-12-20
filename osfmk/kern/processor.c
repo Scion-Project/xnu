@@ -171,10 +171,29 @@ TUNABLE(bool, support_bootcpu_shutdown, "support_bootcpu_shutdown", true);
 TUNABLE(bool, support_bootcpu_shutdown, "support_bootcpu_shutdown", false);
 #endif
 
-#if __x86_64__ || XNU_ENABLE_PROCESSOR_EXIT
+#if __x86_64__ || XNU_ENABLE_PROCESSOR_EXIT || defined(STARLTE)
 TUNABLE(bool, enable_processor_exit, "processor_exit", true);
 #else
 TUNABLE(bool, enable_processor_exit, "processor_exit", false);
+#endif
+
+#if defined(STARLTE)
+/*
+ * (Scion) sleep_cores: the Galaxy S9's M3s 6 and 7 offline with the screen off and the phone still (m3off=2 processor_exit=1
+ * gov_off_park=1, osfmk/arm64/sweet_m3off.c and bsd/dev/hakios.exynos_cpufreq.c; the Note9's sleep_cores on the ios-16.5
+ * kernel), on by default. sleep_cores=0 is the off-switch for all three: processor_exit as before (off) unless asked for.
+ */
+static void
+starlte_sleep_cores_tunables(void)
+{
+	uint32_t on = 1, asked;
+
+	(void)PE_parse_boot_argn("sleep_cores", &on, sizeof(on));
+	if (on == 0 && !PE_parse_boot_argn("processor_exit", &asked, sizeof(asked))) {
+		enable_processor_exit = false;
+	}
+}
+STARTUP(TUNABLES, STARTUP_RANK_LAST, starlte_sleep_cores_tunables);
 #endif
 
 SECURITY_READ_ONLY_LATE(int)              boot_cpu_id = 0;
