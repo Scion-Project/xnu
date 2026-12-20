@@ -246,7 +246,9 @@ static const char starlte_default_bootargs[] =
      * by a line, never by default).
      */
     "sbgl=0 wifi_noise=1 sta_rejoin=3 cam_s9_cached=1 cam_idle_stop=3000 sweetsurfdim=16777216 sweetmanifest=1 sweetfb_align=1 "
-    "backlight=1 cs47l93_hp=3 audio_receiver=1 shub_lcd=1 sweetwdog=60 sweetfb_fadeoff=3 sweetsyscfg=1";
+    "backlight=1 cs47l93_hp=3 audio_receiver=1 shub_lcd=1 sweetwdog=60 sweetfb_fadeoff=3 sweetsyscfg=1 "
+    /* TEST ONLY (never merged): tomorrow's Note9 leg */
+    "wifi_relink=5 panel_sleep=1 mif_dark=0 sleep_cores=0 halt_off=0 mali_dvs=0";
 
 /* STARLTE_BOOTARGS_ASSEMBLY_BEGIN: from here to ..._END builds on its own too (a host test of the line's assembly). */
 static bool
