@@ -9,6 +9,8 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <libkern/c++/OSData.h>
+#include "sweet_syscfg.h"
 
 class SweetPlatformExpert : public IODTPlatformExpert {
 	OSDeclareDefaultStructors(SweetPlatformExpert);
@@ -87,6 +89,32 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
 			IOLog("SWEET PE: sweetmanifest: %s\n", chosen == NULL ? "no /chosen" : "the node is already there");
 		}
 		OSSafeReleaseNULL(have);
+		OSSafeReleaseNULL(chosen);
+	}
+
+	/*
+	 * sweetsyscfg=1 (off unless given): /chosen "syscfg-v2-data", a system configuration with no keys
+	 * (sweet_syscfg.h). Without one, MobileGestalt waits up to 5 s for an AppleDiagnosticDataAccessReadOnly service
+	 * at every question that comes from it (CoreBrightness's glass colour on backboardd's main thread at boot).
+	 * With it each such question finds no value at once. A configuration already there is left alone.
+	 */
+	uint32_t syscfg = 0;
+	if (PE_parse_boot_argn("sweetsyscfg", &syscfg, sizeof(syscfg)) && syscfg == 1) {
+		IORegistryEntry *chosen = root->childFromPath("chosen", gIODTPlane);
+		uint8_t empty[SWEET_SYSCFG_HEADER];
+		size_t length = sweet_syscfg_empty(empty, sizeof(empty));
+
+		if (chosen == NULL) {
+			IOLog("SWEET PE: sweetsyscfg: no /chosen\n");
+		} else if (chosen->getProperty("syscfg-v2-data") != NULL) {
+			IOLog("SWEET PE: sweetsyscfg: /chosen has a syscfg-v2-data already, left alone\n");
+		} else {
+			OSData *data = OSData::withBytes(empty, (unsigned int)length);
+			bool ok = data != NULL && chosen->setProperty("syscfg-v2-data", data);
+			IOLog("SWEET PE: sweetsyscfg: an empty syscfg-v2-data (%u bytes, no keys) %s /chosen\n", (unsigned)length,
+			    ok ? "on" : "NOT on");
+			OSSafeReleaseNULL(data);
+		}
 		OSSafeReleaseNULL(chosen);
 	}
 
