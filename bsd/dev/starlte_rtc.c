@@ -6,10 +6,15 @@
  *   rtc_pmic=1          read the S2MPS18 PMIC's real-time clock (block 2) through ACPM, READ ONLY, and use it when it is
  *                       valid and not behind sweetepoch=. Port of scion-kernel drivers/power/hakios.s2mps18_rtc.c (16.5 line),
  *                       with this tree's ACPM path (starlte_pmic_read, bsd/dev/starlte_acpm.c).
- * Nothing is written to the PMIC. Log lines start with "STARLTE RTC:".
+ * And one that writes, OFF by default too:
+ *   rtc_pmic_set=1      when iOS sets the calendar (settimeofday: timed, from the network), the same time is written to the
+ *                       PMIC's clock, so the next boot's rtc_pmic=1 read finds the real time instead of the 2018 the clock
+ *                       has counted from since it was last reset. See starlte_rtc_set_time() below.
+ * Without rtc_pmic_set=1 nothing is written to the PMIC. Log lines start with "STARLTE RTC:".
  */
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 #include <kern/clock.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
@@ -17,6 +22,7 @@
 #include <stdbool.h>
 #include <sys/hakios.exynos_acpm.h>
 #include <sys/hakios.starlte_rtc.h>
+#include <sys/hakios.starlte_rtc_regs.h>
 
 #define RTC_CTRL        0x00
 #define RTC_UPDATE      0x02
@@ -169,5 +175,93 @@ starlte_rtc_boot_time(void)
 	rtc_say("using the clock: %u-%02u-%02u %02u:%02u:%02u UTC\n", y, mo, d, h, mi, s);
 	answer = (long)now;
 	return answer;
+}
+
+/*
+ * Setting the clock (rtc_pmic_set=1). The only writes this tree makes to the PMIC's clock, and only these registers:
+ * the seven counters 0x05..0x0B and UPDATE (0x02). The sequence is the one Samsung's kernel uses for this PMIC
+ * (drivers/rtc/rtc-s2mps18.c, s2m_rtc_set_time and s2m_rtc_update; read for the facts): the counters are written into
+ * the clock's write buffer, then UPDATE is written with WUDR (bit 1) added to what it holds less the four request bits,
+ * and the clock takes the buffer within 1 to 2 ms. CTRL, CAPSEL, WTSR/SMPL and the alarms are never written: when the
+ * clock is not already running binary and 24-hour with CAPSEL[7:4] = 0xF (as S-Boot leaves it, and as the boot's read
+ * demands), nothing is written at all.
+ *
+ * Called by the platform expert's setGMTTimeOfDay(), which clock_set_calendar_microtime() calls with interrupts on
+ * ("this call might block"): thread context, as the ACPM requests need. A time is written when it is one the boot's
+ * read would use (2024..2099, not behind sweetepoch=) and the clock, as far as this boot knows, is more than two
+ * seconds from it: once when iOS first sets the time, and again only when the time is stepped.
+ */
+void
+starlte_rtc_set_time(long secs)
+{
+	static uint32_t on = UINT32_MAX;
+	static volatile UInt32 busy;
+	static uint64_t written, written_up;
+	static uint32_t writes, refused_said, setup_said;
+	uint8_t r[STARLTE_RTC_SET_REGS], ctrl = 0, capsel = 0, update = 0;
+	uint64_t epoch = 0, up_ns, up;
+	uint32_t y, mo, d, h, mi, s;
+
+	if (on == UINT32_MAX) {
+		uint32_t v = 0;
+
+		(void)PE_parse_boot_argn("rtc_pmic_set", &v, sizeof(v));
+		on = v;
+	}
+	if (on == 0 || secs <= 0) {
+		return;
+	}
+	(void)PE_parse_boot_argn("sweetepoch", &epoch, sizeof(epoch));
+	if (!starlte_rtc_settable((uint64_t)secs, epoch)) {
+		if (refused_said++ == 0) {
+			rtc_say("rtc_pmic_set: %ld is not a time the clock is set to (2024-2099, not behind sweetepoch= %llu): "
+			    "not written\n", secs, epoch);
+		}
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &up_ns);
+	up = up_ns / NSEC_PER_SEC;
+	if (!starlte_rtc_differs((uint64_t)secs, written, written_up, up, 2)) {
+		return;
+	}
+	if (!OSCompareAndSwap(0, 1, &busy)) {
+		return;                 /* another thread is writing a time now; the next step of the calendar comes here again */
+	}
+	if (!starlte_pmic_read(HAKIOS_ACPM_PMIC_RTC, RTC_CTRL, &ctrl) ||
+	    !starlte_pmic_read(HAKIOS_ACPM_PMIC_RTC, RTC_CAPSEL, &capsel)) {
+		rtc_say("rtc_pmic_set: CTRL or CAPSEL could not be read: not written\n");
+		goto out;
+	}
+	if ((ctrl & (CTRL_BCD | CTRL_24H)) != CTRL_24H || (capsel & 0xf0) != 0xf0) {
+		if (setup_said++ == 0) {
+			rtc_say("rtc_pmic_set: CTRL 0x%02x CAPSEL 0x%02x: the clock is not set up (binary, 24-hour, CAPSEL[7:4] "
+			    "0xF), and setting it up is not done here: not written\n", ctrl, capsel);
+		}
+		goto out;
+	}
+	if (!starlte_rtc_encode((uint64_t)secs, r)) {
+		goto out;
+	}
+	for (uint32_t i = 0; i < STARLTE_RTC_SET_REGS; i++) {
+		if (!starlte_pmic_write(HAKIOS_ACPM_PMIC_RTC, RTC_SEC + i, r[i])) {
+			rtc_say("rtc_pmic_set: writing register 0x%02x failed: the clock keeps its time (UPDATE not written)\n",
+			    RTC_SEC + i);
+			goto out;
+		}
+	}
+	if (!starlte_pmic_read(HAKIOS_ACPM_PMIC_RTC, RTC_UPDATE, &update) ||
+	    !starlte_pmic_write(HAKIOS_ACPM_PMIC_RTC, RTC_UPDATE, starlte_rtc_update_for_write(update))) {
+		rtc_say("rtc_pmic_set: UPDATE could not be read or written: the clock keeps its time\n");
+		goto out;
+	}
+	delay(2000);            /* the clock takes the buffer in 1 to 2 ms */
+	written = (uint64_t)secs;
+	written_up = up;
+	writes++;
+	rtc_date((uint64_t)secs, &y, &mo, &d, &h, &mi, &s);
+	rtc_say("rtc_pmic_set: the clock is set to %u-%02u-%02u %02u:%02u:%02u UTC (UPDATE was 0x%02x; write %u of this boot)\n",
+	    y, mo, d, h, mi, s, update, writes);
+out:
+	busy = 0;
 }
 #endif /* ARM64_BOARD_CONFIG_STARLTE */
