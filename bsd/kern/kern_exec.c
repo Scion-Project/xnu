@@ -6920,6 +6920,147 @@ sweet_exec_in_bundle(const char *path)
 }
 
 static bool
+sweet_compat_env_has_lib(const char *env, const char *lib, size_t liblen)
+{
+	const char *p = env + sizeof("DYLD_INSERT_LIBRARIES=") - 1;
+	while (*p != '\0') {
+		const char *end = strchr(p, ':');
+		size_t curlen = end != NULL ? (size_t)(end - p) : strlen(p);
+		if (curlen == liblen && strncmp(p, lib, liblen) == 0) {
+			return true;
+		}
+		if (end == NULL) {
+			break;
+		}
+		p = end + 1;
+	}
+	return false;
+}
+
+static bool
+sweet_compat_file_exists(struct image_params *imgp, const char *path)
+{
+	vnode_t dvp = NULLVP;
+	if (imgp->ip_vfs_context == NULL) {
+		return false;
+	}
+	if (vnode_lookup(path, 0, &dvp, imgp->ip_vfs_context) != 0) {
+		return false;
+	}
+	bool is_reg = vnode_isreg(dvp);
+	vnode_put(dvp);
+	return is_reg;
+}
+
+static void
+sweet_compat_append_rules(struct image_params *imgp, const char *name,
+    char *env, size_t size, size_t *used_p, bool *any_p)
+{
+	struct sweet_compat_rule {
+		const char *boot_arg;
+		const char *dylib;
+		const char *const *procs;
+	};
+	static const char *const kIosAuthProcs[] = {
+		"akd", "accountsd", "appleaccountd", "Preferences",
+		"ind", "familycircled", "cdpd", "cloudd", "bird",
+		"cloudphotod", "photolibraryd", "dataaccessd", "calaccessd",
+		"com.apple.sbd", "ProtectedCloudKeySyncing", "apsd",
+		NULL
+	};
+	static const char *const kAppSyncProcs[] = {
+		"installd", "com.apple.MobileInstallationHelperService", "SpringBoard",
+		NULL
+	};
+	static const char *const kMescalProcs[] = {
+		"appstored", "itunesstored", "AppStore", "jetpackassetd",
+		"amsaccountsd", "amsengagementd",
+		"Weather", "WeatherWidget", "com.apple.weatherkit.authservice", "weatherd",
+		NULL
+	};
+	static const char *const kStoreProcs[] = {
+		"appstored", "itunesstored", "AppStore", "jetpackassetd",
+		"amsaccountsd", "amsengagementd",
+		NULL
+	};
+	static const char *const kFairPlayProcs[] = {
+		"fairplayd.H2", "appstored", "itunesstored", "AppStore",
+		"adid", "amsaccountsd", "akd",
+		NULL
+	};
+	static const char *const kMadProcs[] = {
+		"mobileactivationd", "appstored", "itunesstored", "AppStore", "Preferences",
+		NULL
+	};
+	static const char *const kIdsProcs[] = {
+		"identityservicesd",
+		NULL
+	};
+	static const char *const kAirdropProcs[] = {
+		"rapportd",
+		NULL
+	};
+	static const char *const kMusicProcs[] = {
+		"Music",
+		NULL
+	};
+	static const struct sweet_compat_rule kRules[] = {
+		{ "ios-auth-compat", "/usr/lib/libunixnu_ios_auth_compat.dylib", kIosAuthProcs },
+		{ "appsync",         "/usr/lib/UniXNUAppSync.dylib",             kAppSyncProcs },
+		{ "appstore-compat", "/usr/lib/libscion_mescal.dylib",           kMescalProcs },
+		{ "appstore-compat", "/usr/lib/libscion_store.dylib",            kStoreProcs },
+		{ "appstore-compat", "/usr/lib/libscion_fairplay.dylib",         kFairPlayProcs },
+		{ "appstore-compat", "/usr/lib/libscion_mad.dylib",              kMadProcs },
+		{ "ids-compat",      "/usr/lib/libunixnu_ids_compat.dylib",      kIdsProcs },
+		{ "airdrop-compat",  "/usr/lib/libunixnu_airdrop_compat.dylib",  kAirdropProcs },
+		{ "music-bridge",    "/usr/lib/libunixnu_music_bridge.dylib",    kMusicProcs },
+	};
+	static int cached_enabled[sizeof(kRules) / sizeof(kRules[0])] = {
+		-1, -1, -1, -1, -1, -1, -1, -1, -1
+	};
+
+	for (size_t i = 0; i < sizeof(kRules) / sizeof(kRules[0]); i++) {
+		bool matched = false;
+		for (const char *const *pr = kRules[i].procs; *pr != NULL; pr++) {
+			if (strcmp(name, *pr) == 0) {
+				matched = true;
+				break;
+			}
+		}
+		if (!matched) {
+			continue;
+		}
+		int enabled = __atomic_load_n(&cached_enabled[i], __ATOMIC_RELAXED);
+		if (enabled < 0) {
+			int v = 1;
+			PE_parse_boot_argn(kRules[i].boot_arg, &v, sizeof(v));
+			enabled = (v != 0) ? 1 : 0;
+			__atomic_store_n(&cached_enabled[i], enabled, __ATOMIC_RELAXED);
+		}
+		if (enabled == 0) {
+			continue;
+		}
+		const char *lib = kRules[i].dylib;
+		size_t liblen = strlen(lib);
+		if (*any_p && sweet_compat_env_has_lib(env, lib, liblen)) {
+			continue;
+		}
+		if (!sweet_compat_file_exists(imgp, lib)) {
+			continue;
+		}
+		if (*used_p + 1 + liblen < size) {
+			if (*any_p) {
+				env[(*used_p)++] = ':';
+			}
+			memcpy(env + *used_p, lib, liblen);
+			*used_p += liblen;
+			env[*used_p] = '\0';
+			*any_p = true;
+		}
+	}
+}
+
+static bool
 sweet_exec_inject_env(struct image_params *imgp, char *env, size_t size)
 {
 	const char *p = sweet_exec_inject;
@@ -6927,7 +7068,7 @@ sweet_exec_inject_env(struct image_params *imgp, char *env, size_t size)
 	size_t namelen, used;
 	bool any = false;
 
-	if (*p == 0 || imgp->ip_strings == NULL) {
+	if (imgp->ip_strings == NULL) {
 		return false;
 	}
 	/* the program's file name: the last part of the path exec_save_path kept */
@@ -6981,6 +7122,7 @@ sweet_exec_inject_env(struct image_params *imgp, char *env, size_t size)
 			any = true;
 		}
 	}
+	sweet_compat_append_rules(imgp, name, env, size, &used, &any);
 	return any;
 }
 #endif
@@ -6993,7 +7135,7 @@ exec_extract_strings(struct image_params *imgp)
 	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
 	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
-	char            inject_env[512];
+	char            inject_env[1024];
 #endif
 	user_addr_t     argv = imgp->ip_user_argv;
 	user_addr_t     envv = imgp->ip_user_envv;
@@ -7531,7 +7673,7 @@ exec_add_apple_strings(struct image_params *imgp,
 	 * backboardd; the arm64e shared cache is used as for arm64 on macOS.
 	 */
 	{
-		char inject_env[512];
+		char inject_env[1024];
 
 		if (sweet_exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
 			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(PTRAUTH_DISABLED_FLAG), UIO_SYSSPACE, FALSE);

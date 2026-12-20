@@ -273,6 +273,12 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, sweet_amfi_register);
  * old behaviour).
  */
 static TUNABLE(uint32_t, sweet_vcat, "sweetvcat", 1);
+static TUNABLE(uint32_t, sweet_appsync, "appsync", 1);
+static TUNABLE(uint32_t, sweet_ios_auth_compat, "ios-auth-compat", 1);
+static TUNABLE(uint32_t, sweet_appstore_compat, "appstore-compat", 1);
+static TUNABLE(uint32_t, sweet_ids_compat, "ids-compat", 1);
+static TUNABLE(uint32_t, sweet_airdrop_compat, "airdrop-compat", 1);
+static TUNABLE(uint32_t, sweet_music_bridge, "music-bridge", 1);
 
 static int
 sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
@@ -288,6 +294,9 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
 		if (sweet_vcat && csblob_get_validation_category(cs_blob) == CS_VALIDATION_CATEGORY_INVALID) {
 			(void)csblob_set_validation_category(cs_blob, CS_VALIDATION_CATEGORY_PLATFORM);
 		}
+	} else if (sweet_appsync && sweet_vcat &&
+	    csblob_get_validation_category(cs_blob) == CS_VALIDATION_CATEGORY_INVALID) {
+		(void)csblob_set_validation_category(cs_blob, CS_VALIDATION_CATEGORY_LOCAL_SIGNING);
 	}
 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
 		sweet_amfi_attach_entitlements(cs_blob);
@@ -536,7 +545,10 @@ sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
 	if (call == 90) {
 		struct { uint64_t input; uint64_t output; } a;
 		uint64_t flags = 1ULL << 8;
-		if (PE_parse_boot_argn("sweetinject", NULL, 0)) {
+		bool compat_any = sweet_ios_auth_compat || sweet_appstore_compat ||
+		    sweet_appsync || sweet_ids_compat || sweet_airdrop_compat ||
+		    sweet_music_bridge;
+		if (PE_parse_boot_argn("sweetinject", NULL, 0) || compat_any) {
 			flags |= (1ULL << 1) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6);
 		}
 		/*
