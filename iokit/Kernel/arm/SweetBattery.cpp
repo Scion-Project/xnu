@@ -27,7 +27,13 @@ extern "C" int herolte_fg_read(unsigned *percent, unsigned *mv, int *ma,
 /* bsd/dev/sweet_spmi.c */
 extern "C" int sweet_spmi_init(void);
 extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+/* The Pixel 10: its MAX77779 gauge is scion-kernel's driver (max77779=2), whose last report is asked for here. */
+#include <sys/hakios.battery_shown.h>
+#define BATTERY_DESIGN_MAH 4970u        /* Pixel 10, typical */
+#else
 #define BATTERY_DESIGN_MAH 5020u
+#endif
 #endif
 
 class SweetBattery : public IOPMPowerSource {
@@ -177,6 +183,8 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
 #if defined(ARM64_BOARD_CONFIG_HEROLTE)
 		    measured ? "MAX77854 fuel gauge" : "static fallback",
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+		    measured ? "MAX77779 fuel gauge" : "static fallback",
 #else
 		    measured ? "PM6150 / estimated SOC" : "static fallback",
 #endif
@@ -328,6 +336,21 @@ SweetBattery::poll(void)
 	}
 	publish(percent, mv, ma, charging, charging, charging, false, true, true);
 }
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+void
+SweetBattery::poll(void)
+{
+	/* What the gauge's driver last reported, if it has within two minutes and it can be a battery's (the driver's side
+	 * decides both); else the static fallback, which never says "empty". Nothing is read from hardware here. */
+	struct hakios_battery_shown s;
+	if (!fReal || !hakios_battery_latest(&s)) {
+		publish(100, 4200, 0, true, true, false, true, false, false);
+		return;
+	}
+	fTempCenti = s.temperature_centi;
+	fTempMeasured = true;
+	publish(s.percent, s.mv, s.ma, s.external != 0, s.external != 0, s.charging != 0, s.full != 0, true, true);
+}
 #else
 void
 SweetBattery::poll(void)
@@ -404,6 +427,13 @@ SweetBattery::start(IOService *provider)
 #elif defined(ARM64_BOARD_CONFIG_HEROLTE)
 	/* Default on; herofg=0 keeps the static fallback. */
 	fReal = herolte_fg_init() == 0;
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+	/* max77779=2: the gauge's driver reports every few seconds; without it, the static fallback and no timer */
+	{
+		uint32_t fg = 0;
+		fReal = PE_parse_boot_argn("max77779", &fg, sizeof(fg)) && fg >= 2;
+		IOLog("SWEET BATTERY: max77779=%u: MAX77779 gauge %s\n", fg, fReal ? "its last report asked for" : "not used");
+	}
 #else
 	int real = 0;
 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));

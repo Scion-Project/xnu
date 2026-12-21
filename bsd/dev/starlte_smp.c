@@ -505,8 +505,6 @@ SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_faults, CTLFLAG_RD | CTLFLAG_LOCKED | 
 extern uint64_t sweet_ucache_abs;
 SYSCTL_QUAD(_kern, OID_AUTO, sweet_ucache_abs, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &sweet_ucache_abs, "");
 
-#endif /* ARM64_BOARD_CONFIG_STARLTE */
-
 /*
  * kern.hakios.sweetprof: the sampling profiler (osfmk/arm64/sweet_prof.c) at run time, no boot-arg: write the period
  * in us (1000 = what sweetspeed&16384 gives; at least 100) to turn it on, 0 to turn it off; read gives the period while
@@ -529,3 +527,5 @@ st_prof_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, sweetprof, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
     st_prof_sysctl, "I", "the sampling profiler: its period in us while on (write 1000 to turn it on), 0 off");
+
+#endif /* ARM64_BOARD_CONFIG_STARLTE */

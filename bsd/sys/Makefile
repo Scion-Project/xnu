@@ -258,6 +258,7 @@ XNU_ONLY_EXPORTS = \
 	hakios.a5xelte_emmc.h \
 	hakios.a5xelte_keys.h \
 	hakios.a5xelte_touch.h \
+	hakios.battery_shown.h \
 	hakios.charger.h \
 	hakios.exynos_acpm.h \
 	hakios.exynos_dpu.h \
