@@ -39,11 +39,11 @@ uint32_t sweet_speed_flags(void);
 #define SWEET_SPEED_FB_SEED_CLEAN       0x00080000u     /* 524288: cache-clean presented frame only when IOSurface seed changed */
 #define SWEET_SPEED_PCLASS              0x00100000u     /* 0x100000: HFS+ data-protection class xattr bookkeeping */
 #define SWEET_SPEED_CPROTECT            0x00200000u     /* 0x200000: mark data mount MNT_CPROTECT */
-#define SWEET_SPEED_AKS_NOPASSCODE      0x00400000u     /* 0x400000: SweetKeyStore answers no-passcode unlocked state */
+#define SWEET_SPEED_AKS_NOPASSCODE      0x00400000u     /* 0x400000: no effect: SweetKeyStore always answers so without a passcode */
 #define SWEET_SPEED_SURFACE_RESNAP      0x00800000u     /* 8388608: resnapshot unwireable IOSurface client memory */
 #define SWEET_SPEED_PURGEABLE           0x01000000u     /* 0x1000000: accept APFS purgeable fsctls on HFS+ */
 #define SWEET_SPEED_SBX_EXT             0x02000000u     /* 0x2000000: issue/consume dummy sandbox extension handles */
-#define SWEET_SPEED_KEYSTORE_PASSCODE   0x04000000u     /* 0x4000000: SweetKeyStore passcode screen gate (reserved) */
+#define SWEET_SPEED_KEYSTORE_PASSCODE   0x04000000u     /* 0x4000000: no effect, never used (a passcode is aks-keybag=1) */
 #define SWEET_SPEED_GPU_MEM_CAP         0x08000000u     /* 134217728: cap wired GPU buffer memory per client/total */
 #define SWEET_SPEED_SURFACE_LIMITS      0x10000000u     /* 268435456: return IOSurface limits (sel 13) to iOS callers */
 
