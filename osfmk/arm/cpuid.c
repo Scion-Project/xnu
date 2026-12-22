@@ -34,6 +34,7 @@
 #include <arm/cpuid_internal.h>
 #include <arm/cpu_data_internal.h>
 #include <arm64/proc_reg.h>
+#include <arm64/scion_ccsidr.h>
 #include <kern/lock_rw.h>
 #include <vm/vm_page.h>
 
@@ -58,20 +59,6 @@ typedef union {
 	uint32_t          value;
 } arm_cache_clidr_info_t;
 
-
-typedef struct {
-	uint32_t
-	    LineSize:3, /* 2:0 - Number of words in cache line */
-	    Assoc:10, /* 12:3 - Associativity of cache */
-	    NumSets:15, /* 27:13 - Number of sets in cache */
-	    c_type:4; /* 31:28 - Cache type */
-} arm_cache_ccsidr_t;
-
-
-typedef union {
-	arm_cache_ccsidr_t bits;
-	uint32_t           value;
-} arm_cache_ccsidr_info_t;
 
 /* Statics */
 
@@ -411,11 +398,18 @@ arm_mvfp_info(void)
 }
 
 
+/* The geometry of the cache CSSELR_EL1 names, in this core's CCSIDR_EL1 format */
+static scion_ccsidr_t
+cpuid_selected_cache(void)
+{
+	return scion_ccsidr_decode(__builtin_arm_rsr64("CCSIDR_EL1"), __builtin_arm_rsr64("ID_AA64MMFR2_EL1"));
+}
+
 void
 do_cacheid(void)
 {
 	arm_cache_clidr_info_t arm_cache_clidr_info;
-	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
+	scion_ccsidr_t cache;
 
 	/*
 	 * We only need to parse cache geometry parameters once per cluster type.
@@ -444,11 +438,11 @@ do_cacheid(void)
 	/* Select L1 data/unified cache */
 
 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
-	arm_cache_ccsidr_info.value = machine_read_ccsidr();
+	cache = cpuid_selected_cache();
 
 	cpuid_cache_info_p->c_unified = (arm_cache_clidr_info.bits.Ctype1 == 0x4) ? 1 : 0;
 
-	switch (arm_cache_ccsidr_info.bits.c_type) {
+	switch (cache.c_type) {
 	case 0x1:
 		cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
 		break;
@@ -465,14 +459,14 @@ do_cacheid(void)
 		cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
 	}
 
-	cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
-	cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+	cpuid_cache_info_p->c_linesz = cache.linesz;
+	cpuid_cache_info_p->c_assoc = cache.assoc;
 
 	/* I cache size */
-	cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+	cpuid_cache_info_p->c_isize = scion_ccsidr_size(cache);
 
 	/* D cache size */
-	cpuid_cache_info_p->c_dsize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+	cpuid_cache_info_p->c_dsize = scion_ccsidr_size(cache);
 
 
 	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
@@ -485,11 +479,11 @@ do_cacheid(void)
 			/* Select L2 data cache */
 			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
 		}
-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+		cache = cpuid_selected_cache();
 
-		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
-		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
-		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+		cpuid_cache_info_p->c_linesz = cache.linesz;
+		cpuid_cache_info_p->c_assoc = cache.assoc;
+		cpuid_cache_info_p->c_l2size = scion_ccsidr_size(cache);
 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
 
@@ -507,7 +501,7 @@ do_cacheid(void)
 		 * TODO: Are there any special considerations for our unusual
 		 * cache geometries (3MB)?
 		 */
-		vm_cache_geometry_colors = ((arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
+		vm_cache_geometry_colors = (cache.numsets * cache.linesz) / PAGE_SIZE;
 		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
 	} else {
 		cpuid_cache_info_p->c_l2size = 0;
@@ -518,11 +512,9 @@ do_cacheid(void)
 
 	if (cpuid_cache_info_p->c_unified == 0) {
 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
-		uint32_t c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
-		uint32_t c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+		cache = cpuid_selected_cache();
 		/* I cache size */
-		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
+		cpuid_cache_info_p->c_isize = scion_ccsidr_size(cache);
 	}
 
 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {

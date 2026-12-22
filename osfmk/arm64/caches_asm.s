@@ -119,7 +119,14 @@ L_ipui_loop:
 	mov		$2, #1
 	lsl		$1, $2, $1							// calculate set increment
 
-	ubfx	$2, $0, #13, #15					// extract number of sets - 1
+	mrs		$2, ID_AA64MMFR2_EL1
+	ubfx	$2, $2, #20, #4						// CCIDX: which format CCSIDR_EL1 has (arm64/scion_ccsidr.h)
+	cbz		$2, 6f
+	ubfx	$2, $0, #32, #24					// 64-bit format: extract number of sets - 1
+	b		7f
+6:
+	ubfx	$2, $0, #13, #15					// 32-bit format: extract number of sets - 1
+7:
 	add		$2, $2, #1							// calculate number of sets
 	mul		$2, $1, $2							// calculate last valid set
 .endmacro

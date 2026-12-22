@@ -31,6 +31,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <kern/counter.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <mach/boolean.h>
@@ -55,6 +56,8 @@ __enum_decl(vm_compressor_config_t, uint32_t, {
 extern vm_compressor_config_t vm_compressor_mode;
 extern boolean_t        vm_compressor_is_active;
 extern boolean_t        vm_compressor_available;
+extern int              vm_swapin_iotier_boost_enabled; /* vm-swapin-io= */
+SCALABLE_COUNTER_DECLARE(vm_swapin_iotier_grants);
 
 extern boolean_t        fastwake_recording_in_progress;
 extern int              compaction_swapper_inited;
