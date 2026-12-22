@@ -1027,7 +1027,7 @@ bsd_init(void)
 	IOSecureBSDRoot(rootdevice);
 
 	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	/* iOS 27 on STARLTE: boot-arg sweetacl=1: ACLs evaluated on the root (iOS's container dirs are
 	 * mode 000 + an ACL; HFS only honours ACLs with extended security on the mount) */
 	{

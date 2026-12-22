@@ -3666,7 +3666,7 @@ csops_audittoken(__unused proc_t p, struct csops_audittoken_args *uap, __unused 
 }
 
 
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 /*
  * No App Sandbox on SWEET macOS (sweetappsandbox=1 keeps it): a sandboxed app's libsystem_secinit
  * issues sandbox extensions while setting up its sandbox, our Sandbox policy stand-in answers
@@ -3965,7 +3965,7 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
 			goto out;
 		}
 
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 		if (forself) {
 			sweet_strip_app_sandbox((uint8_t *)start, length);
 		}
@@ -4010,7 +4010,7 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
 			}
 		}
 
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 		{
 			uint8_t *copy = kalloc_data(length, Z_WAITOK);
 			if (copy == NULL) {

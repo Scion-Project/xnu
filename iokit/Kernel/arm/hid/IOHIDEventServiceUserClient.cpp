@@ -632,7 +632,7 @@ void IOHIDEventServiceUserClient::enqueueEventGated( IOHIDEvent * event)
         _lastEventTime = mach_continuous_time();
         _lastEventType = event->getType();
         Boolean result = _queue->enqueueEvent(event);
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
         /* is anyone reading? the first events and then every 100th, per client */
         if (result && (_eventCount <= 5 || (_eventCount % 100) == 0)) {
             IOLog("SWEET HID: queued event %u (type %d) for %s, %u dropped so far\n", (unsigned)_eventCount,

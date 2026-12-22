@@ -171,6 +171,12 @@ boot_args      *BootArgs BOOTARGS_SECTION_ATTR;
 
 TUNABLE(uint32_t, arm_diag, "diag", 0);
 
+#if defined(FRANKEL)
+#include <arm/frankel_bootargs.h>          /* the Pixel 10's own list; the S9's is below */
+#define BOARD_DEFAULT_BOOTARGS frankel_default_bootargs
+#elif defined(STARLTE)
+#define BOARD_DEFAULT_BOOTARGS starlte_default_bootargs
+#endif
 #if defined(STARLTE)
 /*
  * The Galaxy S9's known-good settings, built in.
@@ -247,7 +253,9 @@ static const char starlte_default_bootargs[] =
      */
     "sbgl=0 wifi_noise=1 sta_rejoin=3 cam_s9_cached=1 cam_idle_stop=3000 sweetsurfdim=16777216 sweetmanifest=1 sweetfb_align=1 "
     "backlight=1 cs47l93_hp=3 audio_receiver=1 shub_lcd=1 sweetwdog=60 sweetfb_fadeoff=3 sweetsyscfg=1";
+#endif /* STARLTE */
 
+#if defined(BOARD_DEFAULT_BOOTARGS)
 /* STARLTE_BOOTARGS_ASSEMBLY_BEGIN: from here to ..._END builds on its own too (a host test of the line's assembly). */
 static bool
 starlte_bootarg_sep(char c)
@@ -358,8 +366,8 @@ starlte_bootargs_assemble(char *out, size_t outsz, const char *loader, const cha
  * 1024, which no S9 loader fills; a longer line from another loader would still drop the last defaults, and say so.)
  */
 #define STARLTE_LOADER_LINE 608
-_Static_assert(PE_BOOT_ARGS_LENGTH >= STARLTE_LOADER_LINE + sizeof(starlte_default_bootargs),
-    "STARLTE: the effective boot line (PE_BOOT_ARGS_LENGTH) cannot hold the loader's line and every default");
+_Static_assert(PE_BOOT_ARGS_LENGTH >= STARLTE_LOADER_LINE + sizeof(BOARD_DEFAULT_BOOTARGS),
+    "the effective boot line (PE_BOOT_ARGS_LENGTH) cannot hold the loader's line and every default");
 
 /* Read by PE_boot_args() (pexpert/arm/pe_bootargs.c); read only once the kernel's constant data is locked down. */
 char starlte_boot_line[PE_BOOT_ARGS_LENGTH] BOOTARGS_SECTION_ATTR;
@@ -371,7 +379,7 @@ starlte_bootargs_defaults(boot_args *ba)
 	ba->CommandLine[BOOT_LINE_LENGTH - 1] = '\0';
 	starlte_bootargs_loader_len = (unsigned)strlen(ba->CommandLine);
 	starlte_bootargs_len = (unsigned)starlte_bootargs_assemble(starlte_boot_line, sizeof(starlte_boot_line),
-	    ba->CommandLine, starlte_default_bootargs);
+	    ba->CommandLine, BOARD_DEFAULT_BOOTARGS);
 }
 
 /* Said once, when the log can carry it: how full the line is, and loudly which defaults are NOT in force. */
@@ -380,16 +388,16 @@ static void
 starlte_bootargs_report(void)
 {
 	if (starlte_bootargs_dropped_n != 0) {
-		printf("STARLTE BOOTARGS: WARNING: %u built-in default(s) did NOT fit the kernel's line (%u of %u bytes; the "
+		printf("BOOTARGS: WARNING: %u built-in default(s) did NOT fit the kernel's line (%u of %u bytes; the "
 		    "loader's line is too long) and are NOT IN FORCE: %s\n", starlte_bootargs_dropped_n, starlte_bootargs_len,
 		    (unsigned)sizeof(starlte_boot_line), starlte_bootargs_dropped);
 	} else if (starlte_bootargs_len != 0) {
-		printf("STARLTE BOOTARGS: the line is %u of %u bytes (%u from the loader); no built-in default was left out "
+		printf("BOOTARGS: the line is %u of %u bytes (%u from the loader); no built-in default was left out "
 		    "for room\n", starlte_bootargs_len, (unsigned)sizeof(starlte_boot_line), starlte_bootargs_loader_len);
 	}
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, starlte_bootargs_report);
-#endif /* STARLTE */
+#endif /* BOARD_DEFAULT_BOOTARGS */
 
 #ifdef  APPLETYPHOON
 static unsigned cpus_defeatures = 0x0;
@@ -712,7 +720,7 @@ arm_init(
 	/* If kernel integrity is supported, use a constant copy of the boot args. */
 	const_boot_args = *args;
 	BootArgs = args = &const_boot_args;
-#if defined(STARLTE)
+#if defined(BOARD_DEFAULT_BOOTARGS)
 	starlte_bootargs_defaults(&const_boot_args);
 #endif
 

@@ -2122,7 +2122,7 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 	if (p->p_crash_behavior != 0 || p == initproc) {
 		proc_handle_critical_exit(p, rv);
 	}
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	{
 		/* how the traced process (sweettracename=) ended: status and exit reason (first 30) */
 		static int left = 30;
@@ -2141,7 +2141,7 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 	}
 #endif
 
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	{
 		/* how every process ends (boot-arg sweetspeed&32) */
 		static int eleft = 400;

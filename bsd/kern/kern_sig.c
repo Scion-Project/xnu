@@ -1385,7 +1385,7 @@ sigaltstack(__unused proc_t p, struct sigaltstack_args *uap, __unused int32_t *r
 }
 
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 static void sweet_sig_note(proc_t from, proc_t to, int sig, const char *how, uint64_t ns, uint64_t code);
 #define SWEET_SIG_NOTE(f, t, s, h, n, c) sweet_sig_note(f, t, s, h, n, c)
 #else
@@ -1579,7 +1579,7 @@ out_failed_copyin:
 }
 
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 #include <pexpert/pexpert.h>
 /* Diagnostics (boot-arg sweetspeed&32): who signals whom, and how processes end (kern_exit.c); a kernel backtrace of
  * every SIGKILL a process sends itself (psignal_internal) */
@@ -2128,7 +2128,7 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
 	if ((signum == SIGKILL || signum == SIGTERM) && p != PROC_NULL) {
 		SWEET_SIG_NOTE(current_proc(), p, signum, "psignal", signal_reason ? signal_reason->osr_namespace : 0,
 		    signal_reason ? signal_reason->osr_code : 0);
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 		{
 			/* kernel backtrace of self-sent SIGKILLs (boot-arg sweetspeed&32) */
 			static int btleft = 80;
