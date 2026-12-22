@@ -1131,6 +1131,10 @@ skip_to_haltRestart:
 		// note that this will not necessarily halt or restart the system...
 		// Implementors of this function will check the type and take action accordingly
 		return gIOPlatform->haltRestart(type);
+	} else if (PE_halt_restart) {
+		/* Scion: a panic before IOKit has its platform expert. The board's own way out is armed long before that
+		 * (STARTUP(EARLY_BOOT)): without this the phone stays on at "MACH Reboot" until someone holds Power. */
+		return (*PE_halt_restart)(type);
 	} else {
 		return -1;
 	}
