@@ -8668,7 +8668,7 @@ SENDING_NOTIFICATION__THIS_PROCESS_HAS_TOO_MANY_MACH_PORTS(task_t task, uint32_t
 	 * Only kernel_task and launchd may be allowed to
 	 * have really large ipc space.
 	 */
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	if (sweet_speed_flags() & SWEET_SPEED_PROCLOG) {
 		printf("SWEET RLIMIT: %s[%d] too many mach_ports: %u (soft %u hard %u)\n", procname, pid,
 		    (unsigned)current_size, (unsigned)soft_limit, (unsigned)hard_limit);
@@ -8738,7 +8738,7 @@ SENDING_NOTIFICATION__THIS_PROCESS_HAS_TOO_MANY_KQWORKLOOPS(task_t task, int cur
 		procname = proc_name_address(get_bsdtask_info(task));
 	}
 #endif
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	if (sweet_speed_flags() & SWEET_SPEED_PROCLOG) {
 		printf("SWEET RLIMIT: %s[%d] too many kqworkloops: %u (soft %u hard %u)\n", procname, pid,
 		    (unsigned)current_size, (unsigned)soft_limit, (unsigned)hard_limit);
@@ -8814,7 +8814,7 @@ SENDING_NOTIFICATION__THIS_PROCESS_HAS_TOO_MANY_FILE_DESCRIPTORS(task_t task, in
 	 * Only kernel_task and launchd may be allowed to
 	 * have really large ipc space.
 	 */
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	if (sweet_speed_flags() & SWEET_SPEED_PROCLOG) {
 		printf("SWEET RLIMIT: %s[%d] too many file_descriptors: %u (soft %u hard %u)\n", procname, pid,
 		    (unsigned)current_size, (unsigned)soft_limit, (unsigned)hard_limit);

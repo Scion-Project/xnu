@@ -1635,7 +1635,7 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
 	}
 
 done:
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	if (error == ENOPOLICY) {
 		/* which MAC policy a new userland asks for that is not here (first of each name/op, 40 max) */
 		static struct { char n[16]; int c; } seen[40];

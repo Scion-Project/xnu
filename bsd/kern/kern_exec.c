@@ -5471,7 +5471,7 @@ bad:
 		}
 
 #if CONFIG_PROC_RESOURCE_LIMITS
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 		/*
 		 * boot-arg sweetspeed&32 logs launchd's spawn resource limits; sweetspeed&256 drops the kqworkloop limits (their
 		 * hard-limit notification has no receiver here, so the "fatal port" kills the daemon at once from its own

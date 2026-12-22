@@ -1263,7 +1263,7 @@ sweet_sample_task(const char *name, int pid, task_t task)
 	printf("SMP %s[%d] slide 0x%llx mh 0x%llx\n", name, pid, slide, task->mach_header_vm_address);
 
 	task_lock(task);
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	/* Kernel side of each thread: where is it blocked? The saved kernel
 	 * registers of a thread that is not running sit at kstackptr; walk its
 	 * frame-pointer chain inside its own kernel stack only. */

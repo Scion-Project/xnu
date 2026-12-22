@@ -495,7 +495,7 @@ sweet_sr_speculate(vm_page_t page)
 {
 	static int enabled = -1;
 	if (enabled < 0) {
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 		uint32_t value = 1;
 #else
 		uint32_t value = 0;

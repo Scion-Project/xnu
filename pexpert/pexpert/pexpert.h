@@ -354,7 +354,7 @@ extern char * PE_boot_args(
  * effective line, the loader's line with the S9's built-in defaults after it (osfmk/arm/arm_init.c), which is longer
  * than the loader's BOOT_LINE_LENGTH; everywhere else it is boot_args' CommandLine.
  */
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 #define PE_BOOT_ARGS_LENGTH     2048
 #else
 #define PE_BOOT_ARGS_LENGTH     BOOT_LINE_LENGTH

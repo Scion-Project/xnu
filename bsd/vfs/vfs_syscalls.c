@@ -1229,7 +1229,7 @@ mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
 			goto out1;
 		}
 
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 		/*
 		 * The built-in HFS sets MNT_CPROTECT itself (bsd/sweet_hfs/sweet_hfs_pclass.c, boot-arg
 		 * sweetspeed&0x200000) and nothing in user space was told: an update mount keeps it.

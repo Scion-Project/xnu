@@ -339,7 +339,7 @@ static uint64_t sweet_sandbox_seen;
  * sandbox is enforced: every process already has every right it names); what changes is that the programs that ask for
  * one go on as on an iPhone instead of taking their error path. TCC's own decisions are unchanged.
  */
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 #define SWEET_SBX_EXT_DEFAULT   1
 #else
 #define SWEET_SBX_EXT_DEFAULT   0

@@ -857,7 +857,7 @@ log_unnest_badness(
 	    vm_map_offset_t, s,
 	    vm_map_offset_t, e,
 	    vm_map_offset_t, lowest_unnestable_addr);
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	{
 		/* sweetquiet=1: macOS processes unnest on every exec here (the trap-emulated arm64e
 		 * code); the line fills the 16 KiB pmsg ring that carries the panic log to TWRP */

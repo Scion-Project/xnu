@@ -8531,6 +8531,10 @@ IOPMrootDomain::dispatchPowerEvent(
 					IOLog("STARLTE PM: system sleep enabled (sweetsleep=0x%x)\n", sweetsleep);
 				}
 			}
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+			/* the Pixel 10 has no way back from system sleep yet */
+			gSleepDisabledFlag = 1;
+			IOLog("FRANKEL PM: system sleep disabled\n");
 #endif
 
 			if (lowBatteryCondition || thermalEmergencyState) {
