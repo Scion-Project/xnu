@@ -609,7 +609,10 @@ proc_shutdown(int only_non_dext)
 	if (p && p != self) {
 		psignal(p, SIGTERM);
 	}
-	proc_rele(p);
+	/* no launchd left to find: proc_rele(NULL) would panic (as UniXNU's shutdown-initproc-fault-and-proc-rele-guard.patch) */
+	if (p) {
+		proc_rele(p);
+	}
 
 	printf("Killing all processes ");
 
