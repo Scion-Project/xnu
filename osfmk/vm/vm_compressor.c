@@ -173,6 +173,8 @@ struct  freezer_context freezer_context_global;
 
 TUNABLE(uint32_t, vm_compression_limit, "vm_compression_limit", 0);
 boolean_t             vm_compressor_is_active = 0;
+int                   vm_swapin_iotier_boost_enabled = 0;
+SCALABLE_COUNTER_DEFINE(vm_swapin_iotier_grants);
 boolean_t             vm_compressor_available = 0;
 
 extern uint64_t vm_swap_get_max_configured_space(void);
@@ -996,6 +998,24 @@ osenvironment_is_device_recovery(void)
 	return false;
 }
 
+/*
+ * A demand swap-in runs at the faulting thread's own I/O tier, so the throttle can put a user thread to sleep over the
+ * page it is waiting for. With the boost, the read is made at tier 0 until the thread next returns to user space.
+ * On when the root is on the phone's flash (rd=ufsroot0, where the swap file is too); vm-swapin-io=0 turns it off,
+ * vm-swapin-io=1 on with any root.
+ * From UniXNU (macos-swapin-io-priority.patch, BSD-2-Clause-Patent; its switches are native-apfs-root/native-ufs-root).
+ */
+static void
+vm_swapin_iotier_init(void)
+{
+	char root[16] = "";
+
+	vm_swapin_iotier_boost_enabled = PE_parse_boot_argn("rd", root, sizeof(root)) && strcmp(root, "ufsroot0") == 0;
+	PE_parse_boot_argn("vm-swapin-io", &vm_swapin_iotier_boost_enabled, sizeof(vm_swapin_iotier_boost_enabled));
+	vm_swapin_iotier_boost_enabled = vm_swapin_iotier_boost_enabled != 0;
+	printf("vm: demand swap-in I/O priority %s (vm-swapin-io)\n", vm_swapin_iotier_boost_enabled ? "on" : "off");
+}
+
 void
 vm_compressor_init(void)
 {
@@ -1008,6 +1028,8 @@ vm_compressor_init(void)
 	char bootarg_name[32];
 #endif /* DEVELOPMENT || DEBUG || CONFIG_FREEZE */
 	__unused uint64_t early_boot_compressor_size = compressor_size;
+
+	vm_swapin_iotier_init();
 
 #if CONFIG_JETSAM
 	if (memorystatus_swap_all_apps &&
@@ -4857,6 +4879,12 @@ c_seg_swapin(c_segment_t c_seg, boolean_t force_minor_compaction, boolean_t age_
 
 	kernel_memory_populate(addr, io_size, KMA_NOFAIL | KMA_COMPRESSOR,
 	    VM_KERN_MEMORY_COMPRESSOR);
+
+	/* cleared by the thread's next system call or user abort (sleh.c, locore.s) */
+	if (vm_swapin_iotier_boost_enabled && current_task() != kernel_task) {
+		set_thread_iotier_override(current_thread(), THROTTLE_LEVEL_TIER0);
+		counter_inc(&vm_swapin_iotier_grants);
+	}
 
 	kr = vm_swap_get(c_seg, f_offset, io_size);
 	if (kr == KERN_SUCCESS) {

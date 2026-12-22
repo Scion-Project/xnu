@@ -691,6 +691,11 @@ SYSCTL_SCALABLE_COUNTER(_vm, page_worker_inheritor_sleeps, page_worker_inheritor
 #endif /* DEVELOPMENT || DEBUG */
 #endif /* PAGE_SLEEP_WITH_INHERITOR */
 
+SYSCTL_INT(_vm, OID_AUTO, swapin_iotier_boost, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_swapin_iotier_boost_enabled, 0,
+    "Demand swap-ins read at I/O tier 0 (vm-swapin-io=)");
+SYSCTL_SCALABLE_COUNTER(_vm, swapin_iotier_grants, vm_swapin_iotier_grants,
+    "Demand swap-ins read at I/O tier 0 so far");
+
 #if COMPRESSOR_PAGEOUT_CHEADS_MAX_COUNT > 1
 extern uint32_t vm_cheads;
 extern vm_chead_select_t vm_chead_select;
