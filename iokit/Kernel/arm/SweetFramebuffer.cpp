@@ -57,6 +57,8 @@
 #endif
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
 #include "SweetFramebufferPanel.h"      /* the display core and the panel: frames, the screen off and on, the brightness */
+#include "SweetFramebufferPace.h"       /* the ticks and the rate, 60 or 120 Hz */
+#include "SweetFramebufferFlip.h"       /* a second buffer, so that no frame is shown half drawn */
 #endif
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -641,6 +643,7 @@ public:
 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
 	bool          fScaled;                  /* sweetfb_scale: logical = 2/3 panel, x1.5 */
+	bool          fApart;                   /* the default surface is a buffer of its own, not the panel's memory */
 	bool          fGpu;                     /* sweetfb_gpu: scaled by the Mali, bilinear */
 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
 	IOMemoryMap  *fMap;
@@ -688,6 +691,9 @@ public:
 	bool dppPresent(int slot, uint32_t off, uint32_t stride, uint32_t w, uint32_t h);
 	void dppLeave(const char *why, bool restore, int how);
 	void fadeoffApply(unsigned act, int level);
+#endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	uint64_t presentToPanel(const uint8_t *rec);
 #endif
 };
 
@@ -808,19 +814,28 @@ AppleCLCD::start(IOService *provider)
 	 * of its own, and when it was the panel's top-left part every other
 	 * frame landed on the panel unscaled (iPadOS 18 boot52: the doubled
 	 * band above the scaled picture). */
-	fSurface = fScaled ? sweet_surface_create_buffer(fLogicalW, fLogicalH, SWEET_FB_FORMAT_BGRA) :
+	fApart = fScaled;
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	fApart = fApart || sweet_flip_wanted(); /* (with two buffers for the panel, neither is always the one shown) */
+#endif
+	fSurface = fApart ? sweet_surface_create_buffer(fLogicalW, fLogicalH, SWEET_FB_FORMAT_BGRA) :
 	    sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
-	fPixels = fSurface != NULL && !fScaled ? fSurface->kernelAddress() : 0;
+	fPixels = fSurface != NULL && !fApart ? fSurface->kernelAddress() : 0;
 	/* Scaled, scaledCopy() writes the whole panel, so it needs a mapping of
 	 * all of it (with the panel's top-left part as the default surface, the
 	 * lower rows went past its end: black lower third and stray writes, seen
 	 * on the S9). */
-	if (fScaled && fSurface != NULL) {
+	if (fApart && fSurface != NULL) {
 		SweetSurface *panel = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes,
 		    SWEET_FB_FORMAT_BGRA);
 		fPixels = panel != NULL ? panel->kernelAddress() : 0;
-		IOLog("SWEET FB: scaled: panel mapping %ux%u for the scaler\n", fWidth, fHeight);
+		IOLog("SWEET FB: %s: panel mapping %ux%u\n", fScaled ? "scaled" : "a default surface of its own", fWidth, fHeight);
 	}
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	if (fApart && fPixels != 0) {
+		sweet_flip_start(fPixels, fPhys, fWidth, fHeight, fRowBytes);
+	}
+#endif
 	fWorkLoop = IOWorkLoop::workLoop();
 	sweet_fb_scan_base = fPixels;
 	sweet_fb_scan_width = fWidth;
@@ -838,6 +853,10 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	uint32_t hz = 10;
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	sweet_pace_start(fVsync);
+	hz = sweet_pace.hz;
+#endif
 #if defined(ARM64_BOARD_CONFIG_A5XELTE)
 	/* A5's 1080x1920 panel copies 8.29 MB per full frame. Keep the
 	 * donor's 10 Hz default while allowing 30 Hz on this board. */
@@ -860,13 +879,17 @@ AppleCLCD::start(IOService *provider)
 	}
 	/* Round the tick interval up so 31-59 Hz never silently means 60 Hz. */
 	fFlushTicks = (60 + hz - 1) / hz;
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+	fFlushTicks = (hz == 0 || hz >= sweet_pace.hz) ? 1 : sweet_pace.hz / hz;
 #else
 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
 #endif
 #if defined(ARM64_BOARD_CONFIG_HEROLTE)
 	sweet_fb_copy_init();
 #endif
+#if !defined(ARM64_BOARD_CONFIG_FRANKEL)
 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+#endif
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
@@ -960,6 +983,11 @@ AppleCLCD::start(IOService *provider)
 			sweet_fb_rate = 60;
 		}
 	}
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	if (sweet_fb_cav) {
+		sweet_pace_publish(this, sweet_fb_rate < SWEET_PACE_HZ ? sweet_fb_rate : sweet_pace.hz);
+	}
+#else
 	if (sweet_fb_cav) {
 		uint64_t step = 0;
 		nanoseconds_to_absolutetime(16666667ULL, &step);
@@ -978,6 +1006,7 @@ AppleCLCD::start(IOService *provider)
 		IOLog("SWEET FB CAV: sweetfb_cav=1: IOMFBDisplayRefresh published (at most %u Hz, step %llu ticks), rate log on\n",
 		    sweet_fb_rate, step);
 	}
+#endif
 	{
 		/* with async GPU submits (sweetspeed&64) the GPU present waits for the app's chain
 		 * itself (starlte_gpu.c sg_run): tell hakios-gl not to glFinish every frame. */
@@ -1099,7 +1128,12 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		(void)__atomic_add_fetch(&sweet_fb_phase_ticks, 1, __ATOMIC_RELAXED);
 	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	sweet_pace_begin(sender);
+	if (sweet_fb_cav && (count % sweet_pace.hz) == 0) {
+#else
 	if (sweet_fb_cav && (count % 60) == 0) {
+#endif
 		uint32_t n = __atomic_exchange_n(&sweet_fb_cav_swaps, 0, __ATOMIC_RELAXED);
 		IOLog("SWEET FB CAV: %u swaps/s, CA power %s\n", n,
 		    sweet_fb_cav_power < 0 ? "?" : sweet_fb_cav_power ? "on" : "OFF (CA clamps to 10 Hz)");
@@ -1215,10 +1249,17 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			sweet_panel_presented();        /* (nothing is sent to a panel that sleeps) */
 #endif
 		}
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+		sweet_pace_end(sender);
+#else
 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+#endif
 		return;
 	}
 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	flush = flush && sweet_flip_ready();
+#endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	if (sweet_fb_trace && !sweet_fb_tr_dumped) {
 		sweet_fb_trace_event('T', starlte_gpu_user_pending());
@@ -1334,13 +1375,12 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 		sweet_fb_dp.path = 0;
 #endif
-		uint64_t bytes = fb->present(rec);
-		sweet_fb_frames_shown++;
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
-		if (bytes != 0) {
-			sweet_panel_presented();
-		}
+		uint64_t bytes = fb->presentToPanel(rec);
+#else
+		uint64_t bytes = fb->present(rec);
 #endif
+		sweet_fb_frames_shown++;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 		__atomic_store_n(&sweet_fb_shown_swap_at, recSwapAt, __ATOMIC_RELAXED);        /* sweetfb_fadeoff's "fresh" */
 #endif
@@ -1543,7 +1583,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		return;
 	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	sweet_pace_end(sender);
+#else
 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+#endif
 }
 
 void
@@ -2336,7 +2380,7 @@ AppleCLCD::present(const uint8_t *rec)
 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 			    get32(a, 12), dx, dy, w, h);
 		}
-		if (s == NULL || (s == fSurface && !fScaled)) {
+		if (s == NULL || (s == fSurface && !fApart)) {
 			OSSafeReleaseNULL(s);
 			continue;
 		}
@@ -2604,6 +2648,34 @@ AppleCLCD::present(const uint8_t *rec)
 #endif
 	return copied;
 }
+
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+/* a frame into the buffer that is not shown, and that one shown; or, when that cannot be, into the one that is */
+uint64_t
+AppleCLCD::presentToPanel(const uint8_t *rec)
+{
+	uintptr_t shown = fPixels;
+	uint64_t bytes;
+
+	fPixels = sweet_flip_back(shown);
+	bytes = present(rec);
+	if (fPixels != shown && bytes != 0) {
+		uintptr_t now = sweet_flip_show(bytes);
+		if (now != 0) {
+			fPixels = now;
+			sweet_fb_scan_base = now;
+			return bytes;
+		}
+		fPixels = shown;
+		bytes = present(rec);
+	}
+	fPixels = shown;
+	if (bytes != 0) {
+		sweet_panel_presented();
+	}
+	return bytes;
+}
+#endif
 
 #if defined(ARM64_BOARD_CONFIG_HEROLTE)
 /*
