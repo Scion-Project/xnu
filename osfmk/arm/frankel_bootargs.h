@@ -23,6 +23,8 @@ static const char frankel_default_bootargs[] =
     "cs_enforcement_disable=1 cs_integrity_skip=1 ignition_level=1 launchd_unsecure_cache=1 persona_lax=1 wdt=-1 "
     "sweetacl=1 sweetatpath=1 sweet_priv_ent=1 sweetmanifest=1 sweetsyscfg=1 sweetsurfdim=16777216 sweetspeed=0x13580d21 "
     /* the screen: the panel's own 1080x2424, no kernel text over it once iOS has drawn, lit unless Power turned it off */
-    "sweetfb_native=1 sweetfb_noconsole=1 a5fb_keep_on=1";
+    "sweetfb_native=1 sweetfb_noconsole=1 a5fb_keep_on=1 "
+    /* the backlight service CoreBrightness needs before iOS turns the screen off at a lock */
+    "backlight=1";
 
 #endif /* _ARM_FRANKEL_BOOTARGS_H_ */

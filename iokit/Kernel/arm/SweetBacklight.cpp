@@ -1,5 +1,5 @@
 /*
- * SWEET BACKLIGHT: an "AppleARMBacklight" service for the Galaxy S9 on iOS 27, so that CoreBrightness finds a backlight
+ * SWEET BACKLIGHT: an "AppleARMBacklight" service for the Galaxy S9 and the Pixel 10 on iOS 27, so that CoreBrightness finds a backlight
  * for the built-in display. Boot-argument backlight=1; without it the service does not start and nothing changes.
  * scion-kernel docs/ios27/SLEEP.md (stage 1, row 1e).
  *
@@ -23,12 +23,15 @@
  * brightness keeps coming with each swap (SweetFramebuffer.cpp, sweetspeed&512), so nothing here can fight it. What the
  * log shows on the phone decides what, if anything, it has to answer next.
  *
+ * On the Pixel 10 it does take the brightness: "brightness-nits", which CoreBrightness sets at every step, goes to the
+ * panel's driver (its swaps carry none).
+ *
  * It is honest about the hardware: the S9's AMOLED panel has no backlight, and the service reports no device it does
  * not have; it is the name CoreBrightness looks for, and the brightness range the panel's driver takes.
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -40,6 +43,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.s6e3ha8.h>          /* hakios_panel_brightness_nits: whichever panel registered */
 #include <sys/hakios.sweet_bl.h>
 #include "hakios.sweetbl_policy.h"      /* scion-kernel drivers/display/sweetfb, profiles/ios-27.copy */
 
@@ -140,11 +144,63 @@ AppleARMBacklight::start(IOService *provider)
 	}
 	registerService();
 	IOLog("SWEET BACKLIGHT: backlight=%u: AppleARMBacklight published (backlight-control, brightness 0 to 65536, "
-	    "calibration %u to %u nits, %u-step nits table); it takes nothing, it writes down what is asked of it; "
+	    "calibration %u to %u nits, %u-step nits table); it writes down what is asked of it; "
 	    "%u early backboardd deaths in a row withdraw it\n", sweet_bl_mode(), SBL_NITS_MIN, SBL_NITS_MAX, SBL_TABLE_N,
 	    SBL_REVERT_DEATHS);
 	return true;
 }
+
+/* a property that is not a number, as it is: its class, and the first bytes or the keys inside */
+static void
+sweet_bl_say(const char *key, OSObject *value)
+{
+	OSData *data = OSDynamicCast(OSData, value);
+	OSDictionary *inside = OSDynamicCast(OSDictionary, value);
+
+	if (data != NULL) {
+		const uint32_t *w = (const uint32_t *)data->getBytesNoCopy();
+		unsigned n = data->getLength() / 4;
+
+		IOLog("SWEET BACKLIGHT: set %s, %u bytes: %#x %#x %#x %#x %#x %#x (not taken)\n", key, data->getLength(),
+		    n > 0 ? w[0] : 0, n > 1 ? w[1] : 0, n > 2 ? w[2] : 0, n > 3 ? w[3] : 0, n > 4 ? w[4] : 0, n > 5 ? w[5] : 0);
+	} else if (inside != NULL) {
+		OSCollectionIterator *keys = OSCollectionIterator::withCollection(inside);
+		OSObject *next;
+
+		while (keys != NULL && (next = keys->getNextObject()) != NULL) {
+			const OSSymbol *k = OSDynamicCast(OSSymbol, next);
+			OSNumber *n = k != NULL ? OSDynamicCast(OSNumber, inside->getObject(k)) : NULL;
+
+			if (k != NULL) {
+				IOLog("SWEET BACKLIGHT: set %s, a dictionary: %s = %llu%s (not taken)\n", key, k->getCStringNoCopy(),
+				    n != NULL ? n->unsigned64BitValue() : 0ULL, n != NULL ? "" : " (not a number)");
+			}
+		}
+		OSSafeReleaseNULL(keys);
+	} else {
+		IOLog("SWEET BACKLIGHT: set %s (%s; not taken)\n", key, value != NULL ? value->getMetaClass()->getClassName() : "nothing");
+	}
+}
+
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+/* CoreBrightness's own steps (the slider, a dim, a lock's), to the panel's driver */
+static void
+sweet_bl_nits(uint64_t fixed)
+{
+	static uint32_t last, said;
+	uint32_t nits = sbl_nits_of(fixed);
+
+	if (nits == 0 || nits == last) {
+		return;
+	}
+	last = nits;
+	int level = hakios_panel_brightness_nits(nits);
+	if (said < SWEET_BL_SAID) {
+		said++;
+		IOLog("SWEET BACKLIGHT: %u nits: panel level %d%s\n", nits, level, level < 0 ? " (no panel took it)" : "");
+	}
+}
+#endif
 
 IOReturn
 AppleARMBacklight::setProperties(OSObject *properties)
@@ -160,12 +216,18 @@ AppleARMBacklight::setProperties(OSObject *properties)
 		const OSSymbol *key = OSDynamicCast(OSSymbol, o);
 		OSNumber *num = key != NULL ? OSDynamicCast(OSNumber, dict->getObject(key)) : NULL;
 
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+		if (num != NULL && strcmp(key->getCStringNoCopy(), "brightness-nits") == 0) {
+			sweet_bl_nits(num->unsigned64BitValue());
+			continue;
+		}
+#endif
 		if (key != NULL && fSets < SWEET_BL_SAID) {
 			fSets++;
 			if (num != NULL) {
 				IOLog("SWEET BACKLIGHT: set %s = %llu (not taken)\n", key->getCStringNoCopy(), num->unsigned64BitValue());
 			} else {
-				IOLog("SWEET BACKLIGHT: set %s (not a number; not taken)\n", key->getCStringNoCopy());
+				sweet_bl_say(key->getCStringNoCopy(), dict->getObject(key));
 			}
 		}
 	}
@@ -229,4 +291,4 @@ sweet_bl_backboardd_gone(int pid, uint64_t lived_ns)
 		bl->release();
 	}
 }
-#endif /* ARM64_BOARD_CONFIG_STARLTE */
+#endif /* STARLTE || FRANKEL */

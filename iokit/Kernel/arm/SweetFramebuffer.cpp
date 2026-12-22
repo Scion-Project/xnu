@@ -48,9 +48,15 @@
 #include "hakios.sweetfb_phaselock.h"   /* sweetfb_lock: the tick on the panel's refresh (scion-kernel drivers/display/sweetfb) */
 #include "hakios.sweetfb_dpp_retry.h"   /* sweetfb_dpp retry and backoff rule (scion-kernel drivers/display/sweetfb) */
 #include <sys/errno.h>
+#include "hakios.sweetfb_swapbright.h"  /* the swap record's brightness (scion-kernel drivers/display/sweetfb) */
+#endif
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 #include <sys/hakios.sweet_hid.h>       /* hid/SweetHID.cpp: the last Power key down (sweet_hid_power_down_at) */
 #include "hakios.sweetbl_policy.h"      /* when iOS's display off is honoured (scion-kernel drivers/display/sweetfb) */
 #include <sys/hakios.sweet_bl.h>        /* SweetBacklight.cpp: its way back (sweet_bl_backboardd_gone) */
+#endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+#include "SweetFramebufferPanel.h"      /* the display core and the panel: frames, the screen off and on, the brightness */
 #endif
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -219,49 +225,27 @@ sweet_fb_fo_want_level(int level)
 {
 	__atomic_store_n(&sweet_fb_fo_want, level < 0 ? 0 : level > 255 ? 255 : level, __ATOMIC_RELAXED);
 }
-/* iOS 27 IOMobileFramebufferSwapSetBrightness (IOMobileFramebuffer kern_SwapSetBrightness): the swap record (the
- * framebuffer object + 0x18) carries a "brightness set" byte at +0x354 and the brightness, a double, at +0x35e.
- * A change goes to the panel (sweetspeed&512): <= 1.0 taken as a fraction, else as nits. Integer decode, no FP in here. */
+/* the brightness in a swap's record (hakios.sweetfb_swapbright.h): a change goes to the panel (sweetspeed&512) */
 static uint64_t sweet_fb_last_brightness = ~0ULL;
 static void
-sweet_fb_swap_brightness(const uint8_t *rec)
+sweet_fb_swap_brightness(const uint8_t *rec, uint32_t size)
 {
 	uint64_t bits;
-	if ((sweet_fb_sbx & 512) == 0 || rec[0x354] == 0) {
-		return;
-	}
-	memcpy(&bits, rec + 0x35e, sizeof(bits));
-	if (bits == sweet_fb_last_brightness) {
+	uint32_t nits;
+	int level;
+
+	if ((sweet_fb_sbx & 512) == 0 || !sfsb_read(rec, size, &bits) || bits == sweet_fb_last_brightness) {
 		return;
 	}
 	sweet_fb_last_brightness = bits;
-	/* value * 1000 as an integer (positive normal doubles only) */
-	uint64_t milli = 0;
-	int exp = (int)((bits >> 52) & 0x7ff) - 1023;
-	if ((bits >> 63) == 0 && exp >= -20 && exp < 40) {
-		uint64_t mant = (bits & ((1ULL << 52) - 1)) | (1ULL << 52);
-		int shift = 52 - exp;
-		milli = shift > 0 ? (mant * 1000) >> shift : 0;
-		if (shift > 0 && shift >= 64) {
-			milli = 0;
-		}
+	uint64_t milli = sfsb_milli(bits);
+	if (sfsb_decode(bits, &level, &nits)) {
+		level = sweet_fb_fadeoff ? hakios_panel_level_of_nits(nits) : hakios_panel_brightness_nits(nits);
+	} else if (!sweet_fb_fadeoff && hakios_panel_brightness(level) != 0) {
+		level = -1;
 	}
-	int level;
-	if (milli <= 1000) {
-		/* (a floor of 16/255 so a misread value never leaves the panel black) */
-		int want = (int)(milli * 255 / 1000);
-		want = want < 16 ? 16 : want;
-		if (sweet_fb_fadeoff) {
-			__atomic_store_n(&sweet_fb_fo_want, want, __ATOMIC_RELAXED);    /* ramped to at the vsync */
-			level = want;
-		} else {
-			level = hakios_panel_brightness(want) == 0 ? want : -1;
-		}
-	} else if (sweet_fb_fadeoff) {
-		level = hakios_panel_level_of_nits((uint32_t)(milli / 1000 < 5 ? 5 : milli / 1000));
-		__atomic_store_n(&sweet_fb_fo_want, level, __ATOMIC_RELAXED);
-	} else {
-		level = hakios_panel_brightness_nits((uint32_t)(milli / 1000 < 5 ? 5 : milli / 1000));
+	if (sweet_fb_fadeoff) {
+		__atomic_store_n(&sweet_fb_fo_want, level, __ATOMIC_RELAXED);    /* ramped to at the vsync */
 	}
 	static unsigned said;
 	if (said < 60) {
@@ -719,7 +703,7 @@ public:
 	io_user_reference_t fFunc[SWEET_FB_NOTIFY_TYPES];
 	io_user_reference_t fRefcon[SWEET_FB_NOTIFY_TYPES];
 	uint32_t            fFIMask;        /* sweetfb_frameinfo: the keys this client enabled (selector 73) */
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	uint64_t            fOpenedAt;      /* mach_absolute_time() of the open */
 	uint64_t            fFirstOn;       /* of its first RequestPowerChange(1), 0 = none yet */
 	bool                fBackboardd;    /* opened by backboardd (SweetBacklight.cpp's way back counts its ends) */
@@ -1227,6 +1211,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
 				}
 			}
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+			sweet_panel_presented();        /* (nothing is sent to a panel that sleeps) */
+#endif
 		}
 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
 		return;
@@ -1349,6 +1336,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 #endif
 		uint64_t bytes = fb->present(rec);
 		sweet_fb_frames_shown++;
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+		if (bytes != 0) {
+			sweet_panel_presented();
+		}
+#endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 		__atomic_store_n(&sweet_fb_shown_swap_at, recSwapAt, __ATOMIC_RELAXED);        /* sweetfb_fadeoff's "fresh" */
 #endif
@@ -1767,9 +1759,9 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 {
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	__atomic_store_n(&sweet_fb_last_swap_at, mach_absolute_time(), __ATOMIC_RELAXED);   /* sweetfb_lockblank */
-	if (size >= 0x366) {
-		sweet_fb_swap_brightness(rec);
-	}
+	sweet_fb_swap_brightness(rec, size);
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+	sweet_panel_swap_brightness(rec, size);
 #endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	/* with the GPU's chain queue (sweetspeed&262144): the frame is drawn once every chain queued by now is done */
@@ -3024,7 +3016,7 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID,
 		return false;
 	}
 	fTask = owningTask;
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	char who[24];
 	proc_selfname(who, sizeof(who));
 	fOpenedAt = mach_absolute_time();
@@ -3048,7 +3040,7 @@ IOMobileFramebufferUserClient::start(IOService *provider)
 IOReturn
 IOMobileFramebufferUserClient::clientClose(void)
 {
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	if (fBackboardd && !fGone) {
 		uint64_t lived = 0;
 		fGone = true;
@@ -3208,7 +3200,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 				IOLog("SWEET FB CAV: RequestPowerChange(%llu) at %llu ms: CA renders %s\n", args->scalarInput[0],
 				    up / 1000000ULL, off ? "at most 10 Hz from now on (display off)" : "on vsync");
 			}
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 			int keep_on = 0;
 			if (!off && fFirstOn == 0) {
 				fFirstOn = mach_absolute_time();
@@ -3265,6 +3257,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 			starlte_display_power_set(!off);        /* for the drivers that do less while it is off; the panel with panel_sleep=1 */
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+			(void)sweet_panel_power(!off);
 #endif
 		}
 		break;
