@@ -45,8 +45,8 @@ void hakios_exynos_cpufreq_touch(void) { }
  * hakios.ufshc.c), which does nothing without ufs_native=4 ufs_native_soc=lga (lga-qemu in QEMU), and the process sampler,
  * which does nothing without sweetsample=NAME. So a run with its root in RAM can look at the storage (ufs_native_step=1).
  */
+#include <sys/hakios.frankel.h>
 #include <sys/hakios.sweet_sample.h>
-void frankel_before_root(void);
 void
 frankel_before_root(void)
 {
@@ -55,7 +55,6 @@ frankel_before_root(void)
 }
 
 /* The root on a UFS partition (rd=ufsroot0): ufs_root=NAME (default "userdata"). */
-int sweet_ufs_rootdev(dev_t *dev);
 int
 sweet_ufs_rootdev(dev_t *dev)
 {

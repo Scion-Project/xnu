@@ -71,6 +71,7 @@ extern "C" {
 #include <sys/hakios.herolte_gpu.h>
 #include <sys/hakios.herolte_touch.h>
 #include <sys/hakios.herolte_ufs.h>
+#include <sys/hakios.frankel.h>
 #include <sys/hakios.starlte_mfc.h>
 #include <sys/hakios.starlte_sd.h>
 #include <sys/hakios.starlte_gpu.h>
@@ -981,14 +982,12 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
-	extern void frankel_before_root(void);
 	frankel_before_root();     /* bsd/dev/frankel_stubs.c: the storage and the sampler, each only when asked for */
 #endif
 //
 //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
 //
 	if (strcmp(rdBootVar, "ufsroot0") == 0) {
-		extern int sweet_ufs_rootdev(dev_t *dev);
 		OSSafeReleaseNULL(matching);
 		int ufs_error = sweet_ufs_rootdev(root);
 		if (ufs_error) {
