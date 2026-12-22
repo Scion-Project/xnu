@@ -304,9 +304,21 @@ _cnputs(char *c, int size, bool poll)
 	a5xelte_log_append(c, size);
 #endif
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	/* -v: the text goes on to the serial line; vcputc_options() keeps it off the screen */
+	static int verbose = -1;
+	if (verbose < 0) {
+		int v = 0;
+		verbose = PE_parse_boot_argn("-v", &v, sizeof(v)) ? 1 : 0;
+	}
+	if (sweet_console_muted && !verbose && !panic_active()) {
+		return;
+	}
+#else
 	if (sweet_console_muted && !panic_active()) {
 		return;
 	}
+#endif
 #endif
 
 #endif
