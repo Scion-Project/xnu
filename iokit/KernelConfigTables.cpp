@@ -89,7 +89,7 @@ const char * gIOKernelConfigTables =
     "     'IONameMatch'     = 'sweet,display';"
 #endif
     "   },"
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
     "   {"                                                /* (probe() refuses without boot-arg backlight=1) */
     "     'IOClass'         = AppleARMBacklight;"
     "     'IOProviderClass' = IOResources;"
