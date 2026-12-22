@@ -12,6 +12,9 @@ iokit/Kernel/arm/SweetPlatformExpert.cpp                         optional iokitc
 iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp scion_generic_arm64
 iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp scion_generic_arm64
 iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp scion_generic_arm64
+iokit/Kernel/arm/SweetKeyStoreBoard.cpp                          optional iokitcpp scion_generic_arm64
+iokit/Kernel/arm/SweetKeyStoreBinding.cpp                        optional iokitcpp scion_generic_arm64
+iokit/Kernel/arm/NativeKeyStoreEvents.cpp                        optional iokitcpp scion_generic_arm64
 iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp scion_generic_arm64
 iokit/Kernel/arm/IOReportHub.cpp                                 optional iokitcpp scion_generic_arm64
 iokit/Kernel/arm/SweetMedia.cpp                                  optional iokitcpp scion_generic_arm64
