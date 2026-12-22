@@ -48,31 +48,6 @@ enum hakios_fs_type_num {
 	},
 #endif /* RAMFS */
 
-#if HFS
-	/*
-	 * HFS Plus, read-write, built in rather than a kext (bsd/hfs, Apple's hfs-627.100.6): the data volume on the
-	 * phone's flash, /private/var, where ramfs keeps it in memory.  Its own arguments (struct hfs_mount_args) and
-	 * local ones, as the kext registered itself (no VFS_TBLGENERICMNTARGS): the kernel looks up the device named
-	 * by their first field and hands its vnode to hfs_mount().  Mounted by init, from user space.
-	 */
-	{
-		.vfc_vfsops = &hfs_vfsops,
-		.vfc_name = "hfs",
-		.vfc_typenum = FT_HFS,
-		.vfc_refcount = 0,
-		.vfc_flags = MNT_LOCAL | MNT_DOVOLFS,
-		.vfc_mountroot = NULL,
-		.vfc_next = NULL,
-		.vfc_reserved1 = 0,
-		.vfc_reserved2 = 0,
-		.vfc_vfsflags = VFC_VFSLOCALARGS | VFC_VFSREADDIR_EXTENDED | VFC_VFS64BITREADY | VFC_VFSVNOP_PAGEOUTV2 |
-		    VFC_VFSVNOP_PAGEINV2 | VFC_VFSNATIVEXATTR,
-		.vfc_descptr = NULL,
-		.vfc_descsize = 0,
-		.vfc_sysctl = NULL
-	},
-#endif /* HFS */
-
 #if APFS
 	/*
 	 * Apple File System, read only: the root and every image of this port's (the RAM
@@ -101,6 +76,33 @@ enum hakios_fs_type_num {
 		.vfc_sysctl = NULL
 	},
 #endif /* APFS */
+
+#if HFS
+	/*
+	 * HFS Plus, read-write, built in rather than a kext (bsd/hfs, Apple's hfs-627.100.6): the data volume on the
+	 * phone's flash, /private/var, where ramfs keeps it in memory.  Its own arguments (struct hfs_mount_args) and
+	 * local ones, as the kext registered itself (no VFS_TBLGENERICMNTARGS): the kernel looks up the device named
+	 * by their first field and hands its vnode to hfs_mount().  Mounted by init, from user space; or the root itself
+	 * (rd=ufsroot0, as on the xnu-12377 boards), which hfs_mount() takes with no arguments (VFC_VFSCANMOUNTROOT, as the
+	 * kext says it).  After APFS, which most roots are.
+	 */
+	{
+		.vfc_vfsops = &hfs_vfsops,
+		.vfc_name = "hfs",
+		.vfc_typenum = FT_HFS,
+		.vfc_refcount = 0,
+		.vfc_flags = MNT_LOCAL | MNT_DOVOLFS,
+		.vfc_mountroot = NULL,
+		.vfc_next = NULL,
+		.vfc_reserved1 = 0,
+		.vfc_reserved2 = 0,
+		.vfc_vfsflags = VFC_VFSLOCALARGS | VFC_VFSREADDIR_EXTENDED | VFC_VFS64BITREADY | VFC_VFSVNOP_PAGEOUTV2 |
+		    VFC_VFSVNOP_PAGEINV2 | VFC_VFSNATIVEXATTR | VFC_VFSCANMOUNTROOT,
+		.vfc_descptr = NULL,
+		.vfc_descsize = 0,
+		.vfc_sysctl = NULL
+	},
+#endif /* HFS */
 
 #elif HAKIOS_VFS_PART == 3
 #if RAMFS

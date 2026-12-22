@@ -1257,6 +1257,13 @@ vfs_mountroot(void)
 
 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
 		mp->mnt_devvp = rootvp;
+		{
+			/* boot-arg rootrw=1: the root is mounted read-write from the start, as on the xnu-12377 boards */
+			uint32_t rootrw = 0;
+			if (PE_parse_boot_argn("rootrw", &rootrw, sizeof(rootrw)) && rootrw) {
+				mp->mnt_flag &= ~MNT_RDONLY;
+			}
+		}
 
 		if (vfsp->vfc_mountroot) {
 			error = (*vfsp->vfc_mountroot)(mp, rootvp, ctx);

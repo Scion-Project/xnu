@@ -683,11 +683,12 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	assert(matching);
 	matching->setObject(gIOResourceMatchedKey, gIOBSDKey);
 
-	// A memory-device root needs no filesystem kext, so do not sit out the timeout for one
+	// A memory-device root, or one on a disk of this kernel's own drivers, needs no filesystem kext, so do not sit out the timeout for one
 	char rdEarly[kMaxBootVar];
 	uint64_t bsdWait = 30ULL * kSecondScale;
 	if (PE_parse_boot_argn("rd", rdEarly, sizeof(rdEarly)) &&
-	    ((rdEarly[0] == 'm' && rdEarly[1] == 'd') || strncmp(rdEarly, "rvblk", 5) == 0)) {
+	    ((rdEarly[0] == 'm' && rdEarly[1] == 'd') || strncmp(rdEarly, "rvblk", 5) == 0 ||
+	    strcmp(rdEarly, "ufsroot0") == 0)) {
 		bsdWait = kSecondScale / 10;
 	}
 
@@ -804,6 +805,24 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		OSSafeReleaseNULL(matching);
 		if ((vblk_error = hakios_virtio_blk_rootdev(rdBootVar, root)) != 0) {
 			panic("IOFindBSDRoot: virtio root %s unavailable: %d", rdBootVar, vblk_error);
+		}
+		strlcpy(rootName, rdBootVar, rootNameSize);
+		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
+		*oflags = 0;
+		goto iofrootx;
+	}
+
+//
+//	rd=ufsroot0: the root is the partition ufs_root=NAME of the phone's UFS flash (bsd/dev/hakios.ufs_dev.c), as on
+//	the xnu-12377 boards
+//
+	if (strcmp(rdBootVar, "ufsroot0") == 0) {
+		extern int hakios_ufs_rootdev(dev_t *dev);
+		int ufs_error;
+
+		OSSafeReleaseNULL(matching);
+		if ((ufs_error = hakios_ufs_rootdev(root)) != 0) {
+			panic("IOFindBSDRoot: UFS root %s unavailable: %d", rdBootVar, ufs_error);
 		}
 		strlcpy(rootName, rdBootVar, rootNameSize);
 		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
