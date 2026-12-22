@@ -146,6 +146,38 @@ AppleARMBacklight::start(IOService *provider)
 	return true;
 }
 
+/* a property that is not a number, as it is: its class, and the first bytes or the keys inside */
+static void
+sweet_bl_say(const char *key, OSObject *value)
+{
+	OSData *data = OSDynamicCast(OSData, value);
+	OSDictionary *inside = OSDynamicCast(OSDictionary, value);
+
+	if (data != NULL) {
+		const uint32_t *w = (const uint32_t *)data->getBytesNoCopy();
+		unsigned n = data->getLength() / 4;
+
+		IOLog("SWEET BACKLIGHT: set %s, %u bytes: %#x %#x %#x %#x %#x %#x (not taken)\n", key, data->getLength(),
+		    n > 0 ? w[0] : 0, n > 1 ? w[1] : 0, n > 2 ? w[2] : 0, n > 3 ? w[3] : 0, n > 4 ? w[4] : 0, n > 5 ? w[5] : 0);
+	} else if (inside != NULL) {
+		OSCollectionIterator *keys = OSCollectionIterator::withCollection(inside);
+		OSObject *next;
+
+		while (keys != NULL && (next = keys->getNextObject()) != NULL) {
+			const OSSymbol *k = OSDynamicCast(OSSymbol, next);
+			OSNumber *n = k != NULL ? OSDynamicCast(OSNumber, inside->getObject(k)) : NULL;
+
+			if (k != NULL) {
+				IOLog("SWEET BACKLIGHT: set %s, a dictionary: %s = %llu%s (not taken)\n", key, k->getCStringNoCopy(),
+				    n != NULL ? n->unsigned64BitValue() : 0ULL, n != NULL ? "" : " (not a number)");
+			}
+		}
+		OSSafeReleaseNULL(keys);
+	} else {
+		IOLog("SWEET BACKLIGHT: set %s (%s; not taken)\n", key, value != NULL ? value->getMetaClass()->getClassName() : "nothing");
+	}
+}
+
 IOReturn
 AppleARMBacklight::setProperties(OSObject *properties)
 {
@@ -165,7 +197,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
 			if (num != NULL) {
 				IOLog("SWEET BACKLIGHT: set %s = %llu (not taken)\n", key->getCStringNoCopy(), num->unsigned64BitValue());
 			} else {
-				IOLog("SWEET BACKLIGHT: set %s (not a number; not taken)\n", key->getCStringNoCopy());
+				sweet_bl_say(key->getCStringNoCopy(), dict->getObject(key));
 			}
 		}
 	}
