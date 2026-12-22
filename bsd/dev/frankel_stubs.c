@@ -41,23 +41,26 @@ void hakios_exynos_cpufreq_touch(void);
 void hakios_exynos_cpufreq_touch(void) { }
 
 /*
- * The root on a UFS partition (IOKitBSDInit.cpp, rd=ufsroot0): Scion's own UFS driver (bsd/dev/hakios.ufs.c, hakios.ufshc.c:
- * read only on this board, ufs_native=4 ufs_native_soc=lga, or lga-qemu in QEMU) brought up here, and the partition
- * ufs_root=NAME (default "userdata") is the root. hakios_ufs_read_partition() is that driver's.
+ * Before the root is looked for (IOKitBSDInit.cpp), whatever it is on: Scion's own UFS driver (bsd/dev/hakios.ufs.c,
+ * hakios.ufshc.c), which does nothing without ufs_native=4 ufs_native_soc=lga (lga-qemu in QEMU), and the process sampler,
+ * which does nothing without sweetsample=NAME. So a run with its root in RAM can look at the storage (ufs_native_step=1).
  */
 #include <sys/hakios.sweet_sample.h>
+void frankel_before_root(void);
+void
+frankel_before_root(void)
+{
+	hakios_ufs_init();
+	sweet_sample_start();
+}
+
+/* The root on a UFS partition (rd=ufsroot0): ufs_root=NAME (default "userdata"). */
 int sweet_ufs_rootdev(dev_t *dev);
 int
 sweet_ufs_rootdev(dev_t *dev)
 {
-	static int started;
 	char name[36] = "userdata";
 
-	if (!started) {
-		started = 1;
-		hakios_ufs_init();
-		sweet_sample_start();   /* where a named process waits; nothing without sweetsample=NAME */
-	}
 	(void)PE_parse_boot_argn("ufs_root", name, sizeof(name));
 	int error = hakios_ufs_dev_by_name(name, dev);
 	printf("FRANKEL: root on the UFS partition %s: %s (%d)\n", name, error == 0 ? "found" : "not there", error);
