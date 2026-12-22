@@ -19,6 +19,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
+#include <pexpert/arm64/sweet_gic.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.starlte_gpu.h>
 
@@ -48,9 +50,48 @@ void hakios_exynos_cpufreq_touch(void) { }
  */
 #include <sys/hakios.frankel.h>
 #include <sys/hakios.sweet_sample.h>
+
+/*
+ * gic_spi_test=INTID: whether an interrupt gets from the GIC to a driver, without its device: attached, raised by
+ * software eight times, counted, given back. For a line whose device is off (the GPU's is 162).
+ */
+static void
+gic_spi_test_arrived(void *context, uint32_t intid)
+{
+	*(volatile uint32_t *)context += intid;
+}
+
+static void
+gic_spi_test(void)
+{
+	static volatile uint32_t sum;
+	uint32_t intid = 0;
+
+	if (!PE_parse_boot_argn("gic_spi_test", &intid, sizeof(intid)) || intid == 0) {
+		return;
+	}
+	const kern_return_t kr = gic_v3_spi_attach(intid, false, gic_spi_test_arrived, (void *)(uintptr_t)&sum);
+	if (kr != KERN_SUCCESS) {
+		printf("gic: test of interrupt %u: not attached (%d)\n", intid, kr);
+		return;
+	}
+	for (int i = 0; i < 8; i++) {
+		gic_v3_spi_pend(intid);
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	const uint64_t count = gic_v3_spi_count(intid);
+	gic_v3_spi_detach(intid);
+	gic_v3_spi_pend(intid);
+	delay_for_interval(1, NSEC_PER_MSEC);
+	gic_v3_spi_unpend(intid);
+	printf("gic: test of interrupt %u: 8 raised, %llu arrived, %s; one more after it was given back: %s\n", intid, count,
+	    count == 8 ? "all of them" : "WRONG", sum == 8 * intid ? "held" : "ARRIVED");
+}
+
 void
 frankel_before_root(void)
 {
+	gic_spi_test();
 	hakios_ufs_init();
 	sweet_sample_start();
 	hakios_virtio_input_init();     /* virtio_input=1: QEMU's pointer and keyboard */

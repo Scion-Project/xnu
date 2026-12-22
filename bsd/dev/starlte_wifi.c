@@ -38,6 +38,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
+#include <pexpert/arm64/board_config.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/proc.h>
@@ -220,6 +221,7 @@ hakios_partition_file(__unused const char *partition, __unused const char *mount
 	return ENOENT;
 }
 
+#if !defined(FRANKEL)   /* the Pixel 10 has them: pexpert/arm/gic_v3_spi.c */
 /* INTx through the GIC (brcmfmac=5): not on this tree yet; the driver polls */
 kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 kern_return_t
@@ -237,6 +239,7 @@ void gic_v3_spi_detach(uint32_t intid);
 void gic_v3_spi_detach(__unused uint32_t intid) {}
 uint64_t gic_v3_spi_count(uint32_t intid);
 uint64_t gic_v3_spi_count(__unused uint32_t intid) { return 0; }
+#endif
 
 /*
  * The radio driver's options (hakios.brcmfmac.c has a weak one): as there, the boot-arg of the name; but brcmfmac_poll is 1

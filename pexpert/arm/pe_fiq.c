@@ -54,6 +54,23 @@ _gic_write32(vm_offset_t addr, uint32_t value)
 #define gicr_write32(offset, data) (_gic_write32(gicr_pe_base + (offset), (data)))
 #define gicr_read64(offset) (_gic_read64(gicr_pe_base + (offset)))
 
+#if defined(FRANKEL)
+/* for the device interrupts (gic_v3_spi.c) */
+static uint64_t gic_boot_route;
+
+uintptr_t
+sweet_gicd_base(void)
+{
+	return gicd_base;
+}
+
+uint64_t
+sweet_gic_boot_route(void)
+{
+	return gic_boot_route;
+}
+#endif
+
 static vm_offset_t
 find_gicr_pe_base()
 {
@@ -145,6 +162,10 @@ pe_init_fiq()
 		}
 
 		gicr_size = gicr_size_prop;
+#if defined(FRANKEL)
+		/* GICD_IROUTER: Aff3 in [39:32], Aff2.Aff1.Aff0 in [23:0]; the boot processor is the one in here */
+		gic_boot_route = __builtin_arm_rsr64("MPIDR_EL1") & 0xff00ffffffull;
+#endif
 	}
 
 	// Find the redistributor for this processor
