@@ -537,6 +537,12 @@ SweetHIDTouch::start(IOService *provider)
 #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
 	fPanelW = fLogicalW = 1080;
 	fPanelH = fLogicalH = 1920;
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+	/* the Pixel 10's panel, shown as AppleCLCD does it: the middle of the 1125x2436 canvas, or itself */
+	fPanelW = 1080;
+	fPanelH = 2424;
+	fLogicalW = native ? 1080 : 1125;
+	fLogicalH = native ? 2424 : 2436;
 #else
 	fPanelW = 1080;
 	fPanelH = 2400;

@@ -399,6 +399,11 @@ IOPlatformExpert::getGMTTimeOfDay(void)
 {
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	return starlte_rtc_boot_time();
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+	/* the Pixel 10's own clock is not read yet: the time the image was made (sweetepoch=SECONDS), else 1970 as before */
+	uint64_t epoch = 0;
+	(void)PE_parse_boot_argn("sweetepoch", &epoch, sizeof(epoch));
+	return (long)epoch;
 #else
 	return 0;
 #endif
@@ -1131,6 +1136,10 @@ skip_to_haltRestart:
 		// note that this will not necessarily halt or restart the system...
 		// Implementors of this function will check the type and take action accordingly
 		return gIOPlatform->haltRestart(type);
+	} else if (PE_halt_restart) {
+		/* Scion: a panic before IOKit has its platform expert. The board's own way out is armed long before that
+		 * (STARTUP(EARLY_BOOT)): without this the phone stays on at "MACH Reboot" until someone holds Power. */
+		return (*PE_halt_restart)(type);
 	} else {
 		return -1;
 	}
