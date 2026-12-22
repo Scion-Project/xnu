@@ -263,6 +263,7 @@ XNU_ONLY_EXPORTS = \
 	hakios.exynos_acpm.h \
 	hakios.exynos_dpu.h \
 	hakios.exynos_tmu_driver.h \
+	hakios.frankel.h \
 	hakios.herolte_gpu.h \
 	hakios.herolte_touch.h \
 	hakios.herolte_ufs.h \
