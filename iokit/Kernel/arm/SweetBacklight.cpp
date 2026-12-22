@@ -1,5 +1,5 @@
 /*
- * SWEET BACKLIGHT: an "AppleARMBacklight" service for the Galaxy S9 on iOS 27, so that CoreBrightness finds a backlight
+ * SWEET BACKLIGHT: an "AppleARMBacklight" service for the Galaxy S9 and the Pixel 10 on iOS 27, so that CoreBrightness finds a backlight
  * for the built-in display. Boot-argument backlight=1; without it the service does not start and nothing changes.
  * scion-kernel docs/ios27/SLEEP.md (stage 1, row 1e).
  *
@@ -28,7 +28,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_STARLTE)
+#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -229,4 +229,4 @@ sweet_bl_backboardd_gone(int pid, uint64_t lived_ns)
 		bl->release();
 	}
 }
-#endif /* ARM64_BOARD_CONFIG_STARLTE */
+#endif /* STARLTE || FRANKEL */
