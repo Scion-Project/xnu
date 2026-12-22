@@ -399,6 +399,11 @@ IOPlatformExpert::getGMTTimeOfDay(void)
 {
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	return starlte_rtc_boot_time();
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+	/* the Pixel 10's own clock is not read yet: the time the image was made (sweetepoch=SECONDS), else 1970 as before */
+	uint64_t epoch = 0;
+	(void)PE_parse_boot_argn("sweetepoch", &epoch, sizeof(epoch));
+	return (long)epoch;
 #else
 	return 0;
 #endif
