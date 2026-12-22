@@ -3238,6 +3238,12 @@ sleh_irq(arm_saved_state_t *state)
 			/* handled */
 		} else
 #endif
+#if defined(FRANKEL)
+		/* a device interrupt: a driver's, or masked as nobody's (pexpert/arm/gic_v3_spi.c) */
+		if (intid >= 32) {
+			gic_v3_spi_handle(intid);
+		} else
+#endif
 		if (cdp->interrupt_handler) {
 			cdp->interrupt_handler(cdp->interrupt_target,
 			    cdp->interrupt_refCon,

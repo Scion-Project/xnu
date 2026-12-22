@@ -31,6 +31,19 @@ void starlte_gic_sleep_save(const uint32_t *wake_mask, unsigned int nwords);
 void starlte_gic_sleep_restore(void);
 bool starlte_gic_spi_is_pending(uint32_t intid);
 
+/* The Pixel 10's device interrupts, a GICv3's: pexpert/arm/gic_v3_spi.c. attach: thread context. handle: from the vector. */
+kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+void gic_v3_spi_detach(uint32_t intid);
+void gic_v3_spi_mask(uint32_t intid);
+void gic_v3_spi_unmask(uint32_t intid);
+void gic_v3_spi_pend(uint32_t intid);
+void gic_v3_spi_unpend(uint32_t intid);
+uint64_t gic_v3_spi_count(uint32_t intid);
+void gic_v3_spi_handle(uint32_t intid);
+/* ... and what pe_fiq.c found out for them: the distributor (0: not mapped yet), the boot processor as GICD_IROUTER has it */
+uintptr_t sweet_gicd_base(void);
+uint64_t sweet_gic_boot_route(void);
+
 __END_DECLS
 
 #endif /* _PEXPERT_ARM64_SWEET_GIC_H_ */
