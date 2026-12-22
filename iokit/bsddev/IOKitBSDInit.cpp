@@ -980,6 +980,10 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 #endif
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	extern void frankel_before_root(void);
+	frankel_before_root();     /* bsd/dev/frankel_stubs.c: the storage and the sampler, each only when asked for */
+#endif
 //
 //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
 //
