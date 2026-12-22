@@ -71,7 +71,9 @@ extern "C" {
 #include <sys/hakios.herolte_gpu.h>
 #include <sys/hakios.herolte_touch.h>
 #include <sys/hakios.herolte_ufs.h>
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
 #include <sys/hakios.frankel.h>
+#endif
 #include <sys/hakios.starlte_mfc.h>
 #include <sys/hakios.starlte_sd.h>
 #include <sys/hakios.starlte_gpu.h>
