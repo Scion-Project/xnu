@@ -45,6 +45,7 @@ void hakios_exynos_cpufreq_touch(void) { }
  * read only on this board, ufs_native=4 ufs_native_soc=lga, or lga-qemu in QEMU) brought up here, and the partition
  * ufs_root=NAME (default "userdata") is the root. hakios_ufs_read_partition() is that driver's.
  */
+#include <sys/hakios.sweet_sample.h>
 int sweet_ufs_rootdev(dev_t *dev);
 int
 sweet_ufs_rootdev(dev_t *dev)
@@ -55,6 +56,7 @@ sweet_ufs_rootdev(dev_t *dev)
 	if (!started) {
 		started = 1;
 		hakios_ufs_init();
+		sweet_sample_start();   /* where a named process waits; nothing without sweetsample=NAME */
 	}
 	(void)PE_parse_boot_argn("ufs_root", name, sizeof(name));
 	int error = hakios_ufs_dev_by_name(name, dev);
