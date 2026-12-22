@@ -42,8 +42,9 @@ void hakios_exynos_cpufreq_touch(void) { }
 
 /*
  * Before the root is looked for (IOKitBSDInit.cpp), whatever it is on: Scion's own UFS driver (bsd/dev/hakios.ufs.c,
- * hakios.ufshc.c), which does nothing without ufs_native=4 ufs_native_soc=lga (lga-qemu in QEMU), and the process sampler,
- * which does nothing without sweetsample=NAME. So a run with its root in RAM can look at the storage (ufs_native_step=1).
+ * hakios.ufshc.c), the process sampler and QEMU's pointer and keyboard. Each does nothing without its boot argument:
+ * ufs_native=4 ufs_native_soc=lga (lga-qemu in QEMU), sweetsample=NAME, virtio_input=1. So a run with its root in RAM can
+ * look at the storage (ufs_native_step=1).
  */
 #include <sys/hakios.frankel.h>
 #include <sys/hakios.sweet_sample.h>
@@ -52,6 +53,7 @@ frankel_before_root(void)
 {
 	hakios_ufs_init();
 	sweet_sample_start();
+	hakios_virtio_input_init();     /* virtio_input=1: QEMU's pointer and keyboard */
 }
 
 /* The root on a UFS partition (rd=ufsroot0): ufs_root=NAME (default "userdata"). */
