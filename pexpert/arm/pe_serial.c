@@ -1010,6 +1010,116 @@ fbcon_probe(void)
 	}
 }
 
+/*
+ * The console in RAM that outlives a restart: the ADT node "sweet-ramlog" names a zone of Linux's ramoops (reg: its
+ * address and size), which the loader gives on a phone that has one outside the kernel's memory (xnuloader, the Pixel
+ * 10: the console zone Android shows as /sys/fs/pstore/console-ramoops-0). Every byte of the kernel's console goes into
+ * it as it is written, a panic's too, behind what the boot shim left there: after the restart the other system has the
+ * whole run's log. The zone's format and its writer are scion-kernel's (drivers/soc/pstore/hakios.pstore_ram.h, tested
+ * there against Linux's reader), copied beside this file by profiles/ios-27.copy.
+ *
+ * The zone is mapped as device memory: each store goes to RAM as it is made, so nothing waits in a cache when the
+ * restart comes. Boot-arg ramlog=0 leaves the zone alone. Nothing is read back and no other memory is touched.
+ */
+#if __has_include("hakios.pstore_ram.h")
+#include "hakios.pstore_ram.h"
+
+#define RAMLOG_MAX_ZONE         (16u << 20)
+
+static vm_offset_t ramlog_va;
+static struct pstore_ram ramlog;
+
+static uint32_t
+ramlog_rd32(void *ctx __unused, uint32_t off)
+{
+	return *(volatile uint32_t *)(ramlog_va + off);
+}
+
+static void
+ramlog_wr32(void *ctx __unused, uint32_t off, uint32_t v)
+{
+	*(volatile uint32_t *)(ramlog_va + off) = v;
+}
+
+static void
+ramlog_wr8(void *ctx __unused, uint32_t off, uint8_t v)
+{
+	*(volatile uint8_t *)(ramlog_va + off) = v;
+}
+
+static void
+ramlog_init(void)
+{
+}
+
+static unsigned int
+ramlog_transmit_ready(void)
+{
+	return 1;
+}
+
+static void
+ramlog_transmit_data(uint8_t c)
+{
+	pstore_ram_putc(&ramlog, c);
+}
+
+static unsigned int
+ramlog_receive_ready(void)
+{
+	return 0;
+}
+
+static uint8_t
+ramlog_receive_data(void)
+{
+	return 0;
+}
+
+SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) sweet_ramlog_serial_functions =
+{
+	.init = ramlog_init,
+	.transmit_ready = ramlog_transmit_ready,
+	.transmit_data = ramlog_transmit_data,
+	.receive_ready = ramlog_receive_ready,
+	.receive_data = ramlog_receive_data,
+	.device = SERIAL_SWEET_RAMLOG
+};
+
+static void
+ramlog_probe(void)
+{
+	DTEntry entry;
+	uint64_t const *reg;
+	unsigned int size;
+	uint32_t on = 1;
+
+	if (SecureDTFindEntry("name", "sweet-ramlog", &entry) != kSuccess ||
+	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) {
+		return;
+	}
+	(void)PE_parse_boot_argn("ramlog", &on, sizeof(on));
+	if (on == 0 || reg[0] == 0 || reg[1] < PSTORE_RAM_MIN_ZONE || reg[1] > RAMLOG_MAX_ZONE) {
+		return;
+	}
+	ramlog_va = (vm_offset_t)ml_io_map(reg[0], reg[1]);
+	if (ramlog_va == 0) {
+		return;
+	}
+	ramlog.rd32 = ramlog_rd32;
+	ramlog.wr32 = ramlog_wr32;
+	ramlog.wr8 = ramlog_wr8;
+	if (pstore_ram_open(&ramlog, (uint32_t)reg[1]) >= 0) {
+		register_serial_functions(&sweet_ramlog_serial_functions);
+	}
+}
+#else
+static void
+ramlog_probe(void)
+{
+}
+#endif /* hakios.pstore_ram.h */
+
 #endif
 #if HIBERNATION
 /**
@@ -1173,6 +1283,7 @@ serial_init(void)
 
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
 	fbcon_probe();
+	ramlog_probe();
 
 #endif
 	// Get the phandle of the serial device XNU has been configured to use.
