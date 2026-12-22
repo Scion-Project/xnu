@@ -915,12 +915,14 @@ bsd_init(void)
 
 	/*
 	 * A virtio disk root (rd=rvblkN, bsd/dev/hakios.virtio_blk.c) is an image the host serves,
-	 * like a RAM disk: nothing here can verify a seal on it.
+	 * like a RAM disk: nothing here can verify a seal on it. Nor on a root of the phone's own flash
+	 * (rd=ufsroot0): it is an HFS Plus volume, as on the xnu-12377 boards, and the kernel itself starts unsigned.
 	 */
-	char rd_virtio[16] = "";
-	bool rooted_virtio = PE_parse_boot_argn("rd", rd_virtio, sizeof(rd_virtio)) && strncmp(rd_virtio, "rvblk", 5) == 0;
+	char rd_disk[16] = "";
+	bool rooted_unsealed = PE_parse_boot_argn("rd", rd_disk, sizeof(rd_disk)) &&
+	    (strncmp(rd_disk, "rvblk", 5) == 0 || strcmp(rd_disk, "ufsroot0") == 0);
 
-	if (!bsd_rooted_ramdisk() && !rooted_virtio) {
+	if (!bsd_rooted_ramdisk() && !rooted_unsealed) {
 		boolean_t require_rootauth = FALSE;
 
 #if XNU_TARGET_OS_OSX && defined(__arm64__)
