@@ -86,6 +86,9 @@ IOKitInitializeTime( void )
 		t.tv_sec = 0;
 	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	t.tv_sec = 0;                   /* nothing publishes it here either: 30 s in which the phone looked hung before the root */
+#endif
 
 	IOService::waitForService(
 		IOService::resourceMatching("IORTC"), &t );
