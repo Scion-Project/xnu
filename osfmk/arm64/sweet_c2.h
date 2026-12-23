@@ -14,6 +14,10 @@
 #define SWEET_C2 0
 #endif
 
+/* sweet_c2.c takes the phone's numbers and rules from scion-kernel's drivers/power/idle. Without this, scion-kernel's guard
+ * for the Pixel 10 (hakios.lga_idle_guard.c) holds its cores on. */
+#define SWEET_C2_IDLE_DOWN 1
+
 #if SWEET_C2 && !defined(__ASSEMBLER__)
 #include <stdint.h>
 #include <stddef.h>
