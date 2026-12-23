@@ -34,11 +34,13 @@
  *
  * Reports. As on an iPhone, a service sends nothing until a client sets "ReportInterval" (microseconds; 0 stops it):
  * the event system passes the shortest interval any client asked for. The hub's rate is its own (shub_ms, 20 ms by
- * default): every sample is sent while reports are on, whatever interval was asked.
+ * default): every sample is sent while reports are on, whatever interval was asked. A driver that reads the chips itself (the
+ * Pixel 10's) is told the interval instead: hakios_sensors_hid_rates().
  *
  * SPDX-License-Identifier: MIT-0
  */
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSDictionary.h>
@@ -75,6 +77,20 @@ extern "C" {
 void hakios_ssp_tap(void (*tap)(const struct hakios_sensor_sample *));
 }
 
+/* the HAKIOS_SENSOR_* behind a bit of the mask */
+static uint32_t
+sensor_of(uint32_t bit)
+{
+	switch (bit) {
+	case SENSORS_ACCEL: return HAKIOS_SENSOR_ACCEL;
+	case SENSORS_GYRO: return HAKIOS_SENSOR_GYRO;
+	case SENSORS_LIGHT: return HAKIOS_SENSOR_LIGHT;
+	case SENSORS_PROXIMITY: return HAKIOS_SENSOR_PROXIMITY;
+	case SENSORS_COMPASS: return HAKIOS_SENSOR_MAG;
+	default: return HAKIOS_SENSOR_PRESSURE;
+	}
+}
+
 static uint32_t
 sensors_mask(void)
 {
@@ -89,18 +105,51 @@ class SweetHIDMotion : public IOHIDEventService {
 public:
 	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 	void sample(const struct hakios_sensor_sample *s);
+	void tellRate();                /* gRatesLock is held */
 protected:
 	bool startAs(IOService *provider, uint32_t bit, const char *what);
 	virtual IOHIDEvent *make(const struct hakios_sensor_sample *s) = 0;
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return PAGE_APPLE_VENDOR; }
 	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 20000; }
 	const char *fWhat;
-	uint32_t fMask;
+	uint32_t fMask, fSensor;        /* shub_hid=; HAKIOS_SENSOR_* */
 	volatile uint32_t fInterval;    /* what the event system last asked for, in microseconds; 0: no reports */
 	uint64_t fSent, fSkipped;
 	uint32_t fLogged;
 };
 OSDefineMetaClassAndAbstractStructors(SweetHIDMotion, IOHIDEventService);
+
+/*
+ * The services there are, by HAKIOS_SENSOR_*, and who is told how often each sensor is wanted, if the phone's driver asked to be.
+ * The lock is held over the telling, so that an older interval never comes after a newer one.
+ */
+static LCK_GRP_DECLARE(gRatesGroup, "hakios.hid_rates");
+static LCK_MTX_DECLARE(gRatesLock, &gRatesGroup);
+static SweetHIDMotion *gRated[HAKIOS_SENSOR_PROXIMITY + 1];
+static void (*gRates)(uint32_t type, uint32_t period_ms);
+
+void
+SweetHIDMotion::tellRate()
+{
+	uint32_t ms = fInterval / 1000;
+
+	if (gRates != NULL) {
+		gRates(fSensor, fInterval == 0 ? 0 : ms < 5 ? 5 : ms > 1000 ? 1000 : ms);
+	}
+}
+
+void
+hakios_sensors_hid_rates(void (*wants)(uint32_t type, uint32_t period_ms))
+{
+	lck_mtx_lock(&gRatesLock);
+	gRates = wants;
+	for (SweetHIDMotion *service : gRated) {
+		if (service != NULL) {
+			service->tellRate();
+		}
+	}
+	lck_mtx_unlock(&gRatesLock);
+}
 
 class SweetHIDAccelerometer : public SweetHIDMotion {
 	OSDeclareDefaultStructors(SweetHIDAccelerometer);
@@ -236,6 +285,11 @@ SweetHIDMotion::startAs(IOService *provider, uint32_t bit, const char *what)
 	if (fMask & SENSORS_ALWAYS) {
 		fInterval = 20000;
 	}
+	lck_mtx_lock(&gRatesLock);
+	fSensor = sensor_of(bit);
+	gRated[fSensor] = this;
+	tellRate();
+	lck_mtx_unlock(&gRatesLock);
 	return true;
 }
 
@@ -277,7 +331,10 @@ SweetHIDMotion::setProperties(OSObject *properties)
 			IOLog("SWEET HID: the %s's reports %s (interval asked %u us; %llu events sent so far)\n", fWhat,
 			    us ? "on" : "off", interval->unsigned32BitValue(), fSent);
 		}
+		lck_mtx_lock(&gRatesLock);
 		fInterval = us;
+		tellRate();
+		lck_mtx_unlock(&gRatesLock);
 		setProperty(kIOHIDReportIntervalKey, interval);
 	}
 	return kIOReturnSuccess;
