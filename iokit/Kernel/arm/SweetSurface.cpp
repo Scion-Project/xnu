@@ -99,6 +99,9 @@ static volatile SInt32 sweet_surface_objects;   /* SweetSurface objects alive, i
 OSDefineMetaClassAndStructors(SweetSurface, OSObject);
 
 static void sweet_mfc_pool_back(IOMemoryDescriptor *memory);
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+static void sweet_scan_pool_back(IOMemoryDescriptor *memory);
+#endif
 
 void
 SweetSurface::free()
@@ -119,6 +122,11 @@ SweetSurface::free()
 	if (mfcFrame && memory != NULL) {
 		sweet_mfc_pool_back(memory);
 	}
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	if (scanPhys != 0 && memory != NULL) {
+		sweet_scan_pool_back(memory);
+	}
+#endif
 	OSSafeReleaseNULL(memory);
 	OSSafeReleaseNULL(state);
 	OSObject::free();
@@ -430,6 +438,10 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 #define SWEET_SURFACE_PAGE      16384ULL
 #define sweet_surface_round(x)  (((uint64_t)(x) + SWEET_SURFACE_PAGE - 1) & ~(SWEET_SURFACE_PAGE - 1))
 
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+#include "SweetSurfaceScanout.h"
+#endif
+
 SweetSurface *
 sweet_surface_create_buffer(uint32_t width, uint32_t height, uint32_t pixelFormat)
 {
@@ -444,8 +456,14 @@ sweet_surface_create_buffer(uint32_t width, uint32_t height, uint32_t pixelForma
 	s->elementWidth = s->elementHeight = 1;
 	s->pixelFormat = pixelFormat;
 	s->allocSize = (uint32_t)sweet_surface_round((uint64_t)s->bytesPerRow * height);
-	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-	    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+	IOBufferMemoryDescriptor *mem = NULL;
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	mem = sweet_scan_pool_take(s);
+#endif
+	if (mem == NULL) {
+		mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
+		    s->allocSize, page_size);
+	}
 	if (mem == NULL) {
 		s->release();
 		return NULL;
@@ -1290,6 +1308,13 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 				mem = sweet_surface_low_memory(s->allocSize);
 				s->mfcFrame = mem != NULL;      /* else an ordinary surface: the driver will not take it, software decodes */
 			}
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+			char who[24];
+			proc_selfname(who, sizeof(who));
+			if (mem == NULL && strcmp(who, "backboardd") == 0) {
+				mem = sweet_scan_pool_take(s);
+			}
+#endif
 			if (mem == NULL) {
 				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);

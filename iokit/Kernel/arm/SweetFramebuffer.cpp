@@ -60,6 +60,8 @@
 #include "SweetFramebufferPace.h"       /* the ticks and the rate, 60 or 120 Hz */
 #include "SweetFramebufferFlip.h"       /* a second buffer, so that no frame is shown half drawn */
 #include "SweetFramebufferGpu.h"        /* a frame the GPU is still drawing waits */
+#include "SweetFramebufferDamage.h"     /* rows a buffer already holds are not copied again (sweetfb_damage=1) */
+#include "SweetFramebufferScanout.h"    /* whole surfaces shown as they are (disp_scanout=) */
 #endif
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -695,10 +697,16 @@ public:
 #endif
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
 	uint64_t presentToPanel(const uint8_t *rec);
+	bool scanLeave(bool base);
+	static void scanTold(uint32_t what, uint32_t swapId, SweetSurface *surface);
 #endif
 };
 
 OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+static AppleCLCD *sweet_fb_panel_service;      /* the one there is, for the display core's calls */
+#endif
 
 class IOMobileFramebufferUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -818,6 +826,7 @@ AppleCLCD::start(IOService *provider)
 	fApart = fScaled;
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
 	fApart = fApart || sweet_flip_wanted(); /* (with two buffers for the panel, neither is always the one shown) */
+	sweet_scan_start(fWidth, fHeight, fApart && !fScaled && fLogicalW == fWidth && fLogicalH == fHeight);
 #endif
 	fSurface = fApart ? sweet_surface_create_buffer(fLogicalW, fLogicalH, SWEET_FB_FORMAT_BGRA) :
 	    sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
@@ -835,6 +844,7 @@ AppleCLCD::start(IOService *provider)
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
 	if (fApart && fPixels != 0) {
 		sweet_flip_start(fPixels, fPhys, fWidth, fHeight, fRowBytes);
+		sweet_damage_start(fHeight);
 	}
 #endif
 	fWorkLoop = IOWorkLoop::workLoop();
@@ -1073,6 +1083,10 @@ AppleCLCD::start(IOService *provider)
 	sweet_fb_sbx = sweet_speed_flags();
 	hakios_s6e3ha8_init();
 #endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	sweet_fb_panel_service = this;
+	sweet_scan_ready(fLock, &AppleCLCD::scanTold);
+#endif
 	registerService();
 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
@@ -1239,6 +1253,12 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			fb->dppLeave("the display off", true, SFDPP_LEAVE_AGAIN);
 		}
 #endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+		if (step == 0) {
+			(void)fb->scanLeave(true);      /* the fade is drawn into the display's own buffer, over what is seen */
+		}
+		sweet_damage_forget(fb->fPixels);
+#endif
 		if (step <= 6) {
 			for (uint32_t y = 0; y < fb->fHeight; y++) {
 				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
@@ -1336,6 +1356,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			IOLockWakeup(fb->fLock, &fb->fDirty, false);    /* kern.hakios.sweetfb_hold: a swap waiting for this */
 #elif defined(ARM64_BOARD_CONFIG_FRANKEL)
 			IOLockWakeup(fb->fLock, &fb->fDirty, false);    /* sweet_gpu_hold: a swap waiting for this */
+			sweet_scan.copying = true;
 #endif
 		}
 	}
@@ -1380,6 +1401,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 #endif
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
 		uint64_t bytes = fb->presentToPanel(rec);
+		IOLockLock(fb->fLock);
+		sweet_scan.copying = false;
+		IOLockWakeup(fb->fLock, &sweet_scan.copying, false);
+		IOLockUnlock(fb->fLock);
 #else
 		uint64_t bytes = fb->present(rec);
 #endif
@@ -1878,6 +1903,9 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 		}
 	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	SweetSurface *whole = sweet_scan_pick(rec, fWidth, fHeight);    /* a surface the display could read by itself */
+#endif
 	IOLockLock(fLock);
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	{
@@ -1907,6 +1935,9 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 #endif
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
 	sweet_gpu_hold(fLock, &fDirty, &fPowerOff);
+	if (whole != NULL) {
+		sweet_scan_after_copy(fLock);
+	}
 #endif
 	uint32_t replaced = fDirty ? sweet_fb_swap_id(fPending) : 0;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
@@ -1921,11 +1952,23 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 #endif
 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_MAX);
 	fPendingSeq = seq;
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	/* the first frame is copied: it is what ends the boot screen (present()). So is one whose turn a copy has now */
+	bool scanned = whole != NULL && !fDirty && !fPowerOff && sweet_fb_first_present != 0 && sweet_scan_offer(whole, sweet_fb_swap_id(rec));
+	fDirty = !scanned;
+#else
 	fDirty = true;
+#endif
 	IOLockUnlock(fLock);
 	if (sweet_fb_relbuf && replaced != 0) {
 		relbuf(replaced);
 	}
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	OSSafeReleaseNULL(whole);
+	if (scanned) {
+		sweet_scan_settle();
+	}
+#endif
 #if defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_STARLTE)
 	/* Raw record of the first swaps: offset=value of every non-zero word
 	 * (STARLTE: iPadOS 18's record is 0x514 bytes with a new layout). */
@@ -2627,6 +2670,10 @@ AppleCLCD::present(const uint8_t *rec)
 			if (w == (int32_t)fWidth && h == (int32_t)fHeight) {
 				__atomic_store_n(&sweet_fb_last_surface_id, s->id, __ATOMIC_RELEASE);
 			}
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+			sweet_damage_copy(fPixels, fPixels + (uint64_t)dy * fRowBytes + (uint64_t)dx * 4, fRowBytes,
+			    src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4, s->bytesPerRow, (uint32_t)dy, (uint32_t)h,
+			    (uint32_t)w * 4, w == (int32_t)fWidth);
 #else
 			for (int32_t y = 0; y < h; y++) {
 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
@@ -2661,15 +2708,68 @@ AppleCLCD::present(const uint8_t *rec)
 }
 
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
+/* what became of a surface handed to the display (SweetFramebufferScanout.h). From the display core's thread */
+void
+AppleCLCD::scanTold(uint32_t what, uint32_t swapId, SweetSurface *surface)
+{
+	AppleCLCD *fb = sweet_fb_panel_service;
+
+	if (what == HAKIOS_DISP_SCAN_REFUSED) {
+		/* never shown: the newest frame is copied */
+		IOLockLock(fb->fLock);
+		fb->fDirty = true;
+		IOLockUnlock(fb->fLock);
+	} else if (what == HAKIOS_DISP_SCAN_SHOWN) {
+		uint64_t now = mach_continuous_time();
+
+		sweet_fb_scan_rowbytes = surface->bytesPerRow;
+		sweet_fb_scan_base = surface->kernelAddress();  /* (of the pool's memory: it stays) */
+		sweet_fb_frames_shown++;
+		if (sweet_fb_fi) {
+			fb->frameInfo(swapId, now, now);
+		}
+		if (sweet_fb_relbuf) {
+			fb->relbuf(swapId);     /* as for a copied frame; that nothing draws into it too early is the swap's wait */
+		}
+	}
+}
+
+/* the glass shows a surface: from here on one of the display's own buffers, with that picture in it if `base`. Was it so? */
+bool
+AppleCLCD::scanLeave(bool base)
+{
+	bool was = sweet_scan.on;
+	uintptr_t now = was ? sweet_scan_leave(fLock, base, fWidth, fHeight, fRowBytes) : 0;
+
+	if (now != 0) {
+		fPixels = now;
+	}
+	if (was) {
+		sweet_fb_scan_base = fPixels;
+		sweet_fb_scan_rowbytes = fRowBytes;
+	}
+	return was;
+}
+
 /* a frame into the buffer that is not shown, and that one shown; or, when that cannot be, into the one that is */
 uint64_t
 AppleCLCD::presentToPanel(const uint8_t *rec)
 {
+	bool left = scanLeave(!sweet_scan.on || !sweet_scan_covers(rec, fWidth, fHeight));
 	uintptr_t shown = fPixels;
 	uint64_t bytes;
 
 	fPixels = sweet_flip_back(shown);
+	uint64_t from = mach_absolute_time();
 	bytes = present(rec);
+	if (bytes >= (uint64_t)fWidth * fHeight * 4 &&
+	    (sweet_fb_prof || sweet_damage.rows != NULL || sweet_scan.mode != HAKIOS_DISP_SCAN_OFF)) {
+		sweet_copy_took(from);
+	}
+	if (fPixels != shown && bytes >= sweet_flip.whole && sweet_damage_same(fHeight) && !left) {
+		fPixels = shown;
+		return bytes;
+	}
 	if (fPixels != shown && bytes != 0) {
 		uintptr_t now = sweet_flip_show(bytes);
 		if (now != 0) {

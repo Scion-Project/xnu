@@ -40,6 +40,7 @@ public:
 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 	bool                      prepared;     /* memory is a client's own, wired by prepare() */
+	uint64_t                  scanPhys;     /* memory is one piece the display can read, and starts here; 0: it is not (FRANKEL) */
 	bool                      mfcFrame;     /* memory is one piece below 4 GB: a frame the video codec block decodes into (mfc=5) */
 	/* memory is a snapshot of a client's own that could not be wired (sweet_surface_wrap_memory): where it came from */
 	task_t                    snapTask;
@@ -66,6 +67,11 @@ SweetSurface *sweet_surface_create_physical(uint64_t phys, uint32_t width,
 
 /* Publish a zeroed kernel buffer as a surface (retained, as above). */
 SweetSurface *sweet_surface_create_buffer(uint32_t width, uint32_t height, uint32_t pixelFormat);
+
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+/* From now on backboardd's surfaces of this size are made of memory the display can read (SweetSurfaceScanout.h). */
+void sweet_surface_scan_start(uint32_t width, uint32_t height);
+#endif
 
 /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
 mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
