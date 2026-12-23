@@ -1,7 +1,7 @@
 /*
  * The Pixel 10's copied frames, without the rows a buffer already holds (scion-kernel
  * drivers/display/sweetfb/hakios.sweetfb_scan.h). For frames the display can't read by itself (SweetFramebufferScanout.h).
- * boot-arg sweetfb_damage=1; nothing here without it.
+ * boot-arg sweetfb_damage=1. And how long the copy of a frame takes, with that, sweetfb_prof=1 or disp_scanout=.
  *
  * What is drawn into a buffer behind this one's back stays there until the row under it changes: the kernel's own text, once
  * iOS is up.
@@ -97,6 +97,26 @@ sweet_damage_same(uint32_t height)
 		sweet_damage.seen = sweet_damage.written = sweet_damage.same = 0;
 	}
 	return same;
+}
+
+#define SWEET_COPY_REPORT       600u    /* frames */
+
+/* a frame that covers the display was copied since `from` (mach_absolute_time) */
+static inline void
+sweet_copy_took(uint64_t from)
+{
+	static uint64_t total, most;
+	static uint32_t frames;
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - from, &ns);
+	total += ns;
+	most = ns > most ? ns : most;
+	if (++frames == SWEET_COPY_REPORT) {
+		IOLog("SWEET FB: %u frames copied, each in %llu us (at most %llu)\n", frames, total / frames / 1000, most / 1000);
+		total = most = 0;
+		frames = 0;
+	}
 }
 
 #endif /* _SWEET_FRAMEBUFFER_DAMAGE_H_ */

@@ -2760,7 +2760,12 @@ AppleCLCD::presentToPanel(const uint8_t *rec)
 	uint64_t bytes;
 
 	fPixels = sweet_flip_back(shown);
+	uint64_t from = mach_absolute_time();
 	bytes = present(rec);
+	if (bytes >= (uint64_t)fWidth * fHeight * 4 &&
+	    (sweet_fb_prof || sweet_damage.rows != NULL || sweet_scan.mode != HAKIOS_DISP_SCAN_OFF)) {
+		sweet_copy_took(from);
+	}
 	if (fPixels != shown && bytes >= sweet_flip.whole && sweet_damage_same(fHeight) && !left) {
 		fPixels = shown;
 		return bytes;
