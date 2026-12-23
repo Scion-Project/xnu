@@ -42,6 +42,14 @@ struct hakios_sensor_sample {
 #include <stdbool.h>
 void hakios_ssp_init(void);             /* boot-arg shub=N on the Galaxy S9: its sensor hub (also in sys/hakios.input.h) */
 void hakios_ssp_console(const char *arg); /* the USB console's "sensors" (hakios.dwc3.c) */
+/*
+ * How often the HID services want each sensor (iokit/Kernel/arm/hid/SweetHIDSensors.cpp), for a driver that can read at the rate asked
+ * and stop when nobody asks: `wants` is called at once for every service there is, and again whenever one's "ReportInterval" is set, with
+ * a HAKIOS_SENSOR_* and 5 to 1000 ms, or 0 while no client asked. The light and the proximity services send what they get at 0
+ * too. It must not block. One driver; without one (the S9's hub has its own rate) nothing is different.
+ */
+#define HAKIOS_SENSOR_HID_RATES 1
+void hakios_sensors_hid_rates(void (*wants)(uint32_t type, uint32_t period_ms));
 /* the screen came on or went off (starlte_display_power.c): with shub_lcd= the hub is told on its thread's next turn */
 void hakios_ssp_screen(bool on);
 #endif
