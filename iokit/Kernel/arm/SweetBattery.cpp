@@ -349,6 +349,11 @@ SweetBattery::poll(void)
 	}
 	fTempCenti = s.temperature_centi;
 	fTempMeasured = true;
+	publishAdapter(s.external != 0, s.adapter, s.adapter_ma, s.adapter_mv);
+	if (s.adapter != fLastType) {
+		IOLog("SWEET BATTERY: on the cable: kind %d, %u mA at %u mV offered\n", s.adapter, s.adapter_ma, s.adapter_mv);
+		fLastType = s.adapter;
+	}
 	publish(s.percent, s.mv, s.ma, s.external != 0, s.external != 0, s.charging != 0, s.full != 0, true, true);
 }
 #else

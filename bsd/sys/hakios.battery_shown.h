@@ -8,12 +8,18 @@
 
 #include <sys/cdefs.h>
 
+/* struct hakios_battery_shown has the adapter's fields: scion-kernel's side also builds against trees without them */
+#define HAKIOS_BATTERY_SHOWN_ADAPTER 1
+
 struct hakios_battery_shown {
 	unsigned percent, mv;
 	int ma;                         /* more than 0 while the battery takes charge */
 	unsigned charge_mah, full_mah;  /* 0 when not known */
 	int temperature_centi;
 	int external, charging, full;
+	int adapter;                    /* what is on the cable, as SweetBattery::publishAdapter() takes it: 0 nothing, 1 SDP,
+	                                 * 2 CDP, 3 DCP, else not known */
+	unsigned adapter_ma, adapter_mv;        /* what it offers, not what is taken; 0 when not known */
 };
 
 __BEGIN_DECLS
