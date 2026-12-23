@@ -13,18 +13,21 @@
  *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
  *   sel 35  create mach port: scalars [id, options], scalar out [port name]
  *   traps   0/1 use count +/- (id, category), 2 lock / 3 unlock
- *           (id, options, &seed), 4/5 release (id)
+ *           (id, options, &seed), 4/5 release (id), iOS 27: 8 take away all
+ *           attachments (id, a pointer nobody reads), 9 those of a mask (id, mask)
  *
  * The lock result tells the library where the surface lives in the
  * caller's address space: +0 pixels, +8 shared state page (registry id,
- * seed at +0xc), +0x10 timestamps, then id, sizes and geometry (layout in
+ * seed at +0xc, use counts at +0x18), +0x10 timestamps, then id, sizes and geometry (layout in
  * sweet_surface_fill_result). Every surface is wired kernel memory mapped
  * into each task that creates or looks it up; mappings are counted per
  * client and dropped on release or close.
  *
- * A surface's attachments (colour, HDR and alpha tags; sel 27) are stored
- * in its state page at +0x30, where IOSurface.framework reads them
+ * A surface's attachments (colour, HDR and alpha tags; sel 27, traps 8 and 9) are stored
+ * in its state page at +0x34, where IOSurface.framework reads them
  * (sweetsurfattach=N; scion-kernel drivers/display/sweetsurf/hakios.sweetsurf_attach.h).
+ * Use counts are in the page too, and a plane carries its extended pixels
+ * (sweetsurfbook=N; hakios.sweetsurf_use.h, hakios.sweetsurf_extend.h).
  * Values, notifications, accelerators and shared events are accepted and
  * ignored (logged once per selector). Wrapping client memory (sel 6/7)
  * wires the caller's pages (IOMemoryDescriptor::withAddressRange).
@@ -37,6 +40,8 @@
 #if defined(SWEET)
 #include "hakios.sweetsurf_format.h"
 #include "hakios.sweetsurf_attach.h"
+#include "hakios.sweetsurf_extend.h"
+#include "hakios.sweetsurf_use.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
@@ -71,6 +76,8 @@ enum {
 	kSweetSurfaceTrapUnlock         = 3,
 	kSweetSurfaceTrapRelease        = 4,
 	kSweetSurfaceTrapReleaseFailed  = 5,
+	kSweetSurfaceTrapClearAll       = 8,    /* iOS 27: IOSurfaceClientRemoveCoreVideoBridgedValues */
+	kSweetSurfaceTrapClear          = 9,    /* iOS 27: IOSurfaceClientRemoveValue and its kin */
 };
 
 #define SWEET_SURFACE_RESULT_SIZE       0xa68   /* iOS 16 lock result */
@@ -503,11 +510,52 @@ sweet_surface_create_dim(void)
 	return m;
 }
 
+/* sweetsurfbook=N: use counts, attachments taken away, extended pixels (hakios.sweetsurf_use.h); read once */
+static uint32_t
+sweet_surface_book(void)
+{
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	const int board_on = 1;
+#else
+	const int board_on = 0;
+#endif
+	static uint32_t book = ~0u;
+	if (book == ~0u) {
+		uint32_t v = 0;
+		boolean_t found = PE_parse_boot_argn("sweetsurfbook", &v, sizeof(v));
+		book = ssu_book(found ? 1 : 0, v, board_on);
+	}
+	return book;
+}
+
 static uint32_t
 sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
 {
 	uint64_t row = (uint64_t)sweet_div_up(width, ew) * bpe;
 	return (uint32_t)((row + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1));
+}
+
+/*
+ * A plane's extended pixels as its maker's description `pd` asks for them, kept when they lie inside the surface's memory
+ * (hakios.sweetsurf_extend.h); none otherwise.
+ */
+static void
+sweet_surface_extend_plane(SweetSurface *s, struct sweet_surface_plane *p, OSDictionary *pd)
+{
+	const struct sse_plane at = { p->offset, p->bytesPerRow, p->width, p->height, p->bytesPerElement, p->elementWidth,
+		                      p->elementHeight };
+
+	bzero(p->extended, sizeof(p->extended));
+	if ((sweet_surface_book() & SSU_BOOK_EXTEND) == 0) {
+		return;
+	}
+	p->extended[SSE_RIGHT] = sweet_dict_u32(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
+	p->extended[SSE_BOTTOM] = sweet_dict_u32(pd, "IOSurfacePlaneExtendedPixelsOnBottom", 0);
+	p->extended[SSE_LEFT] = sweet_dict_u32(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
+	p->extended[SSE_TOP] = sweet_dict_u32(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
+	if (!sse_fits(&at, p->extended, s->allocSize)) {
+		bzero(p->extended, sizeof(p->extended));
+	}
 }
 
 /* Geometry from the creation properties (IOSurface.h keys). */
@@ -588,6 +636,9 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 		return kIOReturnNoMemory;
 	}
 	s->allocSize = (uint32_t)alloc;
+	for (uint32_t i = 0; i < s->planeCount; i++) {
+		sweet_surface_extend_plane(s, &s->planes[i], (OSDictionary *)planes->getObject(i));     /* (checked above) */
+	}
 	return kIOReturnSuccess;
 }
 
@@ -600,6 +651,7 @@ public:
 	IOMemoryMap  *data;
 	IOMemoryMap  *state;
 	uint32_t      count;
+	uint32_t      uses[SSU_CATEGORIES];     /* the client's use counts, part of those in the state page */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
@@ -607,12 +659,20 @@ public:
 
 OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
 
+/* the use counts in a surface's state page (hakios.sweetsurf_use.h) */
+static uint32_t *
+sweet_surface_uses(SweetSurface *s)
+{
+	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SSU_STATE_OFFSET);
+}
+
 void
 SweetSurfaceRef::free()
 {
 	OSSafeReleaseNULL(data);
 	OSSafeReleaseNULL(state);
 	if (surface != NULL) {
+		ssu_drop(uses, sweet_surface_uses(surface));
 		sweet_surface_put(surface);
 		surface->release();
 		surface = NULL;
@@ -684,10 +744,15 @@ public:
 	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
 
-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
+	IOReturn useCount(uint32_t id, uint64_t category, bool up);
+	IOReturn trapUse(void *id, void *category, void *, void *, void *, void *);
+	IOReturn trapUnuse(void *id, void *category, void *, void *, void *, void *);
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+	IOReturn clearAttachments(uint32_t id, uint64_t mask);
+	IOReturn trapClearAll(void *id, void *, void *, void *, void *, void *);
+	IOReturn trapClear(void *id, void *mask, void *, void *, void *, void *);
 	void census(uint32_t counts[4]);
 	int pid() const { return fPid; }
 	const char *name() const { return fName; }
@@ -938,6 +1003,7 @@ sweet_surface_fill_result_18(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out
 		memcpy(p + 0x30, &pl->bytesPerElement, 2);
 		p[0x32] = pl->elementWidth;
 		p[0x33] = pl->elementHeight;
+		memcpy(p + SSE_RECORD_OFFSET, pl->extended, sizeof(pl->extended));
 	}
 }
 
@@ -1133,7 +1199,7 @@ sweet_surface_comp_mode(void)
 	return (uint32_t)mode;
 }
 
-/* sweetsurfattach=0: selector 27 stores nothing, the old behaviour (hakios.sweetsurf_attach.h); read once */
+/* sweetsurfattach=0: selector 27 and traps 8 and 9 store nothing, the old behaviour (hakios.sweetsurf_attach.h); read once */
 static bool
 sweet_surface_attach_enabled(void)
 {
@@ -1183,6 +1249,7 @@ IOSurfaceRootUserClient::setAttachments(IOExternalMethodArguments *args)
 	if (ref != NULL) {
 		uint8_t *page = (uint8_t *)ref->surface->state->getBytesNoCopy() + SSA_STATE_OFFSET;
 		stored = ssa_apply(page, &req);
+		ref->surface->attached |= stored;
 		alpha = page[SSA_PREMULTIPLIED_ALPHA];
 	}
 	IOLockUnlock(fLock);
@@ -1194,6 +1261,39 @@ IOSurfaceRootUserClient::setAttachments(IOExternalMethodArguments *args)
 		    req.id, req.mask, req.size, stored, alpha);
 	}
 	return kIOReturnSuccess;
+}
+
+/*
+ * Traps 8 and 9: take attachments away again, all of them or those of a mask. Only fields that selector 27 stored are
+ * cleared: iOS 16's state page is laid out differently, and nothing is stored in it. Without this a picture decoder that
+ * sets a buffer's clean aperture tile by tile kept the first tile's for ever, and no HEIC of more than one tile was drawn.
+ */
+IOReturn
+IOSurfaceRootUserClient::clearAttachments(uint32_t id, uint64_t mask)
+{
+	if (!sweet_surface_attach_enabled() || (sweet_surface_book() & SSU_BOOK_REMOVE) == 0) {
+		return kIOReturnSuccess;
+	}
+	IOLockLock(fLock);
+	SweetSurfaceRef *ref = findRef(id, NULL);
+	if (ref != NULL) {
+		SweetSurface *s = ref->surface;
+		s->attached &= ~ssa_clear((uint8_t *)s->state->getBytesNoCopy() + SSA_STATE_OFFSET, mask & s->attached);
+	}
+	IOLockUnlock(fLock);
+	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapClearAll(void *id, void *, void *, void *, void *, void *)
+{
+	return clearAttachments((uint32_t)(uintptr_t)id, SSA_ALL_FIELDS);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapClear(void *id, void *mask, void *, void *, void *, void *)
+{
+	return clearAttachments((uint32_t)(uintptr_t)id, (uint64_t)(uintptr_t)mask);
 }
 
 IOReturn
@@ -1567,18 +1667,41 @@ sweet_surface_resnap(SweetSurface *s, const char *when)
 	}
 }
 
+/* traps 0 and 1: the client's first use of the surface in a category, and its last (hakios.sweetsurf_use.h) */
 IOReturn
-IOSurfaceRootUserClient::trapUseCount(void *id, __unused void *category,
-    void *, void *, void *, void *)
+IOSurfaceRootUserClient::useCount(uint32_t id, uint64_t category, bool up)
 {
+	IOReturn ret = kIOReturnNotFound;
+
 	if ((sweet_speed_flags() & SWEET_SPEED_SURFACE_RESNAP) != 0) {
-		SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
+		SweetSurface *s = sweet_surface_held(fLock, fRefs, id);
 		if (s != NULL) {
 			sweet_surface_resnap(s, "use count");
 			s->release();
 		}
 	}
-	return kIOReturnSuccess;
+	if ((sweet_surface_book() & SSU_BOOK_USE) == 0) {
+		return kIOReturnSuccess;
+	}
+	IOLockLock(fLock);
+	SweetSurfaceRef *ref = findRef(id, NULL);
+	if (ref != NULL) {
+		ret = ssu_change(ref->uses, sweet_surface_uses(ref->surface), category, up) ? kIOReturnSuccess : kIOReturnBadArgument;
+	}
+	IOLockUnlock(fLock);
+	return ret;
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapUse(void *id, void *category, void *, void *, void *, void *)
+{
+	return useCount((uint32_t)(uintptr_t)id, (uint64_t)(uintptr_t)category, true);
+}
+
+IOReturn
+IOSurfaceRootUserClient::trapUnuse(void *id, void *category, void *, void *, void *, void *)
+{
+	return useCount((uint32_t)(uintptr_t)id, (uint64_t)(uintptr_t)category, false);
 }
 
 static IOReturn
@@ -1747,18 +1870,21 @@ sweet_mfc_test_memory_free(void *handle)
 }
 
 static IOExternalTrap sweet_surface_traps[] = {
-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUse },
+	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnuse },
 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
 	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
 	[kSweetSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
+	[kSweetSurfaceTrapClearAll]      = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapClearAll },
+	[kSweetSurfaceTrapClear]         = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapClear },
 };
 
 IOExternalTrap *
 IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
 {
-	if (index >= sizeof(sweet_surface_traps) / sizeof(sweet_surface_traps[0])) {
+	/* (6 and 7 lie between and are not known: no function) */
+	if (index >= sizeof(sweet_surface_traps) / sizeof(sweet_surface_traps[0]) || sweet_surface_traps[index].func == NULL) {
 		sweet_surf_log_once("trap", index);
 		return NULL;
 	}

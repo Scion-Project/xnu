@@ -22,6 +22,7 @@ struct sweet_surface_plane {
 	uint32_t width, height, bytesPerRow, offset, size;
 	uint16_t bytesPerElement;
 	uint8_t  elementWidth, elementHeight;
+	uint32_t extended[4];   /* pixels right, below, left and above that may be written (hakios.sweetsurf_extend.h) */
 };
 
 class SweetSurface : public OSObject {
@@ -40,6 +41,7 @@ public:
 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 	bool                      prepared;     /* memory is a client's own, wired by prepare() */
+	uint64_t                  attached;     /* the attachments stored in the state page (hakios.sweetsurf_attach.h's mask) */
 	bool                      mfcFrame;     /* memory is one piece below 4 GB: a frame the video codec block decodes into (mfc=5) */
 	/* memory is a snapshot of a client's own that could not be wired (sweet_surface_wrap_memory): where it came from */
 	task_t                    snapTask;
