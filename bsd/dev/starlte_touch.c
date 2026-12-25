@@ -41,6 +41,7 @@ unsigned long long starlte_touch_script_t0;
 #include <arm64/sweet_speed.h>
 #include "starlte_acpm_priv.h"
 #include "hakios.screen_off.h"   /* scion-kernel drivers/power/exynos, profiles/ios-27.copy */
+#include "hakios.double_tap.h"   /* scion-kernel drivers/input/touch, profiles/ios-27.copy */
 
 /*
  * Scion's touch findings (HakiOS hakios.s6sy761.c, xnu-8796), behind boot-args here (default: as before):
@@ -52,6 +53,10 @@ unsigned long long starlte_touch_script_t0;
  *                    and no event for a second: the period this long instead (up to 200 ms; hakios.screen_off.h). The
  *                    first poll after the screen comes on, or after an event, is back at startouch_ms. 100 if not given; 0: as on
  *                    (docs/ios27/SLEEP.md stage 1: 200 polls a second over I2C with the screen off).
+ * Double tap to wake (after danstronics/ios27-s9plus-exynos, 25 December 2026; the rules: hakios.double_tap.h):
+ *   dt2w=0           off: a finger on the dark screen goes to iOS as on a lit one, as before. 1 if not given: with the
+ *                    screen off no finger is iOS's, and two taps press Home once, which turns the screen on. Also
+ *                    kern.hakios.dt2w while it runs.
  */
 static unsigned st_poll_ms = 5;
 static unsigned st_off_ms = 100;
@@ -99,6 +104,10 @@ static unsigned st_max_x = 4096, st_max_y = 4096;
 static bool st_down[ST_FINGERS];
 static int st_x[ST_FINGERS], st_y[ST_FINGERS];
 static unsigned st_events, st_retries, st_lost;
+static struct dtap st_dtap;             /* the thread's */
+static int st_dt2w = 1;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, dt2w, CTLFLAG_RW | CTLFLAG_LOCKED, &st_dt2w, 0, "a double tap turns the screen on");
 
 static inline uint32_t
 st_rd(vm_offset_t base, uint32_t off)
@@ -344,10 +353,34 @@ st_release_all(void)
 	for (int f = 0; f < ST_FINGERS; f++) {
 		if (st_down[f]) {
 			st_down[f] = false;
-			sweet_hid_touch(f, 0, st_x[f], st_y[f]);
+			if (dtap_lost(&st_dtap, (unsigned)f)) {
+				sweet_hid_touch(f, 0, st_x[f], st_y[f]);
+			}
 		}
 	}
 	hakios_exynos_cpufreq_fingers(0);
+}
+
+/* a finger's event as the double tap sees it; true: it is not iOS's */
+static bool
+st_dark_event(int tid, bool down, int x, int y)
+{
+	uint64_t ns;
+	enum dtap_verdict v;
+
+	absolutetime_to_nanoseconds(st_last_event, &ns);
+	v = dtap_event(&st_dtap, (unsigned)tid, down, x, y, ns / NSEC_PER_MSEC, starlte_display_is_off(), st_dt2w != 0);
+	if (v == DTAP_PASS) {
+		return false;
+	}
+	st_down[tid] = down;                    /* (held: the short polling period) */
+	if (v == DTAP_WAKE) {
+		printf("STARLTE TOUCH: a double tap: Home pressed for the screen\n");
+		sweet_hid_key(3, 1);
+		st_msleep(40);
+		sweet_hid_key(3, 0);
+	}
+	return true;
 }
 
 /* One 8-byte event; returns false when the stack is empty or on error. */
@@ -378,6 +411,9 @@ st_event(void)
 	}
 	st_x[tid] = x;
 	st_y[tid] = y;
+	if (state != 0 && st_dark_event(tid, state != 3, x, y)) {
+		return true;
+	}
 	if (state == 3) {
 		bool was = st_down[tid];
 		st_down[tid] = false;
@@ -886,6 +922,7 @@ starlte_touch_probe(void)
 		st_poll_ms = ms;
 	}
 	(void)PE_parse_boot_argn("startouch_off_ms", &st_off_ms, sizeof(st_off_ms));
+	(void)PE_parse_boot_argn("dt2w", &st_dt2w, sizeof(st_dt2w));
 	kern_return_t kr;
 	if (pri >= 2 && pri <= 95) {
 		kr = kernel_thread_start_priority((thread_continue_t)st_thread, NULL, (integer_t)pri, &thread);
