@@ -278,7 +278,8 @@ unix_syscall(
 		}
 		/* persona(494) calls are logged from every process: user sessions depend on them */
 		if (__improbable(sweet_trace_match(proc->p_comm, pid))) {
-			bool failed = error != 0 && error != EJUSTRETURN && error != ERESTART;
+			bool failed = error != 0 && error != EJUSTRETURN && error != ERESTART &&
+			    !(error == ENOBUFS && code == SYS_sendto) /* the log's socket is full: routine */;
 			if (sweet_trace_left() > 0 || (failed && sweet_trace_err_left() > 0)) {
 				char path[160] = "";
 				user_addr_t pa = failed ? sweet_trace_path_arg(code, uthread->uu_arg) : 0;
