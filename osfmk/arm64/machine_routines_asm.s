@@ -465,9 +465,7 @@ LEXT(mmu_kvtop_wpreflight)
 	mrs		x2, DAIF									// Load current DAIF
 	msr		DAIFSet, #(DAIFSC_STANDARD_DISABLE)		// Disable all asynchronous exceptions
 	at		s1e1w, x0									// Translation Stage 1 EL1
-#if !defined(ARM64_BOARD_CONFIG_A5XELTE) && !defined(ARM64_BOARD_CONFIG_SWEET)
 	isb		sy											// PAR_EL1 holds the result only after a context synchronization, as in mmu_kvtop
-#endif
 	mrs		x1, PAR_EL1									// Read result
 	msr		DAIF, x2									// Restore interrupt state
 	tbnz	x1, #0, L_mmu_kvtop_wpreflight_invalid		// Test Translation not valid
