@@ -33,6 +33,9 @@
 #include <pexpert/pexpert.h>
 #include <sys/hakios.starlte_gpu.h>     /* bsd/dev/starlte_gpu.c: the GPU for apps, and the fault hunt's counters it prints */
 #include <sys/hakios.sweet_fb.h>        /* iokit/Kernel/arm/SweetFramebuffer.cpp: the event ring (sweetfb_trace) */
+#include "hakios.mali_pool.h"           /* which closed buffers are kept (drivers/gpu/mali of the scion-kernel tree) */
+#include <kern/thread_call.h>
+#include <machine/atomic.h>
 #include <arm64/sweet_speed.h>          /* boot-arg sweetspeed (osfmk/arm64/sweet_a64e.c) */
 
 /* boot-arg sweetspeed&64 lets clients that ask (SBM_ASYNC) have their submits return at once */
@@ -326,6 +329,112 @@ int proc_selfpid(void);
 /* boot-arg sbm_holdings=0: no line as a client's own buffers pass each 32 MiB step (StarbiteMaliUserClient::sayHoldings) */
 static bool sbm_holdings_log = true;
 
+/*
+ * The buffers closed last, kept write-combined for the next of their size, any client's (hakios.mali_pool.h says which).
+ * createBO zeroes one before it is mapped, as it does a new one. They are given back SBM_POOL_REST_S after the last close,
+ * when an allocation fails, and to make room. boot-arg sbm_pool_mb=N: at most so much is kept (64; 0: none, as before).
+ */
+#define SBM_POOL_REST_S         5
+static struct mali_pool sbm_pool;
+static IOLock *sbm_pool_lock;
+static thread_call_t sbm_pool_rest;
+
+static IOBufferMemoryDescriptor *
+sbm_mem_new(uint64_t bytes)
+{
+	return IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+	           kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache, (vm_size_t)round_page(bytes), page_size);
+}
+
+/*
+ * A buffer of ours was write-combined: its pages keep that attribute when freed (kernel-object pages are not reset by
+ * vm_page_free), and came back as Normal-NC heap in some task, where atomics take an external abort. Default them first.
+ */
+static void
+sbm_mem_free(IOMemoryDescriptor *mem)
+{
+	IOByteCount length = mem->getLength();
+	for (IOByteCount offset = 0; offset < length; offset += PAGE_SIZE) {
+		IOByteCount len = 0;
+		addr64_t pa = mem->getPhysicalSegment(offset, &len, kIOMemoryMapperNone);
+		if (pa != 0) {
+			pmap_set_cache_attributes((ppnum_t)atop_64(pa), 0);
+		}
+	}
+	mem->release();
+}
+
+/* Free the oldest until at most `keep` pages stay and one more buffer has a place. True: something was freed. */
+static bool
+sbm_pool_drain(uint64_t keep)
+{
+	bool any = false;
+	while (sbm_pool_lock != NULL) {
+		IOLockLock(sbm_pool_lock);
+		void *old = mali_pool_over(&sbm_pool, keep);
+		IOLockUnlock(sbm_pool_lock);
+		if (old == NULL) {
+			break;
+		}
+		sbm_mem_free((IOMemoryDescriptor *)old);        /* (slow: not under the lock) */
+		any = true;
+	}
+	return any;
+}
+
+static void
+sbm_pool_rested(__unused thread_call_param_t a, __unused thread_call_param_t b)
+{
+	(void)sbm_pool_drain(0);
+}
+
+/* A closed buffer, out of the GPU's tables and with no chain left that could use it. True: the pool's now. */
+static bool
+sbm_pool_put(IOMemoryDescriptor *mem, uint32_t pages)
+{
+	/* (one still held by somebody else, a mapping that lives on, is not given to another client) */
+	if (sbm_pool_lock == NULL || !mali_pool_takes(&sbm_pool, pages) || mem->getRetainCount() != 1) {
+		return false;
+	}
+	(void)sbm_pool_drain(sbm_pool.cap - pages);
+	IOLockLock(sbm_pool_lock);
+	bool kept = mali_pool_put(&sbm_pool, mem, pages);
+	IOLockUnlock(sbm_pool_lock);
+	if (kept) {
+		uint64_t deadline;
+		clock_interval_to_deadline(SBM_POOL_REST_S, NSEC_PER_SEC, &deadline);
+		thread_call_enter_delayed(sbm_pool_rest, deadline);     /* (moves the one before) */
+	}
+	return kept;
+}
+
+static IOMemoryDescriptor *
+sbm_pool_take(uint32_t pages)
+{
+	if (sbm_pool_lock == NULL) {
+		return NULL;
+	}
+	IOLockLock(sbm_pool_lock);
+	void *mem = mali_pool_take(&sbm_pool, pages);
+	IOLockUnlock(sbm_pool_lock);
+	return (IOMemoryDescriptor *)mem;
+}
+
+static void
+sbm_pool_start(void)
+{
+	uint32_t mb = 64;
+	(void)PE_parse_boot_argn("sbm_pool_mb", &mb, sizeof(mb));
+	sbm_pool.cap = (uint64_t)(mb < 512 ? mb : 512) << 8;
+	sbm_pool_rest = thread_call_allocate_with_options(sbm_pool_rested, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+	if (sbm_pool.cap != 0 && sbm_pool_rest != NULL) {
+		sbm_pool_lock = IOLockAlloc();                  /* (without it there is no pool) */
+	}
+}
+
+/* boot-arg sbm_own=0: a client's "wait until idle" waits for every client's chains, as before (SBM_WAIT_IDLE below) */
+static uint32_t sbm_own = 1;
+
 static uint64_t sbm_cap_pages, sbm_client_cap_pages;   /* in 4 KiB pages; 0 = no cap */
 static uint64_t sbm_refused, sbm_refused_bytes;
 
@@ -396,6 +505,7 @@ class StarbiteMaliUserClient : public IOUserClient {
 	sbm_bo *fBos = NULL;            /* handle h is fBos[h - 1] */
 	uint32_t fCount = 0;
 	bool fAsync = false;
+	uint64_t fLastSeq = 0;                  /* the last chain this client queued (0: none by number) */
 	uint64_t fBufferPages = 0;              /* buffers of its own (CREATE_BO), 4 KiB pages: for the per-client cap */
 	void markBOs(uint64_t list, uint32_t count, uint64_t seq);
 
@@ -616,19 +726,10 @@ StarbiteMaliUserClient::closeBO(sbm_bo *bo)
 	if ((bo->surface != 0 || bo->host) && bo->mem != NULL) {
 		bo->mem->complete();
 	} else if (bo->mem != NULL) {
-		/*
-		 * A buffer of ours was write-combined: its pages keep that attribute when freed
-		 * (kernel-object pages are not reset by vm_page_free), and came back as Normal-NC
-		 * heap in some task, where atomics take an external abort. Default them first.
-		 */
-		IOByteCount length = bo->mem->getLength();
-		for (IOByteCount offset = 0; offset < length; offset += PAGE_SIZE) {
-			IOByteCount len = 0;
-			addr64_t pa = bo->mem->getPhysicalSegment(offset, &len, kIOMemoryMapperNone);
-			if (pa != 0) {
-				pmap_set_cache_attributes((ppnum_t)atop_64(pa), 0);
-			}
+		if (!sbm_pool_put(bo->mem, bo->pages)) {
+			sbm_mem_free(bo->mem);
 		}
+		bo->mem = NULL;
 	}
 	OSSafeReleaseNULL(bo->mem);
 	bo->va = 0;
@@ -688,12 +789,16 @@ StarbiteMaliUserClient::createBO(sbm_create_bo *a)
 		return kIOReturnNoSpace;
 	}
 
-	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
-	    (vm_size_t)round_page(bytes), page_size);
+	IOMemoryDescriptor *mem = sbm_pool_take(pages);
+	const bool reused = mem != NULL;
+	if (mem == NULL && (mem = sbm_mem_new(bytes)) == NULL && sbm_pool_drain(0)) {
+		mem = sbm_mem_new(bytes);
+	}
 	uint64_t *pa = (uint64_t *)IOMallocData((vm_size_t)pages * sizeof(uint64_t));
 	if (mem == NULL || pa == NULL) {
-		OSSafeReleaseNULL(mem);
+		if (mem != NULL) {
+			sbm_mem_free(mem);
+		}
 		if (pa) {
 			IOFreeData(pa, (vm_size_t)pages * sizeof(uint64_t));
 		}
@@ -703,8 +808,10 @@ StarbiteMaliUserClient::createBO(sbm_create_bo *a)
 	}
 	/* Out of the CPU caches by physical address, then zeroed write-combined:
 	 * no dirty line can later be evicted over what the GPU wrote. */
-	mem->performOperation(kIOMemoryIncoherentIOFlush, 0, mem->getLength());
-	bzero(mem->getBytesNoCopy(), (size_t)bytes);
+	if (!reused) {                                  /* (one of the pool's never had a cached mapping) */
+		mem->performOperation(kIOMemoryIncoherentIOFlush, 0, mem->getLength());
+	}
+	bzero(OSDynamicCast(IOBufferMemoryDescriptor, mem)->getBytesNoCopy(), (size_t)bytes);
 	bool ok = true;
 	for (uint32_t i = 0; i < pages && ok; i++) {
 		IOByteCount len = 0;
@@ -714,7 +821,7 @@ StarbiteMaliUserClient::createBO(sbm_create_bo *a)
 	ok = ok && starlte_gpu_user_map(va, pa, pages);
 	IOFreeData(pa, (vm_size_t)pages * sizeof(uint64_t));
 	if (!ok) {
-		mem->release();
+		sbm_mem_free(mem);
 		sbm_va_free(va, bytes);
 		IOLockLock(fLock);
 		return kIOReturnVMError;
@@ -735,15 +842,7 @@ StarbiteMaliUserClient::createBO(sbm_create_bo *a)
 	if (handle == 0) {
 		starlte_gpu_user_unmap(va, pages);
 		sbm_va_free(va, bytes);
-		IOByteCount length = mem->getLength();
-		for (IOByteCount offset = 0; offset < length; offset += PAGE_SIZE) {
-			IOByteCount len = 0;
-			addr64_t paddr = mem->getPhysicalSegment(offset, &len, kIOMemoryMapperNone);
-			if (paddr != 0) {
-				pmap_set_cache_attributes((ppnum_t)atop_64(paddr), 0);
-			}
-		}
-		mem->release();
+		sbm_mem_free(mem);
 		return isInactive() ? kIOReturnNotOpen : kIOReturnNoResources;
 	}
 	fBos[handle - 1] = (sbm_bo){ .mem = mem, .map = NULL, .va = va, .pages = pages };
@@ -1008,7 +1107,13 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
 	 * (the render thread's next submit while a completion thread waits on a fence) would wait with them.
 	 */
 	if (selector == SBM_WAIT_IDLE) {
-		return starlte_gpu_user_wait_seq(0, u.timeout != 0) == 0 ? kIOReturnSuccess : kIOReturnTimeout;
+		/*
+		 * The chains run one at a time in the order they were queued, whoever's they are: once this client's last one is
+		 * done, all it can have asked for is. Waiting for the other clients' behind it told an app its frame was ready up
+		 * to a compositor's frame late. (A client that has queued none by number waits for all, as before.)
+		 */
+		uint64_t own = sbm_own != 0 ? os_atomic_load(&fLastSeq, acquire) : 0;
+		return starlte_gpu_user_wait_seq(own, u.timeout != 0) == 0 ? kIOReturnSuccess : kIOReturnTimeout;
 	}
 	if (selector == SBM_WAIT_SEQ) {
 		int waited = starlte_gpu_user_wait_seq_for(u.waitseq.seq, u.waitseq.timeout_ns > 0 ? (uint64_t)u.waitseq.timeout_ns : 0,
@@ -1059,6 +1164,7 @@ StarbiteMaliUserClient::dispatchMethod(uint32_t selector, IOExternalMethodArgume
 		if (fAsync) {
 			err = starlte_gpu_user_submit2(u.submit.jc, u.submit.requirements, true, &seq);
 			if (seq != 0) {
+				os_atomic_store(&fLastSeq, seq, release);
 				markBOs(u.submit.bo_handles, u.submit.bo_handle_count, seq);
 			}
 		} else {
@@ -1355,6 +1461,8 @@ starbite_mali_publish(void)
 	sbm_cap_init();
 	IOLog("STARLTE GPU: StarbiteMali async submits %s (sweetspeed&64)\n", sbm_async_ok ? "allowed" : "off");
 	sbm_va_lock = IOLockAlloc();
+	sbm_pool_start();
+	(void)PE_parse_boot_argn("sbm_own", &sbm_own, sizeof(sbm_own));
 	(void)PE_parse_boot_argn("sbm_va_quar_ms", &sbm_va_quar_ms, sizeof(sbm_va_quar_ms));
 	StarbiteMali *service = OSTypeAlloc(StarbiteMali);
 	IOService *provider = IOService::getResourceService();
