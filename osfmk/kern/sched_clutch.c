@@ -1994,6 +1994,21 @@ sched_clutch_bucket_group_cpu_pending_adjust(
 	return cpu_used_adjusted;
 }
 
+#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_HEROLTE)
+/*
+ * (Scion) A thread group that never blocks is not forgotten.
+ *
+ * The ageout above can only lower cpu_used in proportion to cpu_blocked. A group that uses the CPU without blocking loses its
+ * cpu_blocked: a tenth is kept with every half second used, so after 3 seconds a few ticks are left or none. From then on the
+ * ageout ends at a score of 0 (nothing left) or 8 (rounding), however long the group waits, and every group with a point more
+ * goes first. While there are more of those than CPUs the group does not run at all: during iOS's start daemons stood in the
+ * run queue for 20 minutes without one instruction.
+ * So a group that waited an interval has blocked for at least a hundredth of the history kept (5 ms). With that, one interval
+ * is worth one point for it too. clutch_pending_floor=0 leaves the scheduler as it was. Test: tools/tests/scion_clutch/run.sh
+ */
+static TUNABLE(bool, clutch_pending_floor, "clutch_pending_floor", true);
+#endif
+
 /*
  * sched_clutch_bucket_group_cpu_adjust()
  *
@@ -2024,6 +2039,11 @@ sched_clutch_bucket_group_cpu_adjust(
 		        cpu_used = cpu_used / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
 		        cpu_blocked = cpu_blocked / SCHED_CLUTCH_BUCKET_GROUP_ADJUST_RATIO;
 		}
+#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_HEROLTE)
+		if (pending_intervals != 0 && clutch_pending_floor) {
+		        cpu_blocked = MAX(cpu_blocked, (clutch_cpu_data_t)(sched_clutch_bucket_group_adjust_threshold / 100));
+		}
+#endif
 		/* Use the shift passed in to ageout the CPU usage */
 		cpu_used = (clutch_cpu_data_t)sched_clutch_bucket_group_cpu_pending_adjust(cpu_used, cpu_blocked, pending_intervals);
 		new_cpu_data.cpu_data.scbcd_cpu_used = cpu_used;
