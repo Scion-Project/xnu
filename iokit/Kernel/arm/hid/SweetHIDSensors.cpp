@@ -17,6 +17,8 @@
  *   0x40  the magnetometer's (0xFF00/0x0A, type 21, uT)
  *   0x80  the barometer's (HID sensor page 0x20, usage 0x31, type 37, hPa): which service iOS 27 reads the pressure
  *         from is not known; this one is a guess to be checked on a phone
+ *   0x100 the light's service as it was before 25 December 2026: without the properties CoreBrightness reads, no answer
+ *         to copyMatchingEvent and no reading given again (below)
  *
  * The environment sensors follow hakios.shub_hid.h (shared with scion-kernel, which tests it against what the hub
  * logged): a reading that is not one (out of the sensor's range, or a value the hub never gives) is sent as nothing, and
@@ -24,7 +26,9 @@
  * The light and the proximity are sent whether or not a client asked for reports (CoreBrightness and backboardd read
  * them so on an iPhone, iOS 16.5's userland/src/inject.c sent them so): the light on a change of more than 5 % or 2 lux
  * or once a second, the proximity on a change. The magnetometer and the barometer wait for "ReportInterval" (or 4), as
- * the motion sensors do. The hub reads light, proximity and pressure every 200 ms, the magnetometer every 20 ms.
+ * the motion sensors do. CoreBrightness takes the light sensor by its properties (SweetHIDAmbientLight::start), asks for
+ * the last event by copyMatchingEvent, and settles on a level from readings that keep coming: when the hub has none for a
+ * steady light, the last is given again once a second, for a minute at most (hakios.ssp_light.h). The hub reads light, proximity and pressure every 200 ms, the magnetometer every 20 ms.
  *
  * Units and axes. The hub gives Android's frame, which is iOS's (x to the right of the screen, y to its top, z out of
  * it) with the accelerometer's sign turned: lying face up Android reads +1 g on z, iOS -1 g. An accelerometer count is
@@ -67,6 +71,7 @@ extern "C" {
 #define SENSORS_PROXIMITY       0x20u
 #define SENSORS_COMPASS         0x40u
 #define SENSORS_BAROMETER       0x80u
+#define SENSORS_LIGHT_PLAIN     0x100u
 
 #define PAGE_APPLE_VENDOR       0xFF00
 #define USAGE_ACCELEROMETER     3
@@ -201,12 +206,17 @@ class SweetHIDAmbientLight : public SweetHIDEnvironment {
 	OSDeclareDefaultStructors(SweetHIDAmbientLight);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual IOHIDEvent *copyMatchingEvent(OSDictionary *matching) APPLE_KEXT_OVERRIDE;
+	void light(const struct hakios_sensor_sample *s);
+	void quiet(uint64_t time);
 protected:
 	virtual int judge(const struct hakios_sensor_sample *s, uint64_t now_us, IOHIDEvent **event) APPLE_KEXT_OVERRIDE;
 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return SHUB_HID_USAGE_AMBIENT_LIGHT; }
 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 5; }
 	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 200000; }
 	struct shub_hid_als fAls;
+	struct shub_hid_als_quiet fQuiet;       /* these two: the hub's thread only */
+	struct hakios_sensor_sample fReading;
 };
 OSDefineMetaClassAndStructors(SweetHIDAmbientLight, SweetHIDEnvironment);
 
@@ -259,12 +269,15 @@ static SweetHIDBarometer *gBarometer;
 static void
 sensors_tap(const struct hakios_sensor_sample *s)
 {
+	if (s->type != HAKIOS_SENSOR_LIGHT && gLight != NULL) {
+		gLight->quiet(s->time);
+	}
 	if (s->type == HAKIOS_SENSOR_ACCEL && gAccelerometer != NULL) {
 		gAccelerometer->sample(s);
 	} else if (s->type == HAKIOS_SENSOR_GYRO && gGyroscope != NULL) {
 		gGyroscope->sample(s);
 	} else if (s->type == HAKIOS_SENSOR_LIGHT && gLight != NULL) {
-		gLight->reading(s);
+		gLight->light(s);
 	} else if (s->type == HAKIOS_SENSOR_PROXIMITY && gProximity != NULL) {
 		gProximity->reading(s);
 	} else if (s->type == HAKIOS_SENSOR_MAG && gCompass != NULL) {
@@ -494,11 +507,70 @@ SweetHIDAmbientLight::start(IOService *provider)
 	if (!startEnvironment(provider, SENSORS_LIGHT, "ambient light sensor", kIOHIDEventTypeAmbientLightSensor, false)) {
 		return false;
 	}
+	if (!(fMask & SENSORS_LIGHT_PLAIN)) {
+		/*
+		 * What CoreBrightness reads of a light sensor before it follows it; the names and values, and what each is for,
+		 * from UniXNU's QcomQshSensors (QcomQshAlsHidCore.h, BSD-2-Clause-Patent; read for the facts): a front sensor at the
+		 * top, of a type it asks for the last event when the display wakes and whose light has no colour channels, and the
+		 * integration times it would take by itself (microseconds).
+		 */
+		static const struct {
+			const char *key;
+			uint32_t value;
+		} properties[] = {
+			{ "Placement", 1 }, { "Orientation", 1 }, { "SensorLocation", 0x101 }, { "ALSSensorType", 8 },
+			{ "ALSFastIntegrationTime", 100000 }, { "ALSSuperFastIntegrationTime", 99000 },
+			{ "ALSSlowIntegrationTime", 250000 }, { "SensorPropertySupported", 1 },
+		};
+
+		setProperty("HIDServiceSupport", kOSBooleanTrue);
+		for (const auto &p : properties) {
+			setProperty(p.key, (unsigned long long)p.value, 32);
+		}
+	}
 	gLight = this;
 	hakios_ssp_tap(sensors_tap);
 	registerService();
 	IOLog("SWEET HID: ambient light sensor registered (page 0xff00 usage 4; shub_hid=%#x)\n", fMask);
 	return true;
+}
+
+/* the last event again, for a client that says which type it wants (CoreBrightness) */
+IOHIDEvent *
+SweetHIDAmbientLight::copyMatchingEvent(OSDictionary *matching)
+{
+	OSNumber *type = matching != NULL ? OSDynamicCast(OSNumber, matching->getObject("EventType")) : NULL;
+
+	if ((fMask & SENSORS_LIGHT_PLAIN) || (type != NULL && type->unsigned32BitValue() != kIOHIDEventTypeAmbientLightSensor)) {
+		return NULL;
+	}
+	return copyEvent(kIOHIDEventTypeAmbientLightSensor);
+}
+
+/* the hub's thread: its own reading, kept for quiet() */
+void
+SweetHIDAmbientLight::light(const struct hakios_sensor_sample *s)
+{
+	uint32_t lux;
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(s->time, &ns);
+	fReading = *s;
+	shub_hid_als_read(&fQuiet, shub_hid_lux(s->v[0], &lux), ns / 1000);
+	reading(s);
+}
+
+/* the hub's thread, at another sensor's sample: the hub is alive, and has had nothing new of the light for a second */
+void
+SweetHIDAmbientLight::quiet(uint64_t time)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(time, &ns);
+	if (!(fMask & SENSORS_LIGHT_PLAIN) && shub_hid_als_again(&fQuiet, ns / 1000)) {
+		fReading.time = time;
+		reading(&fReading);
+	}
 }
 
 int
