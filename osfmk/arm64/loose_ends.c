@@ -69,9 +69,31 @@
 #define BCOPY_PHYS_SRC_IS_USER(flags) (((flags) & (cppvPsrc | cppvKmap)) == 0)
 #define BCOPY_PHYS_DST_IS_USER(flags) (((flags) & (cppvPsnk | cppvKmap)) == 0)
 
+#define BCOPY_PHYS_WINDOW_TRIES 8       /* a page brought in may be taken again before the copy gets to it */
+
+/*
+ * The user's end of a copy through a window, brought in: vm_fault() does nothing with preemption off, as it is while a window
+ * is in use, so a page that is not there yet fails the copy. A piece is at most a page long: its two ends are all its
+ * pages. For a copy to the user the ends are written too; the copy writes them again.
+ */
+static bool
+bcopy_phys_bring_in(user_addr_t at, vm_size_t count, bool write)
+{
+	const user_addr_t ends[2] = { at, at + count - 1 };
+	char c;
+
+	for (unsigned int i = 0; i < 2; i++) {
+		if (copyin(ends[i], &c, 1) != 0 || (write && copyout(&c, ends[i], 1) != 0)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static kern_return_t
 bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
 {
+	unsigned int    window_tries = 0;
 	unsigned int    src_index;
 	unsigned int    dst_index;
 	vm_offset_t     src_offset;
@@ -243,7 +265,14 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
 		}
 		if (use_copy_window_src || use_copy_window_dst) {
 			mp_enable_preemption();
+			if (res != KERN_SUCCESS && get_preemption_level() == 0 && window_tries++ < BCOPY_PHYS_WINDOW_TRIES &&
+			    ((BCOPY_PHYS_SRC_IS_USER(flags) && bcopy_phys_bring_in((user_addr_t)src, count, false)) ||
+			    (BCOPY_PHYS_DST_IS_USER(flags) && bcopy_phys_bring_in((user_addr_t)dst, count, true)))) {
+				res = KERN_SUCCESS;
+				continue;       /* the same piece again */
+			}
 		}
+		window_tries = 0;
 
 		src += count;
 		dst += count;
