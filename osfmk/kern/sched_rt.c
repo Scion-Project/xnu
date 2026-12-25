@@ -89,7 +89,9 @@ sched_realtime_timebase_init(void)
 	/* smallest rt computation (50 us) */
 	clock_interval_to_absolutetime_interval(50, NSEC_PER_USEC, &abstime);
 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
-	min_rt_quantum = (uint32_t)abstime;
+	/* A program built for an iPhone's 24 MHz clock may ask for its 50 us as 1200 ticks: less than 50 us on a clock that runs
+	 * faster (26 and 24.576 MHz here), and thread_policy_set() refused it. */
+	min_rt_quantum = MIN((uint32_t)abstime, 1200);
 
 	/* maximum rt computation (50 ms) */
 	clock_interval_to_absolutetime_interval(

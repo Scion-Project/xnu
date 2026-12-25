@@ -907,7 +907,8 @@ SweetHIDTouch::trackpadTouch(int finger, bool down, int x, int y)
 	}
 	IOLockUnlock(fLock);
 	if (what) {
-		IOLog("SWEET HID: touch %s (finger %d) at %d,%d -> %d,%d travel %d\n", what, finger, x, y, lx, ly, st.travel);
+		/* never where: on the lock screen's keypad and the keyboard that is what was typed */
+		IOLog("SWEET HID: touch %s (finger %d) travel %d\n", what, finger, st.travel);
 	}
 	for (int i = 0; i < 2; i++) {
 		if (events[i]) {
@@ -1123,7 +1124,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 	IOLockUnlock(fLock);
 
 	if (was != down) {
-		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+		IOLog("SWEET HID: touch %d %s%s\n", finger, down ? "down" : "up",
 		    fEdge[finger] ? " edge" : "");
 	}
 	dispatchEvent(collection);
