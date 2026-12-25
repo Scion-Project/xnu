@@ -13,7 +13,8 @@
  *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
  *   sel 35  create mach port: scalars [id, options], scalar out [port name]
  *   traps   0/1 use count +/- (id, category), 2 lock / 3 unlock
- *           (id, options, &seed), 4/5 release (id), iOS 27: 8 take away all
+ *           (id, options, &seed), 4/5 release (id) in two steps
+ *           (hakios.sweetsurf_ref.h), iOS 27: 8 take away all
  *           attachments (id, a pointer nobody reads), 9 those of a mask (id, mask)
  *
  * The lock result tells the library where the surface lives in the
@@ -41,6 +42,7 @@
 #include "hakios.sweetsurf_format.h"
 #include "hakios.sweetsurf_attach.h"
 #include "hakios.sweetsurf_extend.h"
+#include "hakios.sweetsurf_ref.h"
 #include "hakios.sweetsurf_use.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -510,7 +512,7 @@ sweet_surface_create_dim(void)
 	return m;
 }
 
-/* sweetsurfbook=N: use counts, attachments taken away, extended pixels (hakios.sweetsurf_use.h); read once */
+/* sweetsurfbook=N: use counts, attachments taken away, extended pixels, release in two steps (hakios.sweetsurf_use.h); read once */
 static uint32_t
 sweet_surface_book(void)
 {
@@ -650,7 +652,7 @@ public:
 	SweetSurface *surface;
 	IOMemoryMap  *data;
 	IOMemoryMap  *state;
-	uint32_t      count;
+	struct ssr_ref clients;                 /* the task's clients of it (hakios.sweetsurf_ref.h) */
 	uint32_t      uses[SSU_CATEGORIES];     /* the client's use counts, part of those in the state page */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
@@ -727,6 +729,9 @@ class IOSurfaceRootUserClient : public IOUserClient {
 	char     fName[20];
 
 	SweetSurfaceRef *findRef(uint32_t id, unsigned int *index);
+	SweetSurfaceRef *findGoing(uint32_t id, unsigned int *index);
+	bool limitGoing(void);
+	void undoRef(SweetSurfaceRef *ref);
 	IOReturn addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool *existing);
 	IOReturn returnSurface(SweetSurface *s, IOExternalMethodArguments *args);
 	IOReturn create(IOExternalMethodArguments *args);
@@ -749,6 +754,7 @@ public:
 	IOReturn trapUnuse(void *id, void *category, void *, void *, void *, void *);
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+	IOReturn trapDetach(void *id, void *, void *, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
 	IOReturn clearAttachments(uint32_t id, uint64_t mask);
 	IOReturn trapClearAll(void *id, void *, void *, void *, void *, void *);
@@ -833,7 +839,7 @@ IOSurfaceRootUserClient::census(uint32_t counts[4])
 		counts[0]++;
 		counts[1] += ref->surface->allocSize >> 10;
 		counts[2] += ref->surface->mfcFrame ? 1 : 0;
-		counts[3] += ref->count > 1 ? 1 : 0;
+		counts[3] += ref->clients.count > 1 ? 1 : 0;
 	}
 	IOLockUnlock(fLock);
 }
@@ -879,13 +885,13 @@ IOSurfaceRootUserClient::clientClose(void)
 	return kIOReturnSuccess;
 }
 
-/* Lock held. */
+/* This task's mapping of the surface, one that is not on its way out. Lock held. */
 SweetSurfaceRef *
 IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
 {
 	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
 		SweetSurfaceRef *ref = (SweetSurfaceRef *)fRefs->getObject(i);
-		if (ref->surface->id == id) {
+		if (ref->surface->id == id && ssr_live(&ref->clients)) {
 			if (index != NULL) {
 				*index = i;
 			}
@@ -895,9 +901,67 @@ IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
 	return NULL;
 }
 
+/* The mapping a trap 5 is about: one on its way out before any other, the oldest first. Lock held. */
+SweetSurfaceRef *
+IOSurfaceRootUserClient::findGoing(uint32_t id, unsigned int *index)
+{
+	SweetSurfaceRef *best = NULL;
+	int suits = 0;
+
+	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
+		SweetSurfaceRef *ref = (SweetSurfaceRef *)fRefs->getObject(i);
+		if (ref->surface->id == id && ssr_suits_finish(&ref->clients) > suits) {
+			suits = ssr_suits_finish(&ref->clients);
+			best = ref;
+			*index = i;
+		}
+	}
+	return best;
+}
+
+/* More than SSR_GOING_MAX clients wait for their trap 5: the oldest one goes now. Lock held. */
+bool
+IOSurfaceRootUserClient::limitGoing(void)
+{
+	unsigned int oldest = 0;
+	uint32_t going = 0;
+
+	for (unsigned int i = fRefs->getCount(); i-- > 0;) {
+		SweetSurfaceRef *ref = (SweetSurfaceRef *)fRefs->getObject(i);
+		if (ref->clients.going != 0) {
+			going += ref->clients.going;
+			oldest = i;
+		}
+	}
+	if (going <= SSR_GOING_MAX) {
+		return false;
+	}
+	if (ssr_finish(&((SweetSurfaceRef *)fRefs->getObject(oldest))->clients)) {
+		fRefs->removeObject(oldest);
+	}
+	return true;
+}
+
+/* The task never learns of the client addRef counted for it. */
+void
+IOSurfaceRootUserClient::undoRef(SweetSurfaceRef *ref)
+{
+	IOLockLock(fLock);
+	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
+		if (fRefs->getObject(i) == ref) {
+			if (ssr_drop(&ref->clients)) {
+				fRefs->removeObject(i);
+			}
+			break;
+		}
+	}
+	IOLockUnlock(fLock);
+}
+
 /*
  * Count one more create/lookup of s by this client, mapping it into the
- * task the first time. Takes over the caller's user count on s.
+ * task the first time. Takes over the caller's user count on s. *refOut is
+ * retained: another thread may let the surface go before the caller is done.
  *
  * A lookup of a surface this client already has maps nothing and counts
  * nothing (*existing): IOSurface.framework then gets base address -1 in the
@@ -913,6 +977,7 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool 
 	IOLockLock(fLock);
 	SweetSurfaceRef *ref = findRef(s->id, NULL);
 	if (ref != NULL && ref->surface == s) {
+		ref->retain();
 		IOLockUnlock(fLock);
 		sweet_surface_put(s);
 		*refOut = ref;
@@ -929,7 +994,7 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool 
 	}
 	s->retain();
 	ref->surface = s;
-	ref->count = 1;
+	ref->clients = (struct ssr_ref){ 1, 0 };
 	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
 	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
 	if (ref->data == NULL || ref->state == NULL) {
@@ -940,7 +1005,8 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool 
 	SweetSurfaceRef *raced = findRef(s->id, NULL);
 	if (raced != NULL && raced->surface == s) {
 		/* Another thread mapped it meanwhile: count there, drop ours. */
-		raced->count++;
+		raced->clients.count++;
+		raced->retain();
 		IOLockUnlock(fLock);
 		ref->release();
 		*refOut = raced;
@@ -948,8 +1014,7 @@ IOSurfaceRootUserClient::addRef(SweetSurface *s, SweetSurfaceRef **refOut, bool 
 	}
 	fRefs->setObject(ref);
 	IOLockUnlock(fLock);
-	ref->release();         /* fRefs holds it */
-	*refOut = ref;
+	*refOut = ref;          /* fRefs holds it too */
 	return kIOReturnSuccess;
 }
 
@@ -1102,8 +1167,9 @@ IOSurfaceRootUserClient::returnSurface(SweetSurface *s, IOExternalMethodArgument
 	}
 	if (ret != kIOReturnSuccess && !existing) {
 		/* The caller never learns the id: undo this create/lookup. */
-		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
+		undoRef(ref);
 	}
+	ref->release();
 	return ret;
 }
 
@@ -1761,6 +1827,30 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
 	return ret;
 }
 
+/*
+ * iOS 27.2 lets a surface go with trap 4 as its client leaves the framework's table, under the framework's lock, and trap 5 as the
+ * client goes, outside it (hakios.sweetsurf_ref.h). Without SSU_BOOK_RELEASE each takes a count.
+ */
+IOReturn
+IOSurfaceRootUserClient::trapDetach(void *id, void *, void *, void *, void *, void *)
+{
+	if ((sweet_surface_book() & SSU_BOOK_RELEASE) == 0) {
+		return trapRelease(id, NULL, NULL, NULL, NULL, NULL);
+	}
+	bool limited = false;
+	IOLockLock(fLock);
+	SweetSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, NULL);
+	if (ref != NULL) {
+		ssr_detach(&ref->clients);
+		limited = limitGoing();
+	}
+	IOLockUnlock(fLock);
+	if (limited) {
+		sweet_surf_log_once("trap 4 without its trap 5:", kSweetSurfaceTrapRelease);
+	}
+	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
 IOReturn
 IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
 {
@@ -1774,8 +1864,8 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
 		}
 	}
 	IOLockLock(fLock);
-	SweetSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index);
-	if (ref != NULL && --ref->count == 0) {
+	SweetSurfaceRef *ref = findGoing((uint32_t)(uintptr_t)id, &index);
+	if (ref != NULL && ssr_finish(&ref->clients)) {
 		fRefs->removeObject(index);     /* unmaps and drops the user count */
 	}
 	IOLockUnlock(fLock);
@@ -1874,7 +1964,7 @@ static IOExternalTrap sweet_surface_traps[] = {
 	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnuse },
 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
-	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
+	[kSweetSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDetach },
 	[kSweetSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
 	[kSweetSurfaceTrapClearAll]      = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapClearAll },
 	[kSweetSurfaceTrapClear]         = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapClear },
