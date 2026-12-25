@@ -93,6 +93,13 @@
 #define HCS_UTRLRDY     (1u << 1)
 #define CAP_64AS        (1u << 24)              /* 64-bit DMA addressing */
 
+/*
+ * What a read moves before it lets another thread have the disk, if one waits. There is one request at a time, a block a
+ * command (without ufsmulti=1), and a read ahead of BOUNCE_SIZE held up every page-in behind it for all its commands. A
+ * write is never parted: starlte_ufs_hold_for_handoff() may take the lock for good between two turns, and would leave
+ * half of it on the flash. (The turns: danstronics, on a Galaxy S9+, scion-kernel docs/star2lte-absorb.md.)
+ */
+#define READ_TURN       (64u * 1024u)
 #define PRDT_CHUNK      4096u                   /* Exynos PRDT_SET_SIZE(12) */
 #define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
 #define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
@@ -800,7 +807,7 @@ herolte_ufs_strategy(buf_t bp)
 		uint64_t pos = off + done;
 		uint64_t lba = pos / UFS_BLOCK;
 		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
-		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
+		uint32_t want = MIN(count - done, (rd ? READ_TURN : BOUNCE_SIZE) - skip);
 		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
 		void *bounce = (void *)(su.dma + DMA_BOUNCE);
 		if (rd) {
@@ -823,6 +830,10 @@ herolte_ufs_strategy(buf_t bp)
 		}
 		done += want;
 		buf_setresid(bp, count - done);
+		/* (nothing of this read is in the bounce buffer now: its bytes are out) */
+		if (rd && done < count) {
+			(void)lck_mtx_yield(&herolte_ufs_lock);
+		}
 	}
 	lck_mtx_unlock(&herolte_ufs_lock);
 	buf_unmap(bp);
