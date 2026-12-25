@@ -218,6 +218,12 @@ frame_uncache(const uint8_t *memory, uint32_t bytes)
 	__builtin_arm_dsb(15);
 }
 
+/* ---- the encoder ---- */
+
+static int block_ready(void);
+
+#include "hakios.mfc_enc.h"
+
 /* ---- the self-test (the streams, their units and CRCs: hakios.mfc_selftest.h; tags 100 to 105) ---- */
 
 #define TEST_FRAMES     (MFC_SESSION_MAX_DPB + 2)
@@ -422,6 +428,9 @@ codec_test(uint32_t codec)
 	if (codec_state[codec] != CODEC_UNTESTED) {
 		return codec_state[codec] == CODEC_RIGHT ? 0 : EBADMSG;
 	}
+	if (enc.tail != 0) {
+		return ENOMEM;          /* the test wants all of the sessions' memory, and a film being recorded has part of it */
+	}
 	e = self_test(codec, false);
 	if (e != 0 && e != ENOMEM) {
 		mfc_say("self-test: %s is NOT what ffmpeg decodes (errno %d): it is not offered to iOS\n", name, e);
@@ -543,14 +552,14 @@ dev_session_open(struct hakios_mfc27_open *o)
 		kfree_data(header, HEADER_MAX);
 		return e;
 	}
-	o->verdict = mfc_stream_verdict_zc(&probe, B.sessions_bytes, SCRATCH_ALLOWED);
+	o->verdict = mfc_stream_verdict_zc(&probe, sessions_left(), SCRATCH_ALLOWED);
 	if (o->verdict != MFC_TAKE) {
 		mfc_say("device: %s %ux%u, profile %u, level %u: %s\n", mfc_selftest_of(o->codec).name, probe.shown_width, probe.shown_height, probe.profile, probe.level,
 		    mfc_verdict_name((enum mfc_verdict)o->verdict));
 		kfree_data(header, HEADER_MAX);
 		return 0;               /* no session: the verdict says why, and the client leaves the stream to software */
 	}
-	e = mfc_session_open(&S, &io, o->codec, B.sessions, B.sessions_bytes, mfc_stream_buffer_bytes(&probe));
+	e = mfc_session_open(&S, &io, o->codec, B.sessions, sessions_left(), mfc_stream_buffer_bytes(&probe));
 	if (e == 0) {
 		/*
 		 * A client's session shows each picture at the call that decoded it (decoding order), as a VideoToolbox decoder
@@ -773,6 +782,7 @@ starlte_mfc_decoder_init(void)
 		return;
 	}
 	device = true;
+	enc_device();
 	mfc_say("/dev/hakios-mfc is there; the block is switched on, its firmware started and tested when it is first opened\n");
 }
 
