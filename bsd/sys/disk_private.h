@@ -104,6 +104,9 @@ typedef struct dk_apfs_wbc_range {
 
 #define DKIOCGETMAXSWAPWRITE           _IOR('d', 94, uint64_t)
 
+/* Scion: a disk whose writes stay in memory says how many bytes it still takes in places never written (sweet_hfs asks) */
+#define DKIOCGETROOM                   _IOR('d', 240, uint64_t)
+
 #endif /* KERNEL */
 
 #define _DKIOCSETSTATIC                       _IO('d', 84)

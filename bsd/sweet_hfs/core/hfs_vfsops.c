@@ -1291,6 +1291,10 @@ hfs_mountfs(struct vnode *devvp, struct mount *mp, struct hfs_mount_args *args,
 			hfsmp->hfs_flags |= HFS_FEATURE_BARRIER;
 	}
 
+	/* a disk that keeps its writes in memory has less room than the volume has free blocks */
+	uint64_t room;
+	hfsmp->hfs_has_room = VNOP_IOCTL(devvp, DKIOCGETROOM, (caddr_t)&room, 0, context) == 0;
+
 	/* 
 	 * See if the disk is a solid state device, too.  We need this to decide what to do about 
 	 * hotfiles.
