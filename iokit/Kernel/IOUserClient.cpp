@@ -2782,6 +2782,51 @@ sweet_iolog_dict(const char *name, const char *what, OSObject *dict, const char 
 	IOLog("IOK %s: %s %.240s -> %s\n", name, what, text, result);
 	OSSafeReleaseNULL(ser);
 }
+
+/*
+ * The window server (backboardd) asks for a graphics accelerator 300 times, 100 ms apart,
+ * before it draws anything: 30 seconds of every start on a phone without a GPU driver, and
+ * whoever asks it for the displays meanwhile gives up. It stops at once when the question
+ * fails. Without the class in this kernel no accelerator can come (there are no loadable
+ * drivers), so its second question is answered with an error instead of "none yet". Only that
+ * one: Metal asks the same, once and later, and takes an error for a broken system.
+ * sweetgpuwait=1 brings the wait back.
+ */
+static bool
+sweet_no_gpu_ever(OSDictionary *matching)
+{
+	static SInt32 asker, asked;
+	OSString *wanted = OSDynamicCast(OSString, matching->getObject(gIOProviderClassKey));
+	const OSSymbol *symbol;
+	const OSMetaClass *known;
+	uint32_t wait = 0;
+	SInt32 pid = proc_selfpid();
+	char name[32];
+
+	if (wanted == NULL || !wanted->isEqualTo("IOAcceleratorES")) {
+		return false;
+	}
+	proc_selfname(name, sizeof(name));
+	if (strcmp(name, "backboardd") != 0) {
+		return false;
+	}
+	if (asker != pid) {
+		asker = pid;                    /* a new backboardd: its first question */
+		asked = 0;
+	}
+	if (OSIncrementAtomic(&asked) != 1) {
+		return false;
+	}
+	symbol = OSSymbol::withCString("IOAcceleratorES");
+	known = OSMetaClass::getMetaClassWithName(symbol);
+	OSSafeReleaseNULL(symbol);
+	PE_parse_boot_argn("sweetgpuwait", &wait, sizeof(wait));
+	if (known != NULL || wait) {
+		return false;
+	}
+	IOLog("SWEET GPU: this kernel has no accelerator class: backboardd need not wait for one\n");
+	return true;
+}
 #endif
 
 kern_return_t
@@ -2807,6 +2852,12 @@ internal_io_service_get_matching_services(
 
 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		if (sweet_no_gpu_ever(dict)) {
+			obj->release();
+			return kIOReturnNoDevice;
+		}
+#endif
 #if defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_SWEET)
 		OSIterator *found = IOService::getMatchingServices( dict );
 #if defined(ARM64_BOARD_CONFIG_SWEET)
