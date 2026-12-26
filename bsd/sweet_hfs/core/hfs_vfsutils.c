@@ -2125,6 +2125,17 @@ hfs_freeblks(struct hfsmount * hfsmp, int wantreserve)
 		freeblks = MIN(freeblks, vfreeblks);
 #endif /* HFS_SPARSE_DEV */
 
+	/*
+	 * The same for a device that keeps its writes in memory: a new file then
+	 * gets ENOSPC, as on a full volume. A write refused by the device itself
+	 * would be the journal's, and the volume's end.
+	 */
+	uint64_t room;
+	if (hfsmp->hfs_has_room &&
+	    VNOP_IOCTL(hfsmp->hfs_devvp, DKIOCGETROOM, (caddr_t)&room, 0, vfs_context_kernel()) == 0) {
+		freeblks = (u_int32_t)MIN((u_int64_t)freeblks, room / hfsmp->blockSize);
+	}
+
 	return (freeblks);
 }
 

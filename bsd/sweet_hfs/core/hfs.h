@@ -395,6 +395,7 @@ typedef struct hfsmount {
 	u_int64_t      hfs_backingfs_maxblocks;
 #endif
 	size_t         hfs_max_inline_attrsize;
+	boolean_t      hfs_has_room;   /* the device answers DKIOCGETROOM: hfs_freeblks() asks it */
 
 	lck_mtx_t      hfs_mutex;      /* protects access to hfsmount data */
 
