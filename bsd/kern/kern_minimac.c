@@ -17,8 +17,10 @@
  *
  *   Sandbox  Every query (may this process look up that service?) is
  *            answered "allowed", and every request to apply a profile
- *            succeeds without applying anything. The one question with
- *            an answer of its own is which container a process is in.
+ *            succeeds without applying anything. Two questions have an
+ *            answer of their own: which container a process is in, and
+ *            the BlastDoor services' "am I sandboxed at all?" check
+ *            (sandbox_check(pid, NULL, 0)), which fatally requires a yes.
  */
 
 #include <sys/param.h>
@@ -203,6 +205,7 @@ SECURITY_READ_ONLY_LATE(static mac_policy_handle_t) miniamfi_handle;
  * the same way, down its own "no container" branch.
  */
 #define SANDBOX_SYSCALL_CONTAINER_PATH  4
+#define SANDBOX_SYSCALL_CHECK           2
 #define SANDBOX_CONTAINER_VARIABLE      "CFFIXED_USER_HOME="
 
 static int
@@ -293,6 +296,116 @@ minisandbox_container_path(user_addr_t arg)
 	return error;
 }
 
+/*
+ * The check call: user space's sandbox_check(pid, op, ...) arrives as
+ * __mac_syscall("Sandbox", 2, args), with args laid out like this (read out
+ * of the libsystem_sandbox disassembly -- sandbox_check's helper builds it;
+ * this layout was read from its instructions):
+ *
+ *   +0   pointer to the answer slot: the caller zeroes it and reads it back
+ *        after the syscall, so only the kernel can say anything there; zero
+ *        reads as "not sandboxed"
+ *   +8   the pid being checked, sign-extended to 64 bits
+ *   +16  the operation's name, NULL in the "am I sandboxed at all?" form
+ *   +24  the operation's code, 0 in that form
+ *   +32  the operation's data, 0 in that form
+ *   +40  filter flags
+ *
+ * The BlastDoor services ask exactly that no-op form about themselves as they
+ * start (MessagesBlastDoorService, IDSBlastDoorService) and hit a fatalError
+ * unless the answer is yes. There is no sandbox here to be part of, so they
+ * get one. Every other process, and every check with an operation of its own,
+ * is answered exactly as it was before this check existed: success with
+ * nothing written, the caller's zeroed slot reading as "no". Nothing here ever
+ * returns an error -- user space turns a failed syscall into -1 from
+ * sandbox_check and many callers read that as a denial -- so even a failed
+ * copyin or copyout falls back to that same untouched-slot "no".
+ */
+
+static const char *const minisandbox_blastdoor_names[] = {
+	"MessagesBlastDoorService",
+	"IDSBlastDoorService",
+};
+
+/*
+ * p_comm is the executable's name cut to MAXCOMLEN - 1 characters
+ * ("MessagesBlastDo", "IDSBlastDoorSer" -- where the cut falls depends on the
+ * name), so a name counts as one of these when it is a prefix of the full
+ * service name; eight characters is as short as a prefix can be and still be
+ * one of these rather than something else's beginning.
+ */
+static int
+minisandbox_is_blastdoor(const char *comm)
+{
+	size_t i, len = strlen(comm);
+
+	if (len < 8) {
+		return 0;
+	}
+	for (i = 0; i < sizeof(minisandbox_blastdoor_names) / sizeof(minisandbox_blastdoor_names[0]); i++) {
+		if (strncmp(comm, minisandbox_blastdoor_names[i], len) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* One log line per process name answered, the first time only, no other data. */
+#define MINISANDBOX_ANSWERED_SLOTS 8
+static char minisandbox_answered[MINISANDBOX_ANSWERED_SLOTS][MAXCOMLEN];
+static int minisandbox_answered_count;
+
+static int
+minisandbox_sandbox_check(user_addr_t arg)
+{
+	struct {
+		user_addr_t answer;   /* +0: the caller's slot for the verdict */
+		int64_t     pid;      /* +8: who is being checked */
+		user_addr_t op;       /* +16: operation name, NULL for the no-op form */
+		int         opcode;   /* +24: operation code, 0 for the no-op form */
+		uint64_t    data;     /* +32: operation data */
+		uint64_t    flags;    /* +40: filter flags */
+	} args;
+	proc_t p;
+	int i;
+	uint64_t verdict;
+
+	/*
+	 * Every exit below returns 0 -- the value this policy gave call 2 before the
+	 * check existed -- and the only difference from before is the copyout for a
+	 * BlastDoor target. An error would surface as -1 from sandbox_check in user
+	 * space, which many callers read as a denial, so nothing here may fail the
+	 * syscall: a failed copyin or copyout falls back to the untouched answer
+	 * slot, the same "no" the caller had before.
+	 */
+	if (copyin(arg, &args, sizeof(args)) != 0) {
+		return 0;
+	}
+	if (args.op != 0 || args.opcode != 0 || args.answer == 0) {
+		return 0; /* not the no-op form: untouched answer slot, as before */
+	}
+	p = proc_find((int)args.pid);
+	if (p == NULL) {
+		return 0;
+	}
+	verdict = minisandbox_is_blastdoor(p->p_comm) ? 1 : 0;
+	for (i = 0; i < minisandbox_answered_count; i++) {
+		if (strcmp(minisandbox_answered[i], p->p_comm) == 0) {
+			break;
+		}
+	}
+	if (i == minisandbox_answered_count && minisandbox_answered_count < MINISANDBOX_ANSWERED_SLOTS) {
+		strlcpy(minisandbox_answered[minisandbox_answered_count++], p->p_comm, MAXCOMLEN);
+		printf("minisandbox: sandbox_check said %s to %s (first answer)\n", verdict ? "yes" : "no",
+		    p->p_comm);
+	}
+	if (verdict != 0) {
+		(void)copyout(&verdict, args.answer, sizeof(verdict));
+	}
+	proc_rele(p);
+	return 0;
+}
+
 /* Which request numbers have been seen: one log line each, to learn what user space asks for. */
 static uint64_t minisandbox_seen;
 
@@ -306,6 +419,9 @@ minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	}
 	if (call == SANDBOX_SYSCALL_CONTAINER_PATH) {
 		return minisandbox_container_path(arg);
+	}
+	if (call == SANDBOX_SYSCALL_CHECK) {
+		return minisandbox_sandbox_check(arg);
 	}
 	return 0;
 }
