@@ -25,6 +25,42 @@ bool sweet_trace_match(const char *comm, int pid);      /* the process sweettrac
 /* bsd/kern/kern_sig.c */
 int sweet_exitlog_on(void);                     /* sweetspeed&32: log signals and process ends */
 
+/*
+ * How often a line may be printed: `first` times as they come, then SWEET_SAY_MINUTE times in a minute of uptime. A loop cannot
+ * fill the log, and what happens hours after the start is still in it.
+ */
+#define SWEET_SAY_MINUTE        20
+struct sweet_say {
+	int first;              /* set where it is declared; the rest starts at 0 */
+	int left;               /* of this minute */
+	int skipped;            /* since the last line */
+	uint64_t minute;        /* of `left`, from 1 */
+};
+/* secs: the uptime. -1: do not print it; else print it, and that many before it were not printed. Two callers at once may miscount. */
+static inline int
+sweet_say_at(struct sweet_say *s, uint64_t secs)
+{
+	int skipped;
+
+	if (s->first > 0) {
+		s->first--;
+		return 0;
+	}
+	if (s->minute != secs / 60 + 1) {
+		s->minute = secs / 60 + 1;
+		s->left = SWEET_SAY_MINUTE;
+	}
+	if (s->left <= 0) {
+		s->skipped++;
+		return -1;
+	}
+	s->left--;
+	skipped = s->skipped;
+	s->skipped = 0;
+	return skipped;
+}
+int sweet_say(struct sweet_say *s);             /* sweet_say_at() now */
+
 /* osfmk/kern/exception.c: the crash logger */
 void sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
 unsigned sweet_crash_frames(uint64_t *out, unsigned max, uint64_t *slide);
