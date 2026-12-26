@@ -12,6 +12,7 @@
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <pexpert/pexpert.h>
+#include "SweetBatteryPack.h"
 #if defined(ARM64_BOARD_CONFIG_HEROLTE)
 /* bsd/dev/herolte_battery.c: MAX77854 fuel gauge, read-only. */
 extern "C" int herolte_fg_init(void);
@@ -178,6 +179,9 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 		legacy->release();
 	}
 	updateStatus(); /* Flush PS properties and send 0xe0024100 on change. */
+	if (fTempMeasured) {
+		sweet_battery_pack(this, fTempCenti);
+	}
 	int mode = measured ? 1 : 0;
 	if (mode != fLastMode) {
 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
