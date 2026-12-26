@@ -25,6 +25,12 @@ static const char frankel_default_bootargs[] =
     /* the screen: the panel's own 1080x2424, no kernel text over it once iOS has drawn, lit unless Power turned it off */
     "sweetfb_native=1 sweetfb_noconsole=1 a5fb_keep_on=1 "
     /* the backlight service CoreBrightness needs before iOS turns the screen off at a lock */
-    "backlight=1";
+    "backlight=1 "
+    /*
+     * Two the S9's list has had all along. sweetfb_align=1: the display's DisplayPipePlaneBaseAlignment is a dictionary; as a
+     * plain number it ends mediaplaybackd at the start of every film (SweetFramebuffer.cpp). decmpfs_lz4=1: files compressed
+     * as type 16 can be read; without it the app switcher's saved pictures of apps are white.
+     */
+    "sweetfb_align=1 decmpfs_lz4=1";
 
 #endif /* _ARM_FRANKEL_BOOTARGS_H_ */
