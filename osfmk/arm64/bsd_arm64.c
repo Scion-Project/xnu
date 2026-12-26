@@ -306,7 +306,8 @@ mach_syscall(struct arm_saved_state *state)
 		/* failing traps of the traced process are always logged (capped) */
 		static int err_left = 3000;
 		bool failed = retval != KERN_SUCCESS && call_number != 31 /* mach_msg_trap */ &&
-		    call_number != 47 /* mach_msg2_trap: timeouts are routine */;
+		    call_number != 47 /* mach_msg2_trap: timeouts are routine */ &&
+		    !mach_trap_table[call_number].mach_trap_returns_port /* a port's name is no error */;
 		if (call_number == 31 || call_number == 47) {
 			/* but a send failure is not */
 			failed = (retval & 0xfff00000) == 0x10000000 && retval != 0x10004003;
