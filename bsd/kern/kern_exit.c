@@ -2143,10 +2143,18 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 
 #if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_FRANKEL)
 	{
-		/* how every process ends (boot-arg sweetspeed&32) */
-		static int eleft = 400;
-		if (eleft > 0 && p != initproc && sweet_exitlog_on()) {
-			eleft--;
+		/* how every process ends (boot-arg sweetspeed&32); after the first 400 only those that did not end well */
+		static struct sweet_say say = { .first = 400 };
+		int skipped = -1;
+
+		if (p != initproc && sweet_exitlog_on() && (rv != 0 || say.first > 0)) {
+			skipped = sweet_say(&say);
+		}
+
+		if (skipped > 0) {
+			printf("SWEET EXIT: %d more not printed\n", skipped);
+		}
+		if (skipped >= 0) {
 			char *d = exit_reason_get_string_desc(p->p_exit_reason);
 			printf("SWEET EXIT: %s[%d] signal %d exit %d reason ns %d code 0x%llx: %s\n", p->p_comm,
 			    proc_getpid(p), WTERMSIG(rv), WEXITSTATUS(rv),

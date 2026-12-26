@@ -1589,18 +1589,35 @@ sweet_exitlog_on(void)
 	return (sweet_speed_flags() & SWEET_SPEED_PROCLOG) != 0;
 }
 
+int
+sweet_say(struct sweet_say *s)
+{
+	clock_sec_t secs;
+	clock_usec_t micro;
+
+	clock_get_system_microtime(&secs, &micro);
+	return sweet_say_at(s, secs);
+}
+
 static void
 sweet_sig_note(proc_t from, proc_t to, int sig, const char *how, uint64_t ns, uint64_t code)
 {
-	static int left = 400;
-	if (left <= 0 || !sweet_exitlog_on()) {
+	static struct sweet_say say = { .first = 400 };
+	int skipped;
+
+	if (!sweet_exitlog_on()) {
 		return;
 	}
 	if (sig != SIGKILL && sig != SIGTERM && sig != SIGABRT && sig != SIGQUIT && sig != SIGHUP && sig != SIGINT &&
 	    sig != SIGSTOP && sig != SIGSEGV && sig != SIGBUS) {
 		return;
 	}
-	left--;
+	if ((skipped = sweet_say(&say)) < 0) {
+		return;
+	}
+	if (skipped != 0) {
+		printf("SWEET SIG: %d more not printed\n", skipped);
+	}
 	printf("SWEET SIG: %s[%d] -> %s[%d] sig %d by %s (ns %llu code %#llx)\n", from ? from->p_comm : "?",
 	    from ? proc_getpid(from) : -1, to ? to->p_comm : "?", to ? proc_getpid(to) : -1, sig, how, ns, code);
 }
