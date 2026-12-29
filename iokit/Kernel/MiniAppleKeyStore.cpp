@@ -80,6 +80,7 @@
 #include <sys/kauth.h>
 #include <IOKit/IOBSD.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 
 #include "MiniDrivers.h"
@@ -90,6 +91,7 @@ extern vnode_t proc_getexecutablevnode(proc_t);
 }
 
 #include "../../osfmk/minicrypto/mc_keywrap.h"
+#include "../../bsd/sys/hakios.keystore.h"
 #include "../../bsd/dev/hakios.drivers.h"       /* HAKIOS_DEVICE */
 
 enum {
@@ -507,6 +509,161 @@ noPasscode(HKRecord * r)
 	r->gracePeriod = grace;
 }
 
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * the fingerprint (lock held) */
+
+/*
+ * The Galaxy S9's fingerprint reader may unlock for the passcode, by iOS's own rules (docs/fingerprint-unlock.md). It is this port's
+ * convenience, not Apple's biometry, and nothing is told that it is. Only the reader's driver in this kernel says "it is the saved finger"
+ * (hakios.exynos_tee.c, from the answer of the phone's secure OS): no program can, there is no selector and no sysctl for it.
+ *
+ * What it costs: a lock normally wipes the roots of classes A, B and P. They cannot be had again without the passcode, so while a finger may
+ * unlock, a copy of them stays in the kernel's memory. It is wiped as soon as a finger may not: see fingerState().
+ *
+ * This tree adds one case of its own: a phone with no passcode at all, where the rules above say "there is nothing to unlock" and the reader
+ * is never asked. See fingerNoPasscodeMay(): the finger opens the screen there, and it releases no key, because with no passcode a lock never
+ * drops one.
+ */
+#define kFingerMisses           5u              /* touches of another finger in a row: then the passcode */
+#define kFingerIdle             (48ull * 3600 * NSEC_PER_SEC)   /* not unlocked for so long */
+#define kFingerPasscodeAge      (156ull * 3600 * NSEC_PER_SEC)  /* the passcode not entered for six and a half days ... */
+#define kFingerLately           (4ull * 3600 * NSEC_PER_SEC)    /* ... and no finger in the last four hours */
+#define kFingerNewAfter         (300ull * NSEC_PER_SEC)         /* a finger saved this soon after the passcode was entered is its owner's */
+
+/* the same numbers as enum finger_may in hakios.fptest.h */
+enum { kFingerMay, kFingerNotLocked, kFingerOff, kFingerNone, kFingerNoPasscode, kFingerFirst, kFingerNew, kFingerTooMany, kFingerTooLong, kFingerBusy };
+
+static struct {
+	bool     on;                            /* the switch in Settings */
+	bool     saved;                         /* there is a finger */
+	bool     trusted;                       /* the passcode was entered since it was saved, or just before */
+	bool     kept;                          /* the copy below holds what the last lock wiped */
+	uint32_t misses;
+	uint64_t passcodeAt, unlockAt;          /* 0: not in this boot */
+	bool     have[kHKTiers];
+	uint8_t  roots[kHKTiers][kHKRootSize];
+	void     (*kick)(void);                 /* the reader's driver: something changed */
+} gFinger;
+
+/* It goes on while the phone sleeps, and nothing sets it. */
+static uint64_t
+fingerClock(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+	return ns;
+}
+
+static void
+fingerWipe(void)
+{
+	mc_wipe(gFinger.roots, sizeof(gFinger.roots));
+	memset(gFinger.have, 0, sizeof(gFinger.have));
+	gFinger.kept = false;
+}
+
+/* May a finger unlock, were the device locked? */
+static int
+fingerRules(void)
+{
+	uint64_t now = fingerClock();
+
+	if (!gFinger.on) {
+		return kFingerOff;
+	}
+	if (!gFinger.saved) {
+		return kFingerNone;
+	}
+	if (!gKS.loaded || !gKS.record.hasPasscode) {
+		return kFingerNoPasscode;
+	}
+	if (gKS.damaged || !gKS.unlockedOnce || gFinger.passcodeAt == 0) {
+		return kFingerFirst;
+	}
+	if (!gFinger.trusted) {
+		return kFingerNew;
+	}
+	if (gFinger.misses >= kFingerMisses || secondsBlocked() > 0) {
+		return kFingerTooMany;
+	}
+	if (now - gFinger.unlockAt > kFingerIdle || (now - gFinger.passcodeAt > kFingerPasscodeAge && now - gFinger.unlockAt > kFingerLately)) {
+		return kFingerTooLong;
+	}
+	return kFingerMay;
+}
+
+/*
+ * HakiOS's own case, and no iPhone has it: a phone with no passcode, where iOS's rules above answer "there is nothing to unlock" and the
+ * reader is never asked. Here the saved finger opens the screen all the same, because it is the one thing that costs nothing: with no
+ * passcode a lock never wipes anything (dropLockedRoots() leaves the bag alone, kAKSLockDevice does not lock), so what it opens is opened by
+ * the keys being where they already are. It is refused the moment a passcode is set, or a tier is missing, or the bag is damaged: then the
+ * rules above are the whole law, and a finger only ever unlocks by the passcode's leave.
+ */
+static bool
+fingerNoPasscodeMay(void)
+{
+	static const int tiers[] = { kTierA, kTierB, kTierC };        /* what a lock would wipe were there a passcode; P is not made without one */
+
+	if (gKS.record.hasPasscode || gKS.damaged || gFinger.misses >= kFingerMisses) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(tiers) / sizeof(tiers[0]); i++) {
+		if (!gKS.have[tiers[i]]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* And now? What may not be used is not kept either. */
+static int
+fingerState(void)
+{
+	int may = fingerRules();
+
+	if (may == kFingerNoPasscode && fingerNoPasscodeMay()) {
+		return gKS.locked ? kFingerMay : kFingerNotLocked;      /* nothing was kept, and nothing is to keep */
+	}
+	if (may != kFingerMay) {
+		fingerWipe();
+		return may;
+	}
+	if (!gKS.locked) {
+		return kFingerNotLocked;
+	}
+	if (!gFinger.kept) {
+		return kFingerFirst;                    /* the lock came before all this was allowed */
+	}
+	return gKS.kdfBusy ? kFingerBusy : kFingerMay;
+}
+
+/* A lock, before the roots are wiped. */
+static void
+fingerLocked(void)
+{
+	fingerWipe();
+	if (fingerRules() == kFingerMay) {
+		memcpy(gFinger.roots, gKS.roots, sizeof(gFinger.roots));
+		memcpy(gFinger.have, gKS.have, sizeof(gFinger.have));
+		mc_wipe(gFinger.roots[kTierC], kHKRootSize);    /* it stays where it is */
+		gFinger.have[kTierC] = false;
+		gFinger.kept = true;
+	}
+}
+
+/* The right passcode, to unlock or only shown. */
+static void
+fingerPasscode(void)
+{
+	gFinger.passcodeAt = fingerClock();
+	gFinger.trusted = gFinger.saved;
+	gFinger.misses = 0;
+	if (!gKS.locked) {
+		gFinger.unlockAt = gFinger.passcodeAt;
+		fingerWipe();
+	}
+}
+
 /* The first call of the boot: read the record (with the key store's lock held). */
 static void
 load(void)
@@ -678,6 +835,7 @@ tryPasscode(const uint8_t * passcode, size_t length, bool unlock, bool * changed
 			*first = true;
 		}
 	}
+	fingerPasscode();
 	return kIOReturnSuccess;
 }
 
@@ -737,6 +895,7 @@ changeSecret(const uint8_t * oldSecret, size_t oldLength, const uint8_t * newSec
 		gKS.unlockedOnce = true;
 		*first = true;
 	}
+	fingerPasscode();
 	*changed = true;
 	printf("MiniAppleKeyStore: passcode %s (generation %llu)\n", newLength ? "set" : "removed", gKS.generation);
 	return kIOReturnSuccess;
@@ -925,6 +1084,7 @@ dropLockedRoots(void)
 {
 	static const int tiers[] = { kTierA, kTierB, kTierP };
 
+	fingerLocked();
 	if (!gKS.real) {
 		return;
 	}
@@ -1337,6 +1497,7 @@ tryPasscodeReal(const uint8_t * passcode, size_t length, bool unlock, bool * cha
 	} else if (gKS.locked && !gKS.unlockedOnce) {
 		wipeRoots();                                    /* a verify before the first unlock installs nothing (a migration had filled them) */
 	}
+	fingerPasscode();
 	mc_wipe(roots, sizeof(roots));
 	return kIOReturnSuccess;
 }
@@ -1445,6 +1606,7 @@ changeSecretReal(const uint8_t * oldSecret, size_t oldLength, const uint8_t * ne
 		gKS.unlockedOnce = true;
 		*first = true;
 	}
+	fingerPasscode();
 	*changed = true;
 	printf("MiniAppleKeyStore: passcode %s; the class keys wrapped again (generation %llu)\n", newLength ? "set" : "removed", gKS.generation);
 	return kIOReturnSuccess;
@@ -1515,6 +1677,9 @@ bagUnwrap(uint32_t keyclass, const uint8_t * in, size_t length, uint8_t * out)
 static void
 announce(bool changed, bool first)
 {
+	if ((changed || first) && gFinger.kick != NULL) {
+		gFinger.kick();
+	}
 	if (gAKSService == NULL) {
 		return;
 	}
@@ -1524,6 +1689,113 @@ announce(bool changed, bool first)
 	if (first) {
 		gAKSService->messageClients(kAKSMessageFirstUnlock);
 	}
+}
+
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * the fingerprint: for the reader's driver, in this kernel only */
+
+/* What the saved finger does. False: it may not unlock now. */
+static bool
+fingerUnlock(void)
+{
+	static const int tiers[] = { kTierA, kTierB, kTierP };
+
+	if (fingerState() != kFingerMay) {
+		return false;
+	}
+	if (gKS.real) {
+		for (size_t i = 0; i < sizeof(tiers) / sizeof(tiers[0]); i++) {
+			memcpy(gKS.roots[tiers[i]], gFinger.roots[tiers[i]], kHKRootSize);
+			gKS.have[tiers[i]] = gFinger.have[tiers[i]];
+		}
+	}
+	fingerWipe();
+	gKS.locked = false;
+	gFinger.misses = 0;
+	gFinger.unlockAt = fingerClock();
+	printf("MiniAppleKeyStore: %s opened with the saved finger\n", gKS.record.hasPasscode ? "unlocked" : "the screen, no passcode, no key released");
+	return true;
+}
+
+/* A finger was saved, or forgotten. */
+static void
+fingerSaved(bool saved, bool newOne)
+{
+	if (saved && !gFinger.saved && !newOne) {
+		gFinger.trusted = gFinger.passcodeAt != 0;      /* one from before this boot, read late */
+	}
+	gFinger.saved = saved;
+	if (newOne) {
+		gFinger.trusted = saved && gFinger.passcodeAt != 0 && fingerClock() - gFinger.passcodeAt < kFingerNewAfter;
+		gFinger.misses = 0;
+		fingerWipe();
+	}
+}
+
+extern "C" {
+/* enum finger_may */
+int
+hakios_keystore_finger_may(void)
+{
+	int may;
+
+	if (gAKSLock == NULL) {
+		return kFingerNoPasscode;
+	}
+	IOLockLock(gAKSLock);
+	may = fingerState();
+	IOLockUnlock(gAKSLock);
+	return may;
+}
+
+bool
+hakios_keystore_finger_unlock(void)
+{
+	bool done;
+
+	if (gAKSLock == NULL) {
+		return false;
+	}
+	IOLockLock(gAKSLock);
+	done = fingerUnlock();
+	IOLockUnlock(gAKSLock);
+	announce(done, false);
+	return done;
+}
+
+/* Another finger. Returns how many in a row. */
+unsigned int
+hakios_keystore_finger_miss(void)
+{
+	unsigned int misses;
+
+	if (gAKSLock == NULL) {
+		return 0;
+	}
+	IOLockLock(gAKSLock);
+	misses = gFinger.misses < kFingerMisses ? ++gFinger.misses : gFinger.misses;
+	(void) fingerState();                           /* the last one wipes what was kept */
+	IOLockUnlock(gAKSLock);
+	return misses;
+}
+
+void
+hakios_keystore_finger_set(bool on, bool saved, bool newOne)
+{
+	if (gAKSLock == NULL) {
+		return;
+	}
+	IOLockLock(gAKSLock);
+	gFinger.on = on;
+	fingerSaved(saved, newOne);
+	(void) fingerState();
+	IOLockUnlock(gAKSLock);
+}
+
+void
+hakios_keystore_finger_watch(void (*kick)(void))
+{
+	gFinger.kick = kick;
+}
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * DER */
@@ -1955,6 +2227,65 @@ selftestLock(void)
 	dropLockedRoots();
 }
 
+/* The fingerprint's rules, with 123456 set and the device just unlocked with it; blobs of classes A, B's like and P to open. */
+static bool
+fingerSelftest(uint32_t phase, const SelftestBlobs * saved)
+{
+	bool failed = false, changed = false, first = false;
+	uint8_t out[32 + MC_KW_OVERHEAD];
+	const uint8_t * code = (const uint8_t *) "123456";
+
+	#define FINGER_WIPED (!gFinger.kept && gFinger.roots[kTierA][0] == 0 && gFinger.roots[kTierA][31] == 0 && gFinger.roots[kTierP][0] == 0)
+	selftestLock();
+	CHECK("finger: switched off, nothing is kept at a lock", FINGER_WIPED && fingerState() == kFingerOff && !fingerUnlock());
+	gFinger.on = true;
+	CHECK("finger: none saved", fingerState() == kFingerNone && !fingerUnlock());
+	fingerSaved(true, false);                       /* one of an earlier boot */
+	CHECK("finger: not before the passcode is entered with it there", !fingerUnlock() && lockState() == kAKSLockLocked);
+	CHECK("finger: the passcode", tryPasscode(code, 6, true, &changed, &first) == kIOReturnSuccess && FINGER_WIPED);
+	CHECK("finger: nothing to do while unlocked", fingerState() == kFingerNotLocked && !fingerUnlock());
+	selftestLock();
+	CHECK("finger: locked, class A is shut all the same", lockState() == kAKSLockLocked && rootIsWiped(kTierA) && bagUnwrap(6, saved->blob[kBlobA], 40, out) == kAKSNoPermission);
+	CHECK("finger: it unlocks", fingerState() == kFingerMay && fingerUnlock() && lockState() == kAKSLockUnlocked);
+	CHECK("finger: the same keys, and no copy left", opens(6, saved->blob[kBlobA]) && opens(12, saved->blob[kBlobP]) && opens(7, saved->blob[kBlobC]) && FINGER_WIPED);
+	selftestLock();
+	for (unsigned int i = 1; i <= kFingerMisses; i++) {
+		CHECK("finger: another one", fingerState() == kFingerMay && lockState() == kAKSLockLocked);
+		gFinger.misses++;
+	}
+	CHECK("finger: after five the passcode, the copy wiped", fingerState() == kFingerTooMany && FINGER_WIPED && !fingerUnlock() && lockState() == kAKSLockLocked);
+	CHECK("finger: the passcode", tryPasscode(code, 6, true, &changed, &first) == kIOReturnSuccess);
+	selftestLock();
+	gFinger.unlockAt -= kFingerIdle + NSEC_PER_SEC;
+	CHECK("finger: not after 48 hours", fingerState() == kFingerTooLong && FINGER_WIPED && !fingerUnlock());
+	CHECK("finger: the passcode", tryPasscode(code, 6, true, &changed, &first) == kIOReturnSuccess);
+	gFinger.passcodeAt -= kFingerPasscodeAge + NSEC_PER_SEC;
+	selftestLock();
+	CHECK("finger: an old passcode, a late unlock: it may", fingerUnlock());
+	gFinger.unlockAt -= kFingerLately + NSEC_PER_SEC;
+	selftestLock();
+	CHECK("finger: an old passcode, no unlock lately: it may not", fingerState() == kFingerTooLong && FINGER_WIPED);
+	CHECK("finger: the passcode", tryPasscode(code, 6, true, &changed, &first) == kIOReturnSuccess);
+	fingerSaved(false, true);
+	gFinger.passcodeAt -= kFingerNewAfter + NSEC_PER_SEC;
+	fingerSaved(true, true);
+	selftestLock();
+	CHECK("finger: a new one, not before the next passcode", fingerState() == kFingerNew && FINGER_WIPED && !fingerUnlock());
+	CHECK("finger: the passcode", tryPasscode(code, 6, true, &changed, &first) == kIOReturnSuccess);
+	selftestLock();
+	CHECK("finger: wrong passcodes, and it may until their delay", tryPasscode((const uint8_t *) "000000", 6, true, &changed, &first) == kAKSWrongPasscode && fingerState() == kFingerMay);
+	setBlockedUntil(&gKS.record, 60);
+	CHECK("finger: not during the delay", fingerState() == kFingerTooMany && FINGER_WIPED);
+	setBlockedUntil(&gKS.record, 0);
+	CHECK("finger: the passcode", tryPasscode(code, 6, true, &changed, &first) == kIOReturnSuccess);
+	selftestLock();
+	gFinger.on = false;
+	CHECK("finger: switched off while locked", fingerState() == kFingerOff && FINGER_WIPED);
+	fingerSaved(false, true);
+	CHECK("finger: the passcode opens as ever", tryPasscode(code, 6, true, &changed, &first) == kIOReturnSuccess && opens(6, saved->blob[kBlobA]));
+	return !failed;
+}
+
 static bool
 realSelftest(uint32_t phase)
 {
@@ -1982,6 +2313,17 @@ realSelftest(uint32_t phase)
 
 		CHECK("the known answers", gKS.kdfGood && mc_keywrap_selftest());
 		CHECK("a new bag, no passcode", !gKS.damaged && !gKS.record.hasPasscode && lockState() == kAKSLockDisabled);
+		#define FINGER_OPENED (gFinger.unlockAt != 0)             /* what fingerUnlock() leaves of a no-passcode opening */
+		CHECK("no passcode: the screen opens with a finger, and no key is released",
+		    !gFinger.on && !gFinger.saved && fingerState() == kFingerNoPasscode && !fingerUnlock() && !FINGER_OPENED);
+		gFinger.on = true;
+		fingerSaved(true, false);
+		CHECK("no passcode: the reader is polled", fingerState() == kFingerMay);
+		CHECK("no passcode: the screen opens", fingerUnlock() && FINGER_OPENED && lockState() == kAKSLockDisabled);
+		CHECK("no passcode: not polled again while the screen is on", fingerState() == kFingerNotLocked && !fingerUnlock());
+		gFinger.unlockAt = 0;                                     /* the checks after this are the bag's, not this opening's */
+		fingerSaved(false, true);
+		gFinger.on = false;
 		CHECK("no key for \"when passcode set\" without a passcode", bagWrap(12, kTestKey, 32, out) == kAKSNoClassKey);
 		for (int i = 0; i < kBlobP; i++) {
 			CHECK("wrap", bagWrap(kBlobClass[i], kTestKey, 32, saved->blob[i]) == kIOReturnSuccess);
@@ -2016,6 +2358,7 @@ realSelftest(uint32_t phase)
 		CHECK("the right one unlocks", tryPasscode((const uint8_t *) "123456", 6, true, &changed, &first) == kIOReturnSuccess && lockState() == kAKSLockUnlocked);
 		CHECK("the same blob opens again", opens(6, saved->blob[kBlobA]) && opens(12, saved->blob[kBlobP]));
 		CHECK("no failed attempts", gKS.record.failedAttempts == 0);
+		CHECK("the fingerprint's rules", fingerSelftest(phase, saved));
 
 		selftestLock();
 		for (int i = 1; i <= 5; i++) {
@@ -2120,6 +2463,17 @@ realSelftest(uint32_t phase)
 		break;
 	case 19:
 		CHECK("a new bag, no passcode", !gKS.record.hasPasscode && !gKS.record.bag.migrating && lockState() == kAKSLockDisabled);
+		#define FINGER_OPENED (gFinger.unlockAt != 0)             /* what fingerUnlock() leaves of a no-passcode opening */
+		CHECK("no passcode: the screen opens with a finger, and no key is released",
+		    !gFinger.on && !gFinger.saved && fingerState() == kFingerNoPasscode && !fingerUnlock() && !FINGER_OPENED);
+		gFinger.on = true;
+		fingerSaved(true, false);
+		CHECK("no passcode: the reader is polled", fingerState() == kFingerMay);
+		CHECK("no passcode: the screen opens", fingerUnlock() && FINGER_OPENED && lockState() == kAKSLockDisabled);
+		CHECK("no passcode: not polled again while the screen is on", fingerState() == kFingerNotLocked && !fingerUnlock());
+		gFinger.unlockAt = 0;                                     /* the checks after this are the bag's, not this opening's */
+		fingerSaved(false, true);
+		gFinger.on = false;
 		CHECK("A wraps", bagWrap(6, kTestKey, 32, saved->blob[kBlobA]) == kIOReturnSuccess);
 		CHECK("D wraps", bagWrap(8, kTestKey, 32, saved->blob[kBlobD]) == kIOReturnSuccess);
 		CHECK("kept for the next boot", selftestFile(UIO_WRITE, saved) == 0);
@@ -2170,6 +2524,7 @@ realSelftest(uint32_t phase)
 		CHECK("a known phase", false);
 		break;
 	}
+	#undef FINGER_OPENED
 	mc_wipe(out, sizeof(out));
 	mc_wipe(saved, sizeof(*saved));
 	IODelete(saved, SelftestBlobs, 1);

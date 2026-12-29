@@ -593,4 +593,94 @@ hakios_ext4_file(struct hakios_ext4 *fs, const char *path, uint64_t max, uint8_t
 	return 0;
 }
 
+/*
+ * `each(arg, name, number)` for every entry of the directory `path` (as for hakios_ext4_file: absolute within the
+ * file system, symbolic links followed), except "." and ".." and the empty index entries of an htree directory.
+ * `name` is NUL-terminated and no longer than HAKIOS_EXT4_NAME - 1 (an entry with a longer name is passed on
+ * truncated, with the whole name still searched by hakios_ext4_file). An htree directory is read as the ordinary
+ * list of blocks it is, so no hash is needed. Stops at the first entry `each` refuses (returning its code), or at
+ * the first read failure (EIO).
+ */
+#define HAKIOS_EXT4_NAME                256
+
+static inline int
+hakios_ext4_dir(struct hakios_ext4 *fs, const char *path, int (*each)(void *arg, const char *name, uint32_t number),
+    void *arg)
+{
+	struct hakios_ext4_inode dir;
+	unsigned links = 0;
+	int error;
+
+	if ((error = hakios_ext4_walk(fs, HAKIOS_EXT4_ROOT, path, strlen(path), &dir, &links)) != 0) {
+		return error;
+	}
+	if ((dir.mode & 0xF000) != 0x4000) {
+		return 20;                  /* ENOTDIR */
+	}
+	if (dir.flags & HAKIOS_EXT4_INLINE_DATA_FL) {
+		/* a directory in its inode, as in hakios_ext4_lookup: 4 bytes for "..", then entries */
+		uint32_t at = 4;
+
+		if (dir.size > 60) {
+			return 45;              /* the rest is in an extended attribute, which is not read */
+		}
+		while (at + 8 <= 60) {
+			const uint8_t *e = dir.i_block + at;
+			uint32_t inode = hakios_ext4_le32(e);
+			uint16_t rec = hakios_ext4_le16(e + 4);
+			uint16_t len = e[6];
+			char name[HAKIOS_EXT4_NAME];
+
+			if (rec < 8 || at + rec > 60 || (uint32_t)len + 8 > rec) {
+				return 5;
+			}
+			if (inode != 0 && len > 0 && !(len == 1 && e[8] == '.') && !(len == 2 && e[8] == '.' && e[9] == '.')) {
+				len = len < HAKIOS_EXT4_NAME - 1 ? len : HAKIOS_EXT4_NAME - 1;
+				memcpy(name, e + 8, len);
+				name[len] = 0;
+				if ((error = each(arg, name, inode)) != 0) {
+					return error;
+				}
+			}
+			at += rec;
+		}
+		return 0;
+	}
+	for (uint64_t b = 0; b * fs->block_size < dir.size && b <= 0xffffffffull; b++) {
+		uint64_t physical;
+		uint32_t run, at = 0;
+
+		if (hakios_ext4_map(fs, &dir, (uint32_t)b, &physical, &run) != 0) {
+			return 5;
+		}
+		if (physical == 0) {
+			continue;
+		}
+		if (hakios_ext4_read_block(fs, physical, fs->block) != 0) {
+			return 5;
+		}
+		while (at + 8 <= fs->block_size) {
+			const uint8_t *e = fs->block + at;
+			uint32_t inode = hakios_ext4_le32(e);
+			uint16_t rec = hakios_ext4_le16(e + 4);
+			uint16_t len = (fs->incompat & HAKIOS_EXT4_INCOMPAT_FILETYPE) ? e[6] : hakios_ext4_le16(e + 6);
+			char name[HAKIOS_EXT4_NAME];
+
+			if (rec < 8 || (rec & 3) != 0 || at + rec > fs->block_size || (uint32_t)len + 8 > rec) {
+				return 5;
+			}
+			if (inode != 0 && len > 0 && !(len == 1 && e[8] == '.') && !(len == 2 && e[8] == '.' && e[9] == '.')) {
+				len = len < HAKIOS_EXT4_NAME - 1 ? len : HAKIOS_EXT4_NAME - 1;
+				memcpy(name, e + 8, len);
+				name[len] = 0;
+				if ((error = each(arg, name, inode)) != 0) {
+					return error;
+				}
+			}
+			at += rec;
+		}
+	}
+	return 0;
+}
+
 #endif /* _SYS_HAKIOS_EXT4_H_ */

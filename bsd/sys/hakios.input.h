@@ -69,6 +69,12 @@ int hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, u
 /* a file of one of the phone's ext4 partitions, read only, kept for the run (drivers/storage/hakios.ext4.c): 0 or an errno */
 int hakios_partition_file(const char *partition, const char *mount, const char *path, uint64_t max, const uint8_t **data,
     uint64_t *size);
+/* every entry of a directory of one of the phone's ext4 partitions, read only (drivers/storage/hakios.ext4.c): 0 or an errno */
+int hakios_partition_dir(const char *partition, const char *mount, const char *path,
+    int (*each)(void *arg, const char *name, uint32_t number), void *arg);
+/* the first bytes of a file of one of the phone's ext4 partitions, kept nowhere (drivers/storage/hakios.ext4.c): 0 or an errno */
+int hakios_partition_read(const char *partition, const char *mount, const char *path, uint8_t *dst, uint64_t length,
+    uint64_t *size);
 /* a file of one of the RAM disks (drivers/storage/hakios.image.c): fw/<name> is the firmware userland/build.sh put there */
 const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 void hakios_battery_init(void);        /* boot-arg battery=1: Qualcomm UEFI charger state shared by xnuloader */
