@@ -59,6 +59,7 @@
 #include "SweetFramebufferPanel.h"      /* the display core and the panel: frames, the screen off and on, the brightness */
 #include "SweetFramebufferPace.h"       /* the ticks and the rate, 60 or 120 Hz */
 #include "SweetFramebufferFlip.h"       /* a second buffer, so that no frame is shown half drawn */
+#include "SweetFramebufferGpu.h"        /* a frame the GPU is still drawing waits */
 #endif
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -1258,7 +1259,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
 #if defined(ARM64_BOARD_CONFIG_FRANKEL)
-	flush = flush && sweet_flip_ready();
+	flush = flush && sweet_flip_ready() && sweet_gpu_drawn(fb->fPending);
 #endif
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 	if (sweet_fb_trace && !sweet_fb_tr_dumped) {
@@ -1333,6 +1334,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
 			recSwapAt = __atomic_load_n(&sweet_fb_last_swap_at, __ATOMIC_RELAXED);
 			IOLockWakeup(fb->fLock, &fb->fDirty, false);    /* kern.hakios.sweetfb_hold: a swap waiting for this */
+#elif defined(ARM64_BOARD_CONFIG_FRANKEL)
+			IOLockWakeup(fb->fLock, &fb->fDirty, false);    /* sweet_gpu_hold: a swap waiting for this */
 #endif
 		}
 	}
@@ -1901,6 +1904,9 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
 			}
 		}
 	}
+#endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+	sweet_gpu_hold(fLock, &fDirty, &fPowerOff);
 #endif
 	uint32_t replaced = fDirty ? sweet_fb_swap_id(fPending) : 0;
 #if defined(ARM64_BOARD_CONFIG_STARLTE)
@@ -2602,6 +2608,11 @@ AppleCLCD::present(const uint8_t *rec)
 			}
 			sweetSaveUnderRect(dx, dy, w, h);
 			sweetSaveUnder(true);
+		}
+#endif
+#if defined(ARM64_BOARD_CONFIG_FRANKEL)
+		if (src != 0 && bpe == 4) {
+			sweet_gpu_fresh(src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4, (uint64_t)w * 4, s->bytesPerRow, h);
 		}
 #endif
 		if (src != 0 && bpe == 4 && fScaled) {
