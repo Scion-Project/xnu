@@ -1,12 +1,15 @@
 /*
- * SWEET C2: core power-down in idle for the Galaxy S9 (STARLTE), stage one of scion-kernel docs/ios27/CPU-IDLE.md.
+ * SWEET C2: core power-down in idle for the Galaxy S9 (STARLTE) and the Pixel 10 (FRANKEL), stage one of scion-kernel
+ * docs/ios27/CPU-IDLE.md and docs/pixel10-idle.md. The phones' numbers, and the rules both share, are scion-kernel's
+ * drivers/power/idle (hakios.idle_down.h and a table per phone); this file is the kernel's half.
  *
- * NOT RUN ON A PHONE. Built for STARLTE and FRANKEL; nothing here runs unless a boot-argument asks for it:
+ * NOT RUN ON A PHONE. Nothing here runs unless a boot-argument asks for it:
  *
- *   sweetc2=N        0 (default) off; 1 the Cortex-A55s 1-3; 2 cores 1-7 (the A55s and the four M3s). Core 0 never:
- *                    it is the core that wakes the others for their timers (below), and the boot cluster's.
+ *   sweetc2=N        0 (default) off; 1 the little cores (the S9's A55s 1-3, the Pixel's little ones); 2 every core. The
+ *                    kernel's core 0 never: it is the core that wakes the others for their timers (below).
  *   sweetc2cpu=N     only logical CPU N (one of those sweetc2 allows), for the first tests
- *   sweetc2max=N     at most N power-downs per core, then WFI again (0, the default: no limit)
+ *   sweetc2max=N     at most N power-downs per core, then WFI again (0: no limit; the default is the phone's table's: none on
+ *                    the S9, 100 on the Pixel)
  *   sweetc2dry=1     measure only: per core, how long each WFI was predicted (the next timer) and how long it lasted,
  *                    and how often the rule below would have powered the core down. Works with sweetc2=0.
  *   sweetc2delay=S   arm S seconds after every core has started (default 60)
@@ -17,7 +20,7 @@
  *                    16: allow logged readback clear of exact boot CPU_INFORM 0x10000 (STARLTE cpu1/cpu2)
  *
  * What a power-down is here (the facts and their sources are in CPU-IDLE.md): PSCI CPU_SUSPEND, function 0xC4000001,
- * power_state 0x10000 (the device tree's arm,psci-suspend-param for both clusters), entry point the physical address of
+ * power_state the table's (the device tree's arm,psci-suspend-param: 0x10000 on the S9, 0x40000003 on the Pixel), entry point the physical address of
  * sweet_secondary_entry, the entry CPU_ON already uses. When the call does not return, the core comes back through
  * LowResetVectorBase, whose handler for an idle core is resume_idle_cpu (cpu_machine_idle_init), into
  * arm_init_idle_cpu() and sweet_c2_resume(), and Idle_load_context() returns to the idle thread that Idle_context()
@@ -28,7 +31,12 @@
  * cpu_disable/cpu_enable -> pmucal_cpu_disable/enable): the core's CPU_INFORM hint and the interrupt-generator bits.
  *
  * The rule: the core is allowed (sweetc2, sweetc2cpu), the self-check passed, nothing holds c2 off, the next timer is
- * at least the cluster's min-residency away (2000 us A55, 3500 us M3) and the core's previous idle lasted as long.
+ * at least the core's min-residency away (its kind's in the table) and the core's previous idle lasted as long.
+ *
+ * On the Pixel the call goes to the boot shim's EL2, which has to come back in between: the firmware starts a core that was
+ * off at EL2, so the shim gives it an entry of its own, as for CPU_ON (scion-soc-lga shim/start.S). A shim that does not
+ * loses the core's EL2 set-up. The shim answers PSCI_FEATURES as the firmware does, so this file cannot tell them apart:
+ * scion-kernel's hakios.lga_idle_guard.c asks the shim by a number of its own, and holds c2 off (sweet_c2_block) without its answer.
  */
 #include <arm64/sweet_c2.h>
 
@@ -51,22 +59,26 @@
 #include <os/atomic_private.h>
 #include <pexpert/arm64/sweet_gic.h>
 #if defined(STARLTE)
+#include <arm64/hakios.idle_exynos9810.h>
 #include <arm64/hakios.sweet_suspend.h>
 #include <arm64/sweet_suspend.h>
 #include <arm64/sweet_m3off.h>
+#else
+#include <arm64/hakios.idle_lga.h>
 #endif
 
 #if defined(STARLTE)
 #define C2_NAME "STARLTE C2"
+static const struct idle_down_soc *const c2_soc = &idle_exynos9810;
 #else
 #define C2_NAME "SWEET C2"
+static const struct idle_down_soc *const c2_soc = &idle_lga;
 #endif
 
-#define C2_NCPU                 8
+#define C2_NCPU                 IDLE_DOWN_CORES
 #define C2_PSCI_VERSION         0x84000000ULL
 #define C2_PSCI_FEATURES        0x8400000AULL
 #define C2_PSCI_CPU_SUSPEND     0xC4000001ULL   /* the device tree's /psci cpu_suspend */
-#define C2_POWER_STATE          0x10000ULL      /* arm,psci-suspend-param of both idle states: StateType power-down */
 #define C2_MARGIN_US            100             /* the IPI's own delivery, on top of the exit latency */
 #define C2_MAX_FAILS            8               /* consecutive failed calls before a core gives up c2 */
 #define C2_WD_POLL_MS           500u            /* residency watchdog poll period on c2_thread */
@@ -105,18 +117,12 @@ struct c2_ret_snap {
 
 enum { C2_OUT = 0, C2_IN = 1 };
 enum { C2_WD_IDLE = 0, C2_WD_PROBING = 1, C2_WD_STUCK = 2 };
-enum { C2_ENTER = 0, C2_R_OFF, C2_R_CPU, C2_R_CHECK, C2_R_BLOCK, C2_R_LIMIT, C2_R_SHORT, C2_R_HISTORY, C2_R_TIMED, C2_R_BACKOFF };
 
-/* the latency table: the device tree's idle-states (exynos9810-starlte_eur_open_26.dts lines 4811-4833) */
-struct c2_lat {
-	const char *name;
-	uint32_t entry_us, exit_us, residency_us;
+/* c2_soc's times in the kernel's ticks, and which of its kinds each core is */
+static struct c2_lat {
 	uint64_t exit_abs, residency_abs;
-};
-static struct c2_lat c2_lat[2] = {
-	{ "A55", 70, 160, 2000, 0, 0 },         /* bootcl-cpu-sleep */
-	{ "M3", 235, 220, 3500, 0, 0 },         /* nobootcl-cpu-sleep */
-};
+} c2_lat[IDLE_DOWN_KINDS];
+static uint8_t c2_kind[C2_NCPU];
 
 #define C2_BUCKETS 7
 static const uint32_t c2_bucket_us[C2_BUCKETS - 1] = { 1000, 2000, 3500, 10000, 100000, UINT32_MAX };
@@ -234,12 +240,6 @@ c2_event(unsigned int cpu, char kind, int64_t value)
 	}
 	c2_cpu[cpu].events++;
 	c2_event_force(cpu, kind, value);
-}
-
-static inline unsigned int
-c2_cluster(unsigned int cpu)
-{
-	return cpu < 4 ? 0 : 1;
 }
 
 static inline uint64_t
@@ -374,10 +374,10 @@ static uint64_t
 c2_pmu_enter(unsigned int cpu, uint64_t now, uint64_t pred)
 {
 	if (c2_flags & C2_F_NOPMU) {
-		return C2_POWER_STATE;
+		return c2_soc->power_state;
 	}
 	uint32_t bit = c2_bit(cpu);
-	uint64_t pstate = C2_POWER_STATE;
+	uint64_t pstate = c2_soc->power_state;
 	uint32_t inform = SWS_CPU_INFORM_C2;
 	c2_pmu_take();
 	if (cpu >= SWS_M3_FIRST && cpu < C2_NCPU) {
@@ -533,7 +533,7 @@ c2_pmu_snapshot(void)
 static inline uint64_t
 c2_pmu_enter(__unused unsigned int cpu, __unused uint64_t now, __unused uint64_t pred)
 {
-	return C2_POWER_STATE;
+	return c2_soc->power_state;
 }
 
 static inline void
@@ -656,18 +656,19 @@ c2_untimed(cpu_data_t *cdp)
 	return running_timers_deadline(p) == EndOfAllTime;
 }
 
-static int
+/* whether this core goes off now; the checks that are this kernel's, then hakios.idle_down.h's rule */
+static bool
 c2_decide(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t now, uint64_t pred, bool untimed)
 {
 	if (!os_atomic_load(&c2_armed, acquire) || !os_atomic_load(&sweet_c2_enable, relaxed)) {
-		return C2_R_OFF;
+		return false;
 	}
 	if (os_atomic_load(&c2_tripped, acquire) != 0u) {
 		c->r_tripped++;
-		return C2_R_OFF;
+		return false;
 	}
 	if (!(c2_mask & (1u << cpu)) || c->disabled) {
-		return C2_R_CPU;
+		return false;
 	}
 	if (!c->checked) {
 		c->refuse_why = c2_check_core(cdp, c, cpu);
@@ -681,40 +682,36 @@ c2_decide(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t no
 		}
 	}
 	if (c->refused) {
-		return C2_R_CHECK;
+		return false;
 	}
 	if (c2_flags & C2_F_CHECKONLY) {
 		if (c->events == 0) {
 			c2_event(cpu, 'C', 0);  /* this core's self-check passed */
 		}
-		return C2_R_OFF;
+		return false;
 	}
-	if (os_atomic_load(&c2_block_count, relaxed) != 0) {
-		c->r_block++;
-		return C2_R_BLOCK;
+	struct idle_down_ask ask = {
+		.held = os_atomic_load(&c2_block_count, relaxed) != 0,
+		.has_timer = !untimed,
+		.only_without = (c2_flags & C2_F_UNTIMED) != 0,
+		.times = c->entries,
+		.tries = c2_max,
+		.now = now,
+		.next = pred,
+		.last_idle = (c2_flags & C2_F_NOHISTORY) ? IDLE_DOWN_NEVER : c->last_idle_abs,
+		.stay = c2_lat[c2_kind[cpu]].residency_abs,
+		.not_before = c->backoff_until_abs,
+	};
+	switch (idle_down_decide(&ask)) {
+	case IDLE_DOWN_OFF:     return true;
+	case IDLE_DOWN_HELD:    c->r_block++; break;
+	case IDLE_DOWN_LIMIT:   c->r_limit++; break;
+	case IDLE_DOWN_TIMED:   c->r_timed++; break;
+	case IDLE_DOWN_SHORT:   c->r_short++; break;
+	case IDLE_DOWN_HISTORY: c->r_history++; break;
+	case IDLE_DOWN_BACKOFF: c->r_backoff++; break;
 	}
-	if (c2_max != 0 && c->entries >= c2_max) {
-		c->r_limit++;
-		return C2_R_LIMIT;
-	}
-	if ((c2_flags & C2_F_UNTIMED) && !untimed) {
-		c->r_timed++;
-		return C2_R_TIMED;
-	}
-	const struct c2_lat *l = &c2_lat[c2_cluster(cpu)];
-	if (pred < l->residency_abs) {
-		c->r_short++;
-		return C2_R_SHORT;
-	}
-	if (!(c2_flags & C2_F_NOHISTORY) && c->last_idle_abs < l->residency_abs) {
-		c->r_history++;
-		return C2_R_HISTORY;
-	}
-	if (c->backoff_until_abs != 0ULL && now < c->backoff_until_abs) {
-		c->r_backoff++;
-		return C2_R_BACKOFF;
-	}
-	return C2_ENTER;
+	return false;
 }
 
 /* core 0, cross-call from a core going down with a timer pending */
@@ -747,11 +744,9 @@ c2_bc_fire(timer_call_param_t p0, timer_call_param_t p1)
 static bool
 c2_enter(cpu_data_t *cdp, struct sweet_c2_cpu *c, unsigned int cpu, uint64_t now, bool untimed)
 {
-	const struct c2_lat *l = &c2_lat[c2_cluster(cpu)];
+	const struct c2_lat *l = &c2_lat[c2_kind[cpu]];
 	if (!untimed) {
-		uint64_t lead = l->exit_abs + c2_margin_abs;
-		uint64_t pop = cdp->rtcPop;
-		c->bc_deadline = pop > now + lead ? pop - lead : now;
+		c->bc_deadline = idle_down_wake_at(now, cdp->rtcPop, l->exit_abs + c2_margin_abs);
 	}
 	c->timed = !untimed;
 	c->enter_abs = now;
@@ -922,8 +917,8 @@ sweet_c2_idle(cpu_data_t *cdp)
 	bool untimed = c2_untimed(cdp);
 	uint64_t pop = cdp->rtcPop;
 	uint64_t pred = untimed ? UINT64_MAX : (pop > now ? pop - now : 0);
-	const struct c2_lat *l = &c2_lat[c2_cluster(cpu)];
-	bool would = cpu != 0 && pred >= l->residency_abs && c->last_idle_abs >= l->residency_abs;
+	const struct c2_lat *l = &c2_lat[c2_kind[cpu]];
+	bool would = cpu != 0 && idle_down_worth(pred, c->last_idle_abs, l->residency_abs);
 
 	c->idle_start_abs = now;
 	if (c2_dry) {
@@ -935,7 +930,7 @@ sweet_c2_idle(cpu_data_t *cdp)
 	}
 
 	bool slept = false;
-	if (c2_decide(cdp, c, cpu, now, pred, untimed) == C2_ENTER) {
+	if (c2_decide(cdp, c, cpu, now, pred, untimed)) {
 		slept = c2_enter(cdp, c, cpu, now, untimed);     /* does not come back here if the core lost power */
 	}
 	if (!slept) {
@@ -1009,7 +1004,7 @@ sweet_c2_resume(cpu_data_t *cdp)
 			c2_event_force(cpu, 'W', (int64_t)(c2_us(now - c->enter_abs) / 1000));
 		}
 		if (c2_dry) {
-			const struct c2_lat *l = &c2_lat[c2_cluster(cpu)];
+			const struct c2_lat *l = &c2_lat[c2_kind[cpu]];
 			c->idle_abs += c->last_idle_abs;
 			c->act_hist[c2_bucket(c->last_idle_abs, false)]++;
 			/* an entry was a "would" by construction unless sweetc2flags lifted the history guard */
@@ -1089,7 +1084,7 @@ sweet_c2_format(char *buf, size_t len)
 		n += (size_t)scnprintf(buf + n, len - n,
 		    "cpu%u %s: in %llu back-by-reset %llu psci-returned %llu denied %llu failed %llu (last %lld) stuck %llu wd-rec %llu%s, "
 		    "asleep %llu ms\n",
-		    cpu, c2_lat[c2_cluster(cpu)].name, c->entries, c->resumes, c->returns, c->denied, c->fails, c->last_err,
+		    cpu, c2_soc->kinds[c2_kind[cpu]].name, c->entries, c->resumes, c->returns, c->denied, c->fails, c->last_err,
 		    c->stuck, c->wd_recovered, c->disabled ? " DISABLED" : "", c2_us(c->asleep_abs) / 1000);
 		char inf_tag[32];
 		if (c->inform_cleared) {
@@ -1170,9 +1165,14 @@ static const char *
 c2_check_system(void)
 {
 	const ml_topology_info_t *topo = ml_get_topology_info();
-	if (topo->boot_cpu == NULL || topo->boot_cpu->cpu_id != 0 || topo->boot_cpu->phys_id != 0) {
-		return "the boot core is not logical 0 / MPIDR 0 (core 0 is the one that wakes the others)";
+	if (topo->boot_cpu == NULL || topo->boot_cpu->cpu_id != 0) {
+		return "the boot core is not logical 0 (core 0 is the one that wakes the others)";
 	}
+#if defined(STARLTE)
+	if (topo->boot_cpu->phys_id != 0) {
+		return "the boot core is not MPIDR 0";
+	}
+#endif
 	if (topo->num_cpus < 2 || topo->num_cpus > C2_NCPU) {
 		return "fewer than two cores, or more than eight";
 	}
@@ -1204,25 +1204,13 @@ c2_check_system(void)
 		return "not at EL1";
 	}
 	/* PSCI 0.1 (the S9's device tree: function numbers from /psci, no PSCI_VERSION) answers NOT_SUPPORTED (-1);
-	 * 0.2 and later answer their version. From 1.0, CPU_SUSPEND must be there with the original power_state format,
-	 * in which 0x10000 is StateType = power-down. */
+	 * 0.2 and later answer their version. From 1.0, PSCI_FEATURES says in which format CPU_SUSPEND takes its power_state. */
 	c2_psci_version = c2_psci(C2_PSCI_VERSION, 0, 0, 0);
-	if (c2_psci_version >= 0x10000) {
-		int64_t f = c2_psci(C2_PSCI_FEATURES, C2_PSCI_CPU_SUSPEND, 0, 0);
-		if (f < 0) {
-			return "PSCI_FEATURES says CPU_SUSPEND is not supported";
-		}
-		if (f & 2) {
-			return "PSCI uses the extended power_state format: 0x10000 would not be a power-down";
-		}
-	} else if (c2_psci_version != -1 && c2_psci_version < 2) {
-		return "PSCI_VERSION answered something that is neither a version nor NOT_SUPPORTED";
+	const char *bad = idle_down_refuse(c2_soc, c2_psci_version,
+	    c2_psci_version >= 0x10000 ? c2_psci(C2_PSCI_FEATURES, C2_PSCI_CPU_SUSPEND, 0, 0) : 0);
+	if (bad != NULL) {
+		return bad;
 	}
-#if defined(FRANKEL)
-	if (c2_psci_version < 2) {
-		return "FRANKEL's boot shim answers PSCI_VERSION; it did not";
-	}
-#endif
 #if defined(STARLTE)
 	c2_pmu = ml_io_map(C2_PMU_PA, C2_PMU_SIZE);
 	c2_intr = ml_io_map(C2_INTR_PA, C2_INTR_SIZE);
@@ -1445,12 +1433,15 @@ c2_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 			__builtin_arm_dsb(DSB_SY);
 			os_atomic_store(&c2_armed, 1, release);
-			printf(C2_NAME ": armed: sweetc2=%u mask 0x%x flags %u max %u; PSCI_VERSION %lld; CPU_SUSPEND 0x%llx power_state 0x%llx\n",
-			    c2_mode, c2_mask, c2_flags, c2_max, c2_psci_version, C2_PSCI_CPU_SUSPEND, C2_POWER_STATE);
-			printf(C2_NAME ": armed-cfg: entry 0x%llx (-> 0x%llx, resume_idle_cpu 0x%llx); A55 %u/%u/%u M3 %u/%u/%u us; wd %u/%u/%u ms\n",
-			    c2_entry_pa, c2_raw_entry_pa, c2_resume_pa, c2_lat[0].entry_us, c2_lat[0].exit_us,
-			    c2_lat[0].residency_us, c2_lat[1].entry_us, c2_lat[1].exit_us, c2_lat[1].residency_us,
-			    C2_WD_UNTIMED_MS, C2_WD_TIMED_GRACE_MS, C2_WD_STUCK_GRACE_MS);
+			printf(C2_NAME ": armed: sweetc2=%u mask 0x%x flags %u max %u; PSCI_VERSION %lld; CPU_SUSPEND 0x%llx power_state 0x%x\n",
+			    c2_mode, c2_mask, c2_flags, c2_max, c2_psci_version, C2_PSCI_CPU_SUSPEND, c2_soc->power_state);
+			printf(C2_NAME ": armed-cfg: entry 0x%llx (-> 0x%llx, resume_idle_cpu 0x%llx); wd %u/%u/%u ms\n",
+			    c2_entry_pa, c2_raw_entry_pa, c2_resume_pa, C2_WD_UNTIMED_MS, C2_WD_TIMED_GRACE_MS, C2_WD_STUCK_GRACE_MS);
+			for (unsigned int k = 0; k < c2_soc->nkinds; k++) {
+				const struct idle_down_kind *kind = &c2_soc->kinds[k];
+				printf(C2_NAME ": armed-cfg: %s cores enter/leave/stay %u/%u/%u us\n",
+				    kind->name, kind->enter_us, kind->leave_us, kind->stay_us);
+			}
 			/* Nudge allowed cores out of long WFI so per-core self-checks run promptly after arming. */
 			for (unsigned int i = 1; i < ncpus && i < C2_NCPU; i++) {
 				if ((c2_mask & (1u << i)) == 0u) {
@@ -1520,9 +1511,7 @@ sweet_c2_start(void)
 	if (PE_parse_boot_argn("sweetc2cpu", &only, sizeof(only))) {
 		c2_only = only;
 	}
-	if (PE_parse_boot_argn("sweetc2max", &v, sizeof(v))) {
-		c2_max = v;
-	}
+	c2_max = PE_parse_boot_argn("sweetc2max", &v, sizeof(v)) ? v : c2_soc->tries;
 	if (PE_parse_boot_argn("sweetc2delay", &v, sizeof(v))) {
 		c2_delay = v;
 	}
@@ -1532,13 +1521,17 @@ sweet_c2_start(void)
 	if (PE_parse_boot_argn("sweetc2flags", &v, sizeof(v))) {
 		c2_flags = v;
 	}
-	c2_mask = sws_mask != 0 ? sws_mask : (c2_mode == 1 ? 0x0eu : c2_mode == 2 ? 0xfeu : 0);
+	const ml_topology_info_t *topo = ml_get_topology_info();
+	for (unsigned int i = 0; i < topo->num_cpus && i < C2_NCPU; i++) {
+		c2_kind[i] = (uint8_t)c2_soc->kind_of(i, topo->cpus[i].phys_id);
+	}
+	c2_mask = sws_mask != 0 ? sws_mask : idle_down_mask(c2_mode, c2_kind, C2_NCPU);
 	if (c2_only >= 0) {
 		c2_mask &= (c2_only < C2_NCPU) ? (1u << c2_only) : 0;
 	}
-	for (unsigned int i = 0; i < 2; i++) {
-		nanoseconds_to_absolutetime((uint64_t)c2_lat[i].exit_us * NSEC_PER_USEC, &c2_lat[i].exit_abs);
-		nanoseconds_to_absolutetime((uint64_t)c2_lat[i].residency_us * NSEC_PER_USEC, &c2_lat[i].residency_abs);
+	for (unsigned int k = 0; k < c2_soc->nkinds; k++) {
+		nanoseconds_to_absolutetime((uint64_t)c2_soc->kinds[k].leave_us * NSEC_PER_USEC, &c2_lat[k].exit_abs);
+		nanoseconds_to_absolutetime((uint64_t)c2_soc->kinds[k].stay_us * NSEC_PER_USEC, &c2_lat[k].residency_abs);
 	}
 	nanoseconds_to_absolutetime((uint64_t)C2_MARGIN_US * NSEC_PER_USEC, &c2_margin_abs);
 	nanoseconds_to_absolutetime((uint64_t)C2_WD_UNTIMED_MS * NSEC_PER_MSEC, &c2_wd_untimed_abs);
