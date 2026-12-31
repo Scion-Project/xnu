@@ -328,32 +328,22 @@ static const char *const minisandbox_blastdoor_names[] = {
 };
 
 /*
- * p_comm is the executable's name cut to MAXCOMLEN - 1 characters
- * ("MessagesBlastDo", "IDSBlastDoorSer" -- where the cut falls depends on the
- * name), so a name counts as one of these when it is a prefix of the full
- * service name; eight characters is as short as a prefix can be and still be
- * one of these rather than something else's beginning.
+ * p_comm is the first MAXCOMLEN characters of the executable's name
+ * ("MessagesBlastDoo", "IDSBlastDoorServ"): all of them have to be there, so
+ * a program with a shorter name that begins the same way is not one of these.
  */
 static int
 minisandbox_is_blastdoor(const char *comm)
 {
-	size_t i, len = strlen(comm);
+	size_t i;
 
-	if (len < 8) {
-		return 0;
-	}
 	for (i = 0; i < sizeof(minisandbox_blastdoor_names) / sizeof(minisandbox_blastdoor_names[0]); i++) {
-		if (strncmp(comm, minisandbox_blastdoor_names[i], len) == 0) {
+		if (strncmp(comm, minisandbox_blastdoor_names[i], MAXCOMLEN) == 0) {
 			return 1;
 		}
 	}
 	return 0;
 }
-
-/* One log line per process name answered, the first time only, no other data. */
-#define MINISANDBOX_ANSWERED_SLOTS 8
-static char minisandbox_answered[MINISANDBOX_ANSWERED_SLOTS][MAXCOMLEN];
-static int minisandbox_answered_count;
 
 static int
 minisandbox_sandbox_check(user_addr_t arg)
@@ -367,8 +357,8 @@ minisandbox_sandbox_check(user_addr_t arg)
 		uint64_t    flags;    /* +40: filter flags */
 	} args;
 	proc_t p;
-	int i;
-	uint64_t verdict;
+	int blastdoor;
+	uint64_t verdict = 1;
 
 	/*
 	 * Every exit below returns 0 -- the value this policy gave call 2 before the
@@ -388,21 +378,11 @@ minisandbox_sandbox_check(user_addr_t arg)
 	if (p == NULL) {
 		return 0;
 	}
-	verdict = minisandbox_is_blastdoor(p->p_comm) ? 1 : 0;
-	for (i = 0; i < minisandbox_answered_count; i++) {
-		if (strcmp(minisandbox_answered[i], p->p_comm) == 0) {
-			break;
-		}
-	}
-	if (i == minisandbox_answered_count && minisandbox_answered_count < MINISANDBOX_ANSWERED_SLOTS) {
-		strlcpy(minisandbox_answered[minisandbox_answered_count++], p->p_comm, MAXCOMLEN);
-		printf("minisandbox: sandbox_check said %s to %s (first answer)\n", verdict ? "yes" : "no",
-		    p->p_comm);
-	}
-	if (verdict != 0) {
+	blastdoor = minisandbox_is_blastdoor(p->p_comm);
+	proc_rele(p);
+	if (blastdoor) {
 		(void)copyout(&verdict, args.answer, sizeof(verdict));
 	}
-	proc_rele(p);
 	return 0;
 }
 
